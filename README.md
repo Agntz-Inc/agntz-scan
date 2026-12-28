@@ -1,2 +1,117 @@
 # agntz-scan
-agntz Media Scanner for coding agents: Claude Code plugin and marketplace, the agntz-scan CLI and hooks. Scans files before an agent reads them.
+
+Scans files with [agntz](https://agntz.io) before a coding agent reads them. A PDF, image, SVG or
+archive can carry instructions a person never sees: white text, metadata, a QR code, a comment.
+The agent reads them all. This plugin puts a scan in front of every such read, outside the model's
+control, and acts on the decision:
+
+| Decision | What Claude Code does |
+|---|---|
+| `allow` | reads the file; when the scan rebuilt it (PDF, SVG, images), reads the sanitized copy instead |
+| `review`, `indeterminate` | asks you before reading |
+| `block` | refuses the read and tells you which findings stopped it |
+| the scan failed, the API cannot be reached, the scan takes too long | refuses the read and names the scan id for support |
+
+## Install
+
+Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`.
+
+```bash
+claude plugin install agntz-scan --marketplace Agntz-Inc/agntz-scan
+```
+
+Start Claude Code. The first session shows a code and opens the agntz app: check the code matches and
+click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
+`/agntz-scan:doctor`.
+
+From npm instead (installs the same plugin, then signs in):
+
+```bash
+npx agntz-scan init
+```
+
+## What is scanned, and what is never sent
+
+| File | Scanned |
+|---|---|
+| PDF, PNG, JPEG, GIF, WebP, SVG | always |
+| ZIP, TAR, gzip, bzip2, xz | always |
+| Markdown and plain text | only from outside the project, or untracked by git inside it |
+| source code and every other type | never; it is not uploaded |
+
+Files are scanned when Claude reads them with the Read tool, when a shell command reads them (`cat`,
+`pdftotext`, `head` and other readers), and when you mention them with `@` or paste them into the
+prompt. A file is uploaded once: the decision is cached on this machine by the file's SHA-256 and the
+engine version, and a repeat on the same token replays the earlier scan.
+
+What leaves your machine: the bytes of in-scope files, their names and sizes, to `app.agntz.io` and
+the storage it signs an upload for. Results are kept 30 days and are visible to you, and to your
+organization's admins, in the app under Media Scanner API.
+
+## Failing closed
+
+Every hook is declared with `onFailure: "block"`. If `node` is missing from `PATH`, the hook crashes
+or a scan does not finish within its time, Claude Code refuses the read (or the prompt) instead of
+letting it through. `/agntz-scan:doctor` shows what is wrong.
+
+## For organizations
+
+Force-enable the plugin for everyone through Claude Code managed settings. Its hooks keep running
+under `allowManagedHooksOnly`:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "agntz": {
+      "source": { "source": "github", "repo": "Agntz-Inc/agntz-scan", "ref": "<release commit SHA>" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "agntz-scan@agntz": true }
+}
+```
+
+Pin `ref` to a release commit you reviewed. Each developer approves one sign-in on first use.
+
+## The token
+
+The sign-in mints a token with `scans:read` and `scans:write` only, named after the tool and the
+machine, valid 90 days. It is stored in the macOS Keychain, in the Secret Service on Linux
+(`secret-tool`), and otherwise in `~/.config/agntz-scan/credentials.json` readable only by you.
+Revoke it in the app under Settings → API tokens.
+
+## Commands
+
+```text
+agntz-scan init             install the Claude Code plugin and sign in
+agntz-scan login            sign in by approving a code in the browser
+agntz-scan logout           forget this machine's token
+agntz-scan doctor           check the setup
+agntz-scan scan <file>      scan one file and print the decision
+agntz-scan hook claude      the Claude Code hook (reads the event on stdin)
+agntz-scan mcp              MCP server on stdio: scan_file, get_scan
+```
+
+`AGNTZ_API_URL` points everything at another environment, for example
+`https://dev.agntz.io/api/public/v1`. Tokens are kept per API host.
+
+## Known limits
+
+- Files a shell command reads through a variable or a script (`python parse.py report.pdf`) are not
+  seen; the Read tool and the listed readers are.
+- Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
+  `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
+- Codex, Cursor and other agents are not supported yet.
+
+## Development
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run build     # rebuilds plugin/dist/agntz-scan.mjs, which is committed: the plugin runs it as is
+```
+
+## License
+
+Apache-2.0

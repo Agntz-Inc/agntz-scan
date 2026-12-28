@@ -1,0 +1,188 @@
+import { createHash } from 'node:crypto'
+import { mkdtempSync } from 'node:fs'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+type Outcome = 'allow' | 'review' | 'block' | 'indeterminate'
+
+/** How the fake answers for a file, keyed by its sha256 (or `default`). */
+export type Script = {
+  outcome?: Outcome
+  reasons?: string[]
+  recommended?: 'sanitized' | 'original' | 'none'
+  status?: 'succeeded' | 'failed'
+  errorCode?: string
+  /** Polls that see `running` before the scan finishes. */
+  polls?: number
+  sanitized?: string
+  engine?: string
+}
+
+type FakeScan = { id: string; sha: string; key: string; status: string; filename: string; pollsLeft: number; script: Script }
+
+export class FakeApi {
+  readonly calls: string[] = []
+  readonly scripts: Record<string, Script> = {}
+  unauthorized = false
+  approveAfter = 1
+  engine = 'media-scan/1.6.0'
+  private scans: FakeScan[] = []
+  private tokenPolls = 0
+  private server: Server
+  url = ''
+
+  constructor() {
+    this.server = createServer((request, response) => {
+      void this.route(request, response)
+    })
+  }
+
+  async start(): Promise<this> {
+    await new Promise<void>((resolve) => this.server.listen(0, '127.0.0.1', resolve))
+    const address = this.server.address()
+    if (!address || typeof address === 'string') throw new Error('no address')
+    this.url = `http://127.0.0.1:${address.port}/api/public/v1`
+    return this
+  }
+
+  close(): Promise<void> {
+    return new Promise((resolve) => this.server.close(() => resolve()))
+  }
+
+  reset(): void {
+    this.calls.length = 0
+    this.scans = []
+    this.tokenPolls = 0
+    this.unauthorized = false
+    for (const key of Object.keys(this.scripts)) delete this.scripts[key]
+  }
+
+  count(prefix: string): number {
+    return this.calls.filter((call) => call.startsWith(prefix)).length
+  }
+
+  private send(response: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
+    response.writeHead(status, { 'content-type': 'application/json', 'x-request-id': 'req_test', ...headers })
+    response.end(body === undefined ? undefined : JSON.stringify(body))
+  }
+
+  private error(response: ServerResponse, status: number, code: string): void {
+    this.send(response, status, { error: { code, message: code, request_id: 'req_test' } })
+  }
+
+  private view(scan: FakeScan) {
+    const done = scan.status !== 'awaiting_upload' && scan.status !== 'queued' && scan.status !== 'running'
+    const outcome = scan.script.outcome ?? 'allow'
+    const recommended = scan.script.recommended ?? (outcome === 'allow' ? 'original' : 'none')
+    const failed = scan.status === 'failed'
+    return {
+      id: scan.id,
+      status: scan.status,
+      filename: scan.filename,
+      sha256: scan.sha,
+      upload: scan.status === 'awaiting_upload' ? { method: 'POST', url: this.url.replace('/api/public/v1', '/s3'), fields: { key: scan.id } } : null,
+      error: failed ? { code: scan.script.errorCode ?? 'internal_error' } : null,
+      decision: done
+        ? failed
+          ? { outcome: 'indeterminate', reasons: ['scan_failed'], recommended_artifact: 'none' }
+          : { outcome, reasons: scan.script.reasons ?? [], recommended_artifact: recommended }
+        : null,
+      release: done
+        ? {
+            allowed: recommended !== 'none',
+            message: recommended === 'sanitized' ? 'The copy carries no hidden text.' : null,
+            artifact: recommended === 'none' ? null : { type: recommended, filename: scan.filename },
+          }
+        : null,
+    }
+  }
+
+  private async route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    const chunks: Buffer[] = []
+    for await (const chunk of request) chunks.push(chunk as Buffer)
+    const raw = Buffer.concat(chunks)
+    const url = new URL(request.url ?? '/', 'http://x')
+    const path = url.pathname.replace('/api/public/v1', '')
+    this.calls.push(`${request.method} ${path}`)
+
+    if (path === '/cli-auth' && request.method === 'POST') {
+      return this.send(response, 201, {
+        device_code: 'device-1',
+        user_code: 'BCDF-GHJK',
+        verification_uri: 'http://app.test/connect',
+        verification_uri_complete: 'http://app.test/connect?code=BCDF-GHJK',
+        expires_in: 600,
+        interval: 0,
+      })
+    }
+    if (path === '/cli-auth/token') {
+      this.tokenPolls++
+      if (this.tokenPolls < this.approveAfter) return this.error(response, 400, 'authorization_pending')
+      return this.send(response, 200, {
+        access_token: 'agntz_sk_test',
+        token_type: 'Bearer',
+        token_id: 'tok_1',
+        token_name: 'Claude Code on test',
+        scopes: ['scans:read', 'scans:write'],
+        expires_at: '2099-01-01T00:00:00Z',
+        account_email: 'dev@example.test',
+      })
+    }
+    if (path.startsWith('/s3')) {
+      const scan = this.scans.find((item) => raw.includes(Buffer.from(item.id)))
+      if (scan) scan.status = 'queued'
+      return this.send(response, 204)
+    }
+    if (path.startsWith('/files/')) {
+      const scan = this.scans.find((item) => item.id === path.slice('/files/'.length))
+      response.writeHead(200, { 'content-type': 'application/octet-stream' })
+      response.end(scan?.script.sanitized ?? 'sanitized bytes')
+      return
+    }
+    if (this.unauthorized || request.headers.authorization !== 'Bearer agntz_sk_test') return this.error(response, 401, 'unauthorized')
+
+    if (path === '/me') return this.send(response, 200, { token_name: 'Claude Code on test', scopes: ['scans:read', 'scans:write'] })
+    if (path === '/scans/presign' && request.method === 'POST') {
+      const body = JSON.parse(raw.toString('utf8')) as { filename: string; sha256: string }
+      const key = String(request.headers['idempotency-key'] ?? '')
+      const replay = this.scans.find((item) => item.key === key)
+      if (replay) return this.send(response, 201, this.view(replay))
+      const script = this.scripts[body.sha256] ?? this.scripts.default ?? {}
+      const scan: FakeScan = {
+        id: `msr_${this.scans.length + 1}`,
+        sha: body.sha256,
+        key,
+        status: 'awaiting_upload',
+        filename: body.filename,
+        pollsLeft: script.polls ?? 1,
+        script,
+      }
+      this.scans.push(scan)
+      return this.send(response, 201, this.view(scan))
+    }
+    const match = /^\/scans\/([^/]+)(\/result|\/download)?$/.exec(path)
+    const scan = match && this.scans.find((item) => item.id === match[1])
+    if (!match || !scan) return this.error(response, 404, 'not_found')
+    if (match[2] === '/download') return this.send(response, 302, undefined, { location: this.url.replace('/api/public/v1', `/files/${scan.id}`) })
+    if (match[2] === '/result') return this.send(response, 200, { versions: { engine_version: scan.script.engine ?? this.engine } })
+    if (scan.status === 'queued' || scan.status === 'running') {
+      if (scan.pollsLeft-- > 0) scan.status = 'running'
+      else scan.status = scan.script.status ?? 'succeeded'
+    }
+    return this.send(response, 200, this.view(scan))
+  }
+}
+
+export const sha256 = (data: string | Buffer) => createHash('sha256').update(data).digest('hex')
+
+/** Points every module at `api` and a fresh home, with tokens in a file. */
+export function isolate(api: FakeApi): string {
+  const home = mkdtempSync(join(tmpdir(), 'agntz-scan-test-'))
+  process.env.AGNTZ_API_URL = api.url
+  process.env.AGNTZ_SCAN_HOME = home
+  process.env.AGNTZ_SCAN_CREDENTIAL_STORE = 'file'
+  process.env.AGNTZ_SCAN_NO_BROWSER = '1'
+  delete process.env.CLAUDE_PROJECT_DIR
+  return home
+}

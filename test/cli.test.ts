@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { after, before, test } from 'node:test'
+import { FakeApi, isolate } from './fake-api.ts'
+
+const BUNDLE = 'plugin/dist/agntz-scan.mjs'
+let api: FakeApi
+
+before(async () => {
+  api = await new FakeApi().start()
+})
+
+after(() => api.close())
+
+function run(args: string[], input = ''): Promise<{ code: number | null; stdout: string }> {
+  const child = spawn(process.execPath, [BUNDLE, ...args], { env: process.env })
+  let stdout = ''
+  child.stdout.on('data', (chunk: Buffer) => {
+    stdout += chunk.toString('utf8')
+  })
+  child.stdin.end(input)
+  return new Promise((resolve) => child.on('close', (code) => resolve({ code, stdout })))
+}
+
+test('login waits for the Approve, then stores the token outside the process list', async () => {
+  const home = isolate(api)
+  api.approveAfter = 2
+  const { code, stdout } = await run(['login', '--no-browser'])
+  assert.equal(code, 0)
+  assert.match(stdout, /BCDF-GHJK/)
+  assert.match(stdout, /Connected as dev@example\.test/)
+  const stored = readFileSync(join(home, 'config', 'credentials.json'), 'utf8')
+  assert.match(stored, /agntz_sk_test/)
+})
+
+test('the MCP server lists its tools and scans a file on request', async () => {
+  const home = isolate(api)
+  mkdirSync(join(home, 'config'), { recursive: true })
+  writeFileSync(
+    join(home, 'config', 'credentials.json'),
+    JSON.stringify({ [new URL(api.url).host]: { token: 'agntz_sk_test', token_id: 't', token_name: 'n', account_email: 'e', expires_at: null } }),
+  )
+  api.scripts.default = { outcome: 'block', reasons: ['finding:mcp'] }
+  const pdf = join(mkdtempSync(join(tmpdir(), 'agntz-mcp-')), 'x.pdf')
+  writeFileSync(pdf, '%PDF')
+  const requests = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'scan_file', arguments: { path: pdf } } },
+  ]
+  const { stdout } = await run(['mcp'], requests.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  const replies = stdout.trim().split('\n').map((line) => JSON.parse(line))
+  assert.deepEqual(replies.map((reply) => reply.id), [1, 2, 3])
+  assert.deepEqual(replies[1].result.tools.map((tool: { name: string }) => tool.name), ['scan_file', 'get_scan'])
+  assert.match(replies[2].result.content[0].text, /finding:mcp/)
+})
