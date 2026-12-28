@@ -14,7 +14,9 @@ control, and acts on the decision:
 
 ## Install
 
-Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`.
+Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`. The plugin declares the Claude Code
+floor in its manifest; versions before 2.1.323 do not read that field, so check with
+`/agntz-scan:doctor` there.
 
 ```bash
 claude plugin install agntz-scan --marketplace Agntz-Inc/agntz-scan
@@ -39,10 +41,14 @@ npx agntz-scan init
 | Markdown and plain text | only from outside the project, or untracked by git inside it |
 | source code and every other type | never; it is not uploaded |
 
-Files are scanned when Claude reads them with the Read tool, when a shell command reads them (`cat`,
-`pdftotext`, `head` and other readers), and when you mention them with `@` or paste them into the
-prompt. A file is uploaded once: the decision is cached on this machine by the file's SHA-256 and the
-engine version, and a repeat on the same token replays the earlier scan.
+Files are scanned when Claude reads them with the Read or Grep tool, when a shell command reads them
+(`cat`, `pdftotext`, `head` and other readers, also after `cd`, inside `sh -c` and `for` loops), and
+when you mention them with `@` or paste them into the prompt. A shell command whose files cannot be
+told from the command line (`xargs`, `find -exec`, variables, brace expansion) is refused, with a
+pointer to the Read tool. A file is uploaded once: the decision is cached on this machine by the
+file's SHA-256, its type and the engine version, and a repeat on the same token replays the earlier
+scan. Each read of a cached file still makes one small request, so a revoked token or an unreachable
+API stops it too.
 
 What leaves your machine: the bytes of in-scope files, their names and sizes, to `app.agntz.io` and
 the storage it signs an upload for. Results are kept 30 days and are visible to you, and to your
@@ -50,9 +56,9 @@ organization's admins, in the app under Media Scanner API.
 
 ## Failing closed
 
-Every hook is declared with `onFailure: "block"`. If `node` is missing from `PATH`, the hook crashes
-or a scan does not finish within its time, Claude Code refuses the read (or the prompt) instead of
-letting it through. `/agntz-scan:doctor` shows what is wrong.
+Every read and prompt hook is declared with `onFailure: "block"`. If `node` is missing from `PATH`,
+the hook crashes or a scan does not finish within its time, Claude Code refuses the read (or the
+prompt) instead of letting it through. `/agntz-scan:doctor` shows what is wrong.
 
 ## For organizations
 
@@ -97,8 +103,12 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 
 ## Known limits
 
-- Files a shell command reads through a variable or a script (`python parse.py report.pdf`) are not
-  seen; the Read tool and the listed readers are.
+- The shell check is a best effort beyond the cases above: a script that opens files by itself
+  (`python parse.py` with the names inside the script) and recursive searches over a directory
+  (`rg pattern ~/Downloads`) are not seen. The Read tool, `@` mentions and pasted files are.
+- Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
+  rule written for one file does not stop Claude reading that file's sanitized copy.
+- A file replaced on disk between the scan and the read is read as replaced.
 - Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
   `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
 - Codex, Cursor and other agents are not supported yet.

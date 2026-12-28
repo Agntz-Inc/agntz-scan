@@ -17,6 +17,8 @@ export type Script = {
   polls?: number
   sanitized?: string
   engine?: string
+  /** Overrides whether the release released anything (a release policy can withhold an `allow`). */
+  released?: boolean
 }
 
 type FakeScan = { id: string; sha: string; key: string; status: string; filename: string; pollsLeft: number; script: Script }
@@ -25,10 +27,13 @@ export class FakeApi {
   readonly calls: string[] = []
   readonly scripts: Record<string, Script> = {}
   unauthorized = false
+  /** Every connection is dropped, as when the API cannot be reached. */
+  down = false
   approveAfter = 1
   engine = 'media-scan/1.6.0'
   private scans: FakeScan[] = []
   private tokenPolls = 0
+  private minted = false
   private server: Server
   url = ''
 
@@ -54,7 +59,10 @@ export class FakeApi {
     this.calls.length = 0
     this.scans = []
     this.tokenPolls = 0
+    this.minted = false
     this.unauthorized = false
+    this.down = false
+    this.approveAfter = 1
     for (const key of Object.keys(this.scripts)) delete this.scripts[key]
   }
 
@@ -71,17 +79,27 @@ export class FakeApi {
     this.send(response, status, { error: { code, message: code, request_id: 'req_test' } })
   }
 
-  private view(scan: FakeScan) {
-    const done = scan.status !== 'awaiting_upload' && scan.status !== 'queued' && scan.status !== 'running'
-    const outcome = scan.script.outcome ?? 'allow'
-    const recommended = scan.script.recommended ?? (outcome === 'allow' ? 'original' : 'none')
-    const failed = scan.status === 'failed'
+  /** The presign body (`PresignedScan`): a reference to poll, never a decision. */
+  private ref(scan: FakeScan) {
     return {
       id: scan.id,
       status: scan.status,
       filename: scan.filename,
       sha256: scan.sha,
       upload: scan.status === 'awaiting_upload' ? { method: 'POST', url: this.url.replace('/api/public/v1', '/s3'), fields: { key: scan.id } } : null,
+    }
+  }
+
+  /** `GET /scans/{id}`. */
+  private view(scan: FakeScan) {
+    const done = scan.status !== 'awaiting_upload' && scan.status !== 'queued' && scan.status !== 'running'
+    const outcome = scan.script.outcome ?? 'allow'
+    const recommended = scan.script.recommended ?? (outcome === 'allow' ? 'original' : 'none')
+    const failed = scan.status === 'failed'
+    const released = scan.script.released ?? recommended !== 'none'
+    return {
+      ...this.ref(scan),
+      upload: undefined,
       error: failed ? { code: scan.script.errorCode ?? 'internal_error' } : null,
       decision: done
         ? failed
@@ -90,15 +108,19 @@ export class FakeApi {
         : null,
       release: done
         ? {
-            allowed: recommended !== 'none',
+            allowed: released,
             message: recommended === 'sanitized' ? 'The copy carries no hidden text.' : null,
-            artifact: recommended === 'none' ? null : { type: recommended, filename: scan.filename },
+            artifact: !released || recommended === 'none' ? null : { type: recommended, filename: scan.filename },
           }
         : null,
     }
   }
 
   private async route(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (this.down) {
+      request.socket.destroy()
+      return
+    }
     const chunks: Buffer[] = []
     for await (const chunk of request) chunks.push(chunk as Buffer)
     const raw = Buffer.concat(chunks)
@@ -119,6 +141,9 @@ export class FakeApi {
     if (path === '/cli-auth/token') {
       this.tokenPolls++
       if (this.tokenPolls < this.approveAfter) return this.error(response, 400, 'authorization_pending')
+      // The token is minted by one poll only; later polls find the code spent.
+      if (this.minted) return this.error(response, 400, 'expired_token')
+      this.minted = true
       return this.send(response, 200, {
         access_token: 'agntz_sk_test',
         token_type: 'Bearer',
@@ -147,7 +172,7 @@ export class FakeApi {
       const body = JSON.parse(raw.toString('utf8')) as { filename: string; sha256: string }
       const key = String(request.headers['idempotency-key'] ?? '')
       const replay = this.scans.find((item) => item.key === key)
-      if (replay) return this.send(response, 201, this.view(replay))
+      if (replay) return this.send(response, 201, this.ref(replay))
       const script = this.scripts[body.sha256] ?? this.scripts.default ?? {}
       const scan: FakeScan = {
         id: `msr_${this.scans.length + 1}`,
@@ -159,7 +184,7 @@ export class FakeApi {
         script,
       }
       this.scans.push(scan)
-      return this.send(response, 201, this.view(scan))
+      return this.send(response, 201, this.ref(scan))
     }
     const match = /^\/scans\/([^/]+)(\/result|\/download)?$/.exec(path)
     const scan = match && this.scans.find((item) => item.id === match[1])

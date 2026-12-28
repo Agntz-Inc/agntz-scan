@@ -1,13 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { describe, json } from './api.ts'
-import { clearPending, openBrowser, pending, runtime, start, waitForApproval } from './auth.ts'
-import { apiBase, MARKETPLACE, VERSION } from './config.ts'
+import { openBrowser, type Pending, recordSignInError, runtime, start, StoreFailed, waitForApproval } from './auth.ts'
+import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
 import { serve } from './mcp.ts'
 import { scanFile } from './scan.ts'
-import { scanType } from './scope.ts'
+import { scope } from './scope.ts'
 
 const HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
 
@@ -30,14 +30,14 @@ const MIN_CLAUDE = [2, 1, 348]
 
 async function login(args: string[]): Promise<number> {
   if (args.includes('--resume')) {
-    // Started detached by a hook: finish the sign-in it began, silently.
-    const value = pending()
-    if (!value) return 0
-    try {
-      await waitForApproval(value)
-    } catch {
-      clearPending()
-    }
+    // Started detached by a hook, which hands over its code on stdin: finish that sign-in, silently.
+    const chunks: Buffer[] = []
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Pending
+    await waitForApproval(value).catch((error: unknown) => {
+      // An expired or denied code needs no message: the next hook simply starts a new sign-in.
+      if (error instanceof StoreFailed) recordSignInError(error.message)
+    })
     return 0
   }
   const value = await start(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
@@ -133,12 +133,13 @@ async function scan(file: string | undefined): Promise<number> {
     return 1
   }
   const path = resolve(file)
-  const contentType = scanType(path, '/nonexistent-project')
-  if (!contentType) {
-    console.error(`${path}: not a file type agntz scans`)
+  // An explicit request scans any listed type, tracked project text included.
+  const found = scope(path, '/nonexistent-project')
+  if (!found || 'problem' in found) {
+    console.error(`${path}: ${found ? found.problem : 'not a file type agntz scans'}`)
     return 2
   }
-  const verdict = await scanFile(credential.token, path, contentType)
+  const verdict = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs())
   console.log(JSON.stringify(verdict, null, 2))
   return verdict.decision.outcome === 'allow' ? 0 : 1
 }

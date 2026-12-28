@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, beforeEach, describe, test } from 'node:test'
 import { save } from '../src/credentials.ts'
@@ -25,6 +25,7 @@ function file(name: string, content = PDF): string {
 }
 
 const read = (path: string): HookEvent => ({ hook_event_name: 'PreToolUse', tool_name: 'Read', cwd: project, tool_input: { file_path: path } })
+const bash = (command: string): HookEvent => ({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: project, tool_input: { command } })
 
 function decision(output: Record<string, unknown> | null): { permissionDecision?: string; permissionDecisionReason?: string; updatedInput?: { file_path: string } } {
   assert.ok(output, 'the hook answered nothing')
@@ -62,9 +63,14 @@ describe('Read', () => {
     assert.equal(readFileSync(out.updatedInput?.file_path ?? '', 'utf8'), 'CLEAN COPY')
   })
 
-  test('a clean file passes untouched', async () => {
+  test('a clean file released as uploaded passes untouched', async () => {
     api.scripts.default = { outcome: 'allow', recommended: 'original' }
     assert.equal(await handle(read(file('report.pdf'))), null)
+  })
+
+  test('an allow whose release released nothing is denied, not read as the original (D-10)', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'none', released: false }
+    assert.equal(decision(await handle(read(file('report.pdf')))).permissionDecision, 'deny')
   })
 
   test('review and indeterminate ask the user (D-7)', async () => {
@@ -76,7 +82,7 @@ describe('Read', () => {
 
   test('a type released unscanned is not passed through as allowed (S4-b)', async () => {
     api.scripts.default = { outcome: 'indeterminate', reasons: ['type_not_inspected'], recommended: 'original' }
-    assert.equal(decision(await handle(read(file('bundle.zip', 'PK')))).permissionDecision, 'ask')
+    assert.equal(decision(await handle(read(file('bundle.rar', 'Rar!')))).permissionDecision, 'ask')
   })
 
   test('source code and tracked project text are never uploaded; other text is (AC-4)', async () => {
@@ -91,6 +97,14 @@ describe('Read', () => {
     assert.equal(api.count('POST /scans/presign'), 1)
   })
 
+  test('a link whose name and target disagree is refused without uploading', async () => {
+    const source = file('main.py', 'secret = 1')
+    const link = join(project, 'looks-like.pdf')
+    symlinkSync(source, link)
+    assert.equal(decision(await handle(read(link))).permissionDecision, 'deny')
+    assert.equal(api.count('POST /scans/presign'), 0)
+  })
+
   test('a failed scan denies the read with its id and support (AC-5)', async () => {
     api.scripts.default = { status: 'failed', errorCode: 'worker_lost' }
     const out = decision(await handle(read(file('report.pdf'))))
@@ -100,20 +114,19 @@ describe('Read', () => {
   })
 
   test('an unreachable API denies the read (AC-5)', async () => {
-    process.env.AGNTZ_API_URL = 'http://127.0.0.1:9/api/public/v1'
-    signIn() // tokens are kept per API host
+    api.down = true
     const out = decision(await handle(read(file('report.pdf'))))
     assert.equal(out.permissionDecision, 'deny')
     assert.match(out.permissionDecisionReason ?? '', /could not be reached/)
   })
 
-  test('a scan that does not finish in time denies the read', async () => {
+  test('a scan that does not finish in time denies the read and names the scan', async () => {
     process.env.AGNTZ_SCAN_TIMEOUT_SECONDS = '1'
     api.scripts.default = { polls: 1000 }
     try {
       const out = decision(await handle(read(file('report.pdf'))))
       assert.equal(out.permissionDecision, 'deny')
-      assert.match(out.permissionDecisionReason ?? '', /did not finish in time/)
+      assert.match(out.permissionDecisionReason ?? '', /msr_1/)
     } finally {
       delete process.env.AGNTZ_SCAN_TIMEOUT_SECONDS
     }
@@ -123,33 +136,56 @@ describe('Read', () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const path = file('report.pdf')
     await handle(read(path))
-    await handle(read(path))
+    assert.equal(decision(await handle(read(path))).permissionDecision, 'deny')
+    assert.equal(api.count('POST /s3'), 1)
     assert.equal(api.count('POST /scans/presign'), 1)
   })
 
-  test('a newer engine invalidates cached decisions', async () => {
+  test('with the local cache gone, a replayed finished scan still gives its decision and no upload', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
-    await handle(read(file('one.pdf', 'one')))
-    api.scripts.default = { outcome: 'block', reasons: ['finding:x'], engine: 'media-scan/2.0.0' }
-    await handle(read(file('two.pdf', 'two')))
-    await handle(read(join(project, 'one.pdf')))
-    assert.equal(api.count('POST /scans/presign'), 3)
+    const path = file('report.pdf')
+    await handle(read(path))
+    rmSync(join(process.env.AGNTZ_SCAN_HOME as string, 'cache'), { recursive: true, force: true })
+    const out = decision(await handle(read(path)))
+    assert.equal(out.permissionDecision, 'deny')
+    assert.match(out.permissionDecisionReason ?? '', /finding:x/)
+    assert.equal(api.count('POST /s3'), 1)
   })
 
-  test('a revoked token denies the read and starts a new sign-in (AC-6)', async () => {
+  test('a newer engine makes an earlier file scan again', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:old'] }
+    const one = file('one.pdf', 'one')
+    await handle(read(one))
+    api.scripts.default = { outcome: 'allow', recommended: 'original', engine: 'media-scan/2.0.0' }
+    await handle(read(file('two.pdf', 'two')))
+    assert.equal(await handle(read(one)), null)
+    assert.equal(api.count('POST /s3'), 3)
+  })
+
+  test('a revoked token denies even a cached read and starts a new sign-in (AC-6)', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'original' }
+    const path = file('report.pdf')
+    assert.equal(await handle(read(path)), null)
     api.unauthorized = true
-    const out = decision(await handle(read(file('report.pdf'))))
+    const out = decision(await handle(read(path)))
     assert.equal(out.permissionDecision, 'deny')
     assert.match(out.permissionDecisionReason ?? '', /BCDF-GHJK/)
     assert.equal(api.count('POST /cli-auth'), 1)
   })
 
-  test('not signed in: denied, one sign-in started and reused', async () => {
+  test('a cached read is denied while the API cannot be reached (D-2)', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'original' }
+    const path = file('report.pdf')
+    await handle(read(path))
+    api.down = true
+    assert.equal(decision(await handle(read(path))).permissionDecision, 'deny')
+  })
+
+  test('not signed in: denied, and parallel hooks share one sign-in', async () => {
     process.env.AGNTZ_SCAN_HOME = mkdtempSync(join(tmpdir(), 'agntz-scan-empty-'))
-    const first = decision(await handle(read(file('a.pdf', 'a'))))
-    const second = decision(await handle(read(file('b.pdf', 'b'))))
-    assert.equal(first.permissionDecision, 'deny')
-    assert.match(second.permissionDecisionReason ?? '', /BCDF-GHJK/)
+    const [first, second] = await Promise.all([handle(read(file('a.pdf', 'a'))), handle(read(file('b.pdf', 'b')))])
+    assert.equal(decision(first).permissionDecision, 'deny')
+    assert.match(decision(second).permissionDecisionReason ?? '', /BCDF-GHJK/)
     assert.equal(api.count('POST /cli-auth'), 1)
     assert.equal(api.count('POST /scans/presign'), 0)
   })
@@ -159,18 +195,19 @@ describe('UserPromptSubmit', () => {
   test('an @-mentioned blocked file stops the prompt (AC-11)', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     file('docs/brief.pdf')
-    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'summarise @docs/brief.pdf, please' })
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'summarise (@docs/brief.pdf#5-10), please' })
     assert.equal(out?.decision, 'block')
     assert.match(String(out?.reason), /finding:x/)
   })
 
-  test('a pasted image is scanned, and one Claude Code did not save stops the prompt', async () => {
+  test('pasted files are scanned whatever their name, and refused when they cannot be read', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:qr'] }
-    const image = file('paste.png', 'png')
-    const blocked = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', file_path: image }] })
-    assert.equal(blocked?.decision, 'block')
-    const unsaved = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image' }] })
-    assert.equal(unsaved?.decision, 'block')
+    const image = file('paste-1234', 'png bytes')
+    const prompt = (attachments: HookEvent['attachments']) => handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments })
+    assert.equal((await prompt([{ type: 'image', media_type: 'image/png', file_path: image }]))?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 1)
+    assert.equal((await prompt([{ type: 'image' }]))?.decision, 'block')
+    assert.equal((await prompt([{ type: 'image', file_path: join(project, 'gone.png') }]))?.decision, 'block')
   })
 
   test('a prompt without files passes', async () => {
@@ -179,16 +216,23 @@ describe('UserPromptSubmit', () => {
 })
 
 describe('Bash', () => {
-  test('cat of a blocked PDF through a glob is denied', async () => {
+  test('cat of a blocked PDF after cd, through a glob, is denied', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     file('docs/brief.pdf')
-    const out = decision(await handle({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: project, tool_input: { command: 'cat docs/*.pdf | head -50' } }))
-    assert.equal(out.permissionDecision, 'deny')
+    assert.equal(decision(await handle(bash('cd docs && cat *.pdf | head -50'))).permissionDecision, 'deny')
+  })
+
+  test('a reader whose files cannot be resolved is refused without scanning', async () => {
+    file('docs/brief.pdf')
+    for (const command of ['ls docs/*.pdf | xargs cat', 'cat docs/{brief,other}.pdf', 'find docs -name "*.pdf" -exec cat {} +', 'cat "$HOME/x.pdf"']) {
+      assert.equal(decision(await handle(bash(command))).permissionDecision, 'deny', command)
+    }
+    assert.equal(api.count('POST /scans/presign'), 0)
   })
 
   test('commands that only move files are not gated', async () => {
     file('docs/brief.pdf')
-    assert.equal(await handle({ hook_event_name: 'PreToolUse', tool_name: 'Bash', cwd: project, tool_input: { command: 'cp docs/brief.pdf /tmp/x.pdf' } }), null)
+    assert.equal(await handle(bash('cp docs/brief.pdf /tmp/x.pdf && git add docs')), null)
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 })
@@ -198,14 +242,29 @@ test('a hook that crashes exits 2, which Claude Code treats as a block', () => {
   assert.equal(result.status, 2)
 })
 
-test('shell parsing finds quoted, redirected and env-prefixed operands of readers only', () => {
-  const cwd = '/work'
-  assert.deepEqual(readPaths(`LANG=C cat "my report.pdf" 'b.pdf'`, cwd), ['/work/my report.pdf', '/work/b.pdf'])
-  assert.deepEqual(readPaths('wc -l < notes.txt && echo done > out.txt', cwd), ['/work/notes.txt'])
-  assert.deepEqual(readPaths('sudo /usr/bin/pdftotext -layout in.pdf - | grep -n secret', cwd), ['/work/in.pdf', '/work/secret'])
-  assert.deepEqual(readPaths('ls docs; open report.pdf', cwd), [])
+test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what it cannot resolve', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agntz-parse-'))
+  mkdirSync(join(dir, 'docs'))
+  for (const name of ['my report.pdf', 'docs/a.pdf', 'docs/b.pdf', 'notes.txt']) writeFileSync(join(dir, name), 'x')
+  const paths = (command: string) => readPaths(command, dir).paths.map((path) => path.slice(dir.length + 1))
+  assert.deepEqual(paths(`LANG=C cat "my report.pdf"`), ['my report.pdf'])
+  assert.deepEqual(paths('wc -l < notes.txt && echo done > out.txt'), ['notes.txt'])
+  assert.deepEqual(paths('cd docs; timeout 10 pdftotext -layout a.pdf -'), ['docs/a.pdf'])
+  assert.deepEqual(paths("sudo -u me bash -c 'cat docs/b.pdf'"), ['docs/b.pdf'])
+  assert.deepEqual(paths('for f in docs/*.pdf; do pdftotext "$f" -; done'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('echo `cat docs/a.pdf`'), ['docs/a.pdf'])
+  assert.deepEqual(paths('ls docs; open docs/a.pdf'), [])
+  assert.deepEqual(readPaths('cat docs/missing.pdf', dir).unresolved, ['docs/missing.pdf'])
 })
 
-test('@ mentions resolve against the working directory, quotes and trailing punctuation handled', () => {
-  assert.deepEqual(mentionedPaths('see @a.pdf, @"b c.png" and @docs/x.md#L3-9. mail me@host', '/w'), ['/w/a.pdf', '/w/b c.png', '/w/docs/x.md'])
+test('@ mentions resolve quotes, parentheses, line ranges and the home directory', () => {
+  assert.deepEqual(mentionedPaths('see @a.pdf, @"b c.png" and (@docs/x.md#L3-9). mail me@host', '/w'), ['/w/a.pdf', '/w/b c.png', '/w/docs/x.md'])
+  assert.deepEqual(mentionedPaths('@~/Downloads/y.pdf#5-10', '/w'), [join(homedir(), 'Downloads/y.pdf')])
+})
+
+test('the plugin, the package and the CLI carry one version', () => {
+  const plugin = JSON.parse(readFileSync('plugin/.claude-plugin/plugin.json', 'utf8')) as { version: string }
+  const pkg = JSON.parse(readFileSync('package.json', 'utf8')) as { version: string }
+  const cli = spawnSync(process.execPath, ['plugin/dist/agntz-scan.mjs', '--version'], { encoding: 'utf8' }).stdout.trim()
+  assert.deepEqual([plugin.version, cli], [pkg.version, pkg.version])
 })

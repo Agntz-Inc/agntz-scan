@@ -1,10 +1,10 @@
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { describe, json, type Scan } from './api.ts'
-import { VERSION } from './config.ts'
-import { load } from './credentials.ts'
+import { scanDeadlineMs, VERSION } from './config.ts'
+import { type Credential, load } from './credentials.ts'
 import { scanFile } from './scan.ts'
-import { scanType } from './scope.ts'
+import { scope } from './scope.ts'
 
 /**
  * A stdio MCP server for deliberate requests ("scan this file"). It is not the protection: the
@@ -33,23 +33,24 @@ const TOOLS = [
   },
 ]
 
-function token(): string {
+function signedIn(): Credential {
   const credential = load()
   if (!credential) throw new Error('This machine is not signed in to agntz. Run: agntz-scan login')
-  return credential.token
+  return credential
 }
 
 async function callTool(name: string, args: Record<string, unknown>): Promise<string> {
   if (name === 'scan_file') {
     const path = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd(), String(args.path ?? ''))
     // Any listed type is scanned on request, tracked project text included.
-    const contentType = scanType(path, '/nonexistent-project')
-    if (!contentType) throw new Error(`${path} is not a file type agntz scans (PDF, images, SVG, archives, Markdown, text).`)
-    const verdict = await scanFile(token(), path, contentType)
+    const found = scope(path, '/nonexistent-project')
+    if (!found) throw new Error(`${path} is not a file type agntz scans (PDF, images, SVG, archives, Markdown, text).`)
+    if ('problem' in found) throw new Error(found.problem)
+    const verdict = await scanFile(signedIn(), found.path, found.type, Date.now() + scanDeadlineMs())
     return JSON.stringify({ scan_id: verdict.scanId, decision: verdict.decision, release: verdict.release, sanitized_copy: verdict.sanitizedPath, cached: verdict.cached }, null, 2)
   }
   if (name === 'get_scan') {
-    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(String(args.scan_id ?? ''))}`, { token: token() })
+    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(String(args.scan_id ?? ''))}`, { token: signedIn().token })
     return JSON.stringify(scan, null, 2)
   }
   throw new Error(`unknown tool ${name}`)

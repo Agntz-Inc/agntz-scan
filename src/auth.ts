@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -19,12 +19,34 @@ export type Pending = {
   poller_pid?: number
 }
 
-type Start = Omit<Pending, 'expires_at'> & { expires_in: number }
+type Start = Omit<Pending, 'expires_at' | 'poller_pid'> & { expires_in: number }
 
 /** The bundle to re-run as the background poller; set by the CLI entry, unset in tests. */
 export const runtime: { script: string | undefined } = { script: undefined }
 
-const pendingPath = (host = account()) => join(configDir(), `pending-${host.replace(/[^A-Za-z0-9.-]/g, '_')}.json`)
+/** The token was minted but could not be stored: the code is spent, so polling again cannot help. */
+export class StoreFailed extends Error {}
+
+const slug = () => account().replace(/[^A-Za-z0-9.-]/g, '_')
+const pendingPath = () => join(configDir(), `pending-${slug()}.json`)
+const lockPath = () => join(configDir(), `pending-${slug()}.lock`)
+const errorPath = () => join(configDir(), `sign-in-error-${slug()}.txt`)
+
+/** A background sign-in that failed leaves its reason for the next hook to show, once. */
+export function recordSignInError(message: string): void {
+  mkdirSync(configDir(), { recursive: true, mode: 0o700 })
+  writeFileSync(errorPath(), message, { mode: 0o600 })
+}
+
+export function takeSignInError(): string | null {
+  try {
+    const message = readFileSync(errorPath(), 'utf8')
+    rmSync(errorPath(), { force: true })
+    return message
+  } catch {
+    return null
+  }
+}
 
 export function pending(): Pending | null {
   try {
@@ -35,13 +57,17 @@ export function pending(): Pending | null {
   }
 }
 
-export function clearPending(): void {
-  rmSync(pendingPath(), { force: true })
+/** Clears the waiting sign-in, but only if it is still the one that `deviceCode` started. */
+function clearPending(deviceCode: string): void {
+  const current = pending()
+  if (!current || current.device_code === deviceCode) rmSync(pendingPath(), { force: true })
 }
 
 function writePending(value: Pending): void {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 })
-  writeFileSync(pendingPath(), JSON.stringify(value), { mode: 0o600 })
+  const temp = `${pendingPath()}.${process.pid}.tmp`
+  writeFileSync(temp, JSON.stringify(value), { mode: 0o600 })
+  renameSync(temp, pendingPath())
 }
 
 export async function start(client: string): Promise<Pending> {
@@ -90,54 +116,88 @@ export async function waitForApproval(value: Pending): Promise<Credential> {
   let interval = value.interval
   while (Date.now() < value.expires_at) {
     await sleep(interval * 1000)
+    let token: TokenResponse
     try {
       const response = await call('POST', '/cli-auth/token', { json: { device_code: value.device_code }, attempts: 1 })
-      const token = (await response.json()) as TokenResponse
-      const credential: Credential = {
-        token: token.access_token,
-        token_id: token.token_id,
-        token_name: token.token_name,
-        account_email: token.account_email,
-        expires_at: token.expires_at,
-      }
-      save(credential)
-      clearPending()
-      return credential
+      token = (await response.json()) as TokenResponse
     } catch (error) {
-      if (!(error instanceof ApiError)) continue
+      if (!(error instanceof ApiError)) continue // a network blip: the code is still waiting
       if (error.code === 'authorization_pending') continue
       if (error.code === 'slow_down') {
         interval += 5
         continue
       }
-      clearPending()
+      clearPending(value.device_code)
       throw error
     }
+    // The token exists now and is handed out once: storing it must not fall back into polling.
+    const credential: Credential = {
+      token: token.access_token,
+      token_id: token.token_id,
+      token_name: token.token_name,
+      account_email: token.account_email,
+      expires_at: token.expires_at,
+    }
+    clearPending(value.device_code)
+    try {
+      save(credential)
+    } catch (error) {
+      throw new StoreFailed(`approved, but the token could not be stored: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return credential
   }
-  clearPending()
+  clearPending(value.device_code)
   throw new ApiError(400, 'expired_token', 'the code expired before it was approved')
 }
 
-/**
- * For hooks, which must answer at once: reuse a sign-in already waiting, or start one,
- * open the browser and leave a detached `login --resume` polling for the Approve.
- */
-export async function ensureSignInStarted(client: string): Promise<Pending> {
-  let value = pending()
-  if (value && alive(value.poller_pid)) return value
-  if (!value) {
-    value = await start(client)
-    openBrowser(value.verification_uri_complete)
+/** Runs `body` while holding an exclusive lock file; a lock older than 30 s is taken over. */
+async function exclusive<T>(body: () => Promise<T>): Promise<T> {
+  mkdirSync(configDir(), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + 15_000
+  for (;;) {
+    try {
+      closeSync(openSync(lockPath(), 'wx', 0o600))
+      break
+    } catch {
+      try {
+        if (Date.now() - statSync(lockPath()).mtimeMs > 30_000) rmSync(lockPath(), { force: true })
+      } catch {
+        // released meanwhile
+      }
+      if (Date.now() > deadline) throw new Error('another agntz-scan process is starting a sign-in')
+      await sleep(100)
+    }
   }
-  if (runtime.script) {
-    const poller = spawn(process.execPath, [runtime.script, 'login', '--resume'], { detached: true, stdio: 'ignore', env: process.env })
-    poller.unref()
-    value = { ...value, poller_pid: poller.pid }
-    writePending(value)
+  try {
+    return await body()
+  } finally {
+    rmSync(lockPath(), { force: true })
   }
-  return value
 }
 
-export function signInMessage(value: Pending): string {
-  return `Sign in to agntz to let Claude read this file: approve code ${value.user_code} at ${value.verification_uri_complete} (opened in your browser), then try again.`
+/** Starts the detached poller for `value`, handing it the device code on stdin, never in argv. */
+function spawnPoller(value: Pending): Pending {
+  if (!runtime.script) return value
+  const poller = spawn(process.execPath, [runtime.script, 'login', '--resume'], { detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: process.env })
+  poller.stdin?.end(JSON.stringify(value))
+  poller.unref()
+  const owned = { ...value, poller_pid: poller.pid }
+  writePending(owned)
+  return owned
+}
+
+/**
+ * For hooks, which must answer at once: reuse a sign-in already waiting, or start one, open the
+ * browser and leave a detached `login --resume` polling for the Approve. Hooks running at the same
+ * time share one code.
+ */
+export function ensureSignInStarted(client: string): Promise<Pending> {
+  return exclusive(async () => {
+    const value = pending()
+    if (value && alive(value.poller_pid)) return value
+    if (value) return spawnPoller(value)
+    const started = await start(client)
+    openBrowser(started.verification_uri_complete)
+    return spawnPoller(started)
+  })
 }

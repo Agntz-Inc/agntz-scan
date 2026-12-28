@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { realpathSync, statSync } from 'node:fs'
-import { dirname, extname, relative, isAbsolute, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 /** Always scanned: what an agent reads as a whole document or image, and archives. */
 const MEDIA: Record<string, string> = {
@@ -11,13 +11,18 @@ const MEDIA: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
-  // An archive declares no type: the engine opens it by its bytes.
+  // An archive declares no type: the engine opens it by its bytes, and one it cannot open
+  // (7-Zip, RAR) comes back indeterminate, which asks the user.
   '.zip': 'application/octet-stream',
   '.tar': 'application/octet-stream',
   '.gz': 'application/octet-stream',
   '.tgz': 'application/octet-stream',
   '.bz2': 'application/octet-stream',
+  '.tbz2': 'application/octet-stream',
   '.xz': 'application/octet-stream',
+  '.txz': 'application/octet-stream',
+  '.7z': 'application/octet-stream',
+  '.rar': 'application/octet-stream',
 }
 
 /** Scanned only from outside the project, or untracked inside it: downloads, attachments, notes. */
@@ -27,45 +32,83 @@ const TEXT: Record<string, string> = {
   '.txt': 'text/plain',
 }
 
+/** Every type the scanner accepts, for files whose name says nothing (pasted attachments). */
+export const ACCEPTED: Record<string, true> = {
+  'text/plain': true,
+  'text/markdown': true,
+  'application/octet-stream': true,
+  'image/png': true,
+  'image/jpeg': true,
+  'image/gif': true,
+  'image/webp': true,
+  'image/svg+xml': true,
+  'application/pdf': true,
+}
+
+export const IN_SCOPE_EXTENSION = new RegExp(`\\.(${[...Object.keys(MEDIA), ...Object.keys(TEXT)].map((e) => e.slice(1)).join('|')})$`, 'i')
+
 export const MAX_BYTES = 25 * 1024 * 1024
 
-function real(path: string): string {
-  try {
-    return realpathSync(path)
-  } catch {
-    return resolve(path)
-  }
-}
+/** What to do with a path: scan it as `type`, refuse it (`problem`), or leave it alone (null). */
+export type Scope = { type: string; path: string } | { problem: string } | null
 
 function inside(path: string, root: string): boolean {
-  const rel = relative(real(root), real(path))
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+  let realRoot = root
+  try {
+    realRoot = realpathSync(root)
+  } catch {
+    realRoot = resolve(root)
+  }
+  const rel = relative(realRoot, path)
+  return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)
 }
 
-function tracked(path: string): boolean {
+/** True, false, or null when git could not say (not installed, timed out). */
+function tracked(path: string): boolean | null {
   const result = spawnSync('git', ['-C', dirname(path), 'ls-files', '--error-unmatch', '--', path], {
     stdio: 'ignore',
     timeout: 5_000,
   })
-  return result.status === 0
+  if (result.status === 0) return true
+  // 1: not tracked; 128: not inside a repository, so nothing tracks it.
+  if (result.status === 1 || result.status === 128) return false
+  return null
 }
 
-/**
- * The media type to scan `path` as, or null when the file is not ours to scan. Source code and
- * any type not listed are never uploaded; tracked project text is the user's own work.
- */
-export function scanType(path: string, projectDir: string): string | null {
-  let stats
-  try {
-    stats = statSync(path)
-  } catch {
-    return null
-  }
-  if (!stats.isFile()) return null
+function typeOf(path: string, projectDir: string): string | null | { problem: string } {
   const extension = extname(path).toLowerCase()
   const media = MEDIA[extension]
   if (media) return media
   const text = TEXT[extension]
-  if (text && (!inside(path, projectDir) || !tracked(path))) return text
-  return null
+  if (!text || !inside(path, projectDir)) return text ?? null
+  const isTracked = tracked(path)
+  if (isTracked === null) return { problem: `could not tell whether ${path} is tracked by git` }
+  return isTracked ? null : text
+}
+
+/**
+ * How to treat `path`. The decision is made on the file whose bytes would be read: a link is
+ * followed, and a link whose name and target disagree about being scanned is refused rather than
+ * guessed (a `.pdf` name on a `.py` target must neither skip the scan nor upload source code).
+ */
+export function scope(path: string, projectDir: string): Scope {
+  let target: string
+  let named: string
+  try {
+    target = realpathSync(path)
+    if (!statSync(target).isFile()) return null
+    // The name as given, with only its directories resolved: differs from the target only when
+    // the file itself is a link.
+    named = join(realpathSync(dirname(resolve(path))), basename(path))
+  } catch {
+    return null
+  }
+  const byTarget = typeOf(target, projectDir)
+  if (byTarget !== null && typeof byTarget === 'object') return byTarget
+  if (target !== named) {
+    const byName = typeOf(named, projectDir)
+    if (byName !== null && typeof byName === 'object') return byName
+    if (byName !== byTarget) return { problem: `${path} is a link to ${target}, and the two names call for different handling` }
+  }
+  return byTarget ? { type: byTarget, path: target } : null
 }

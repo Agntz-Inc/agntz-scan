@@ -8,5 +8,6 @@
   "repository": "https://github.com/Agntz-Inc/agntz-scan",
   "license": "Apache-2.0",
   "keywords": ["security", "prompt-injection", "file-scanning"],
+  "engines": { "claude-code": ">=2.1.348" },
   "network": { "hosts": ["app.agntz.io", "*.amazonaws.com"] }
 }

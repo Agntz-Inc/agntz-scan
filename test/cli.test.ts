@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
+import { StoreFailed, waitForApproval } from '../src/auth.ts'
 import { FakeApi, isolate } from './fake-api.ts'
 
 const BUNDLE = 'plugin/dist/agntz-scan.mjs'
@@ -34,6 +35,21 @@ test('login waits for the Approve, then stores the token outside the process lis
   assert.match(stdout, /Connected as dev@example\.test/)
   const stored = readFileSync(join(home, 'config', 'credentials.json'), 'utf8')
   assert.match(stored, /agntz_sk_test/)
+})
+
+test('a token that cannot be stored is reported, and its spent code is not polled again', async () => {
+  const home = isolate(api)
+  api.reset()
+  const config = join(home, 'config')
+  mkdirSync(config, { recursive: true })
+  chmodSync(config, 0o500)
+  try {
+    const value = { device_code: 'd', user_code: 'BCDF-GHJK', verification_uri: '', verification_uri_complete: '', interval: 0, expires_at: Date.now() + 60_000 }
+    await assert.rejects(waitForApproval(value), StoreFailed)
+    assert.equal(api.count('POST /cli-auth/token'), 1)
+  } finally {
+    chmodSync(config, 0o700)
+  }
 })
 
 test('the MCP server lists its tools and scans a file on request', async () => {

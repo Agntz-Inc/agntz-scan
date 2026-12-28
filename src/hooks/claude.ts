@@ -1,12 +1,16 @@
-import { readdirSync } from 'node:fs'
+import { readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { ensureSignInStarted } from '../auth.ts'
 import { describe } from '../api.ts'
+import { ensureSignInStarted } from '../auth.ts'
+import { scanDeadlineMs } from '../config.ts'
 import { load } from '../credentials.ts'
-import { type Gate, gateFile } from '../gate.ts'
+import { type Gate, gate, gateFile } from '../gate.ts'
+import { ACCEPTED, IN_SCOPE_EXTENSION, scope } from '../scope.ts'
 
 const CLIENT = 'Claude Code'
+/** Pasted files and explicit requests are never project text: scan them whatever their type. */
+const NO_PROJECT = '/nonexistent-project'
 
 /** The fields of a Claude Code hook event this integration reads. */
 export type HookEvent = {
@@ -31,40 +35,61 @@ function preToolUse(decision: 'allow' | 'ask' | 'deny', reason: string, extra: R
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: decision, permissionDecisionReason: reason, ...extra } }
 }
 
-async function onRead(event: HookEvent): Promise<Output> {
+function home(word: string): string {
+  return word === '~' || word.startsWith('~/') ? join(homedir(), word.slice(1)) : word
+}
+
+async function onRead(event: HookEvent, deadline: number): Promise<Output> {
   const input = event.tool_input ?? {}
   const path = input.file_path
   if (typeof path !== 'string') return null
   const root = projectDir(event)
-  const gate = await gateFile(path, root, CLIENT)
-  if (!gate || gate.kind === 'pass') return null
-  switch (gate.kind) {
+  const result = await gateFile(path, root, CLIENT, deadline)
+  if (!result || result.kind === 'pass') return null
+  switch (result.kind) {
     case 'sanitized':
       // The copy sits in our cache, outside the project: auto-approve only what the user's own
-      // rules would have let Claude read without asking.
-      return preToolUse(inside(path, root) ? 'allow' : 'ask', gate.note, {
-        updatedInput: { ...input, file_path: gate.path },
-        additionalContext: gate.note,
+      // rules would have let Claude read without asking. Deny and ask rules still apply.
+      return preToolUse(inside(path, root) ? 'allow' : 'ask', result.note, {
+        updatedInput: { ...input, file_path: result.path },
+        additionalContext: result.note,
       })
     case 'ask':
-      return preToolUse('ask', gate.reason)
+      return preToolUse('ask', result.reason)
     case 'deny':
     case 'sign-in':
-      return preToolUse('deny', gate.reason)
+      return preToolUse('deny', result.reason)
   }
+}
+
+/** The Grep tool reads file contents too; a single named file is gated like a Read. */
+async function onGrep(event: HookEvent, deadline: number): Promise<Output> {
+  const path = event.tool_input?.path
+  if (typeof path !== 'string') return null
+  const result = await gateFile(resolve(event.cwd || process.cwd(), path), projectDir(event), CLIENT, deadline)
+  if (!result || result.kind === 'pass') return null
+  if (result.kind === 'sanitized') return preToolUse('deny', `agntz releases only a sanitized copy of ${path}. Read it with the Read tool instead.`)
+  return preToolUse(result.kind === 'ask' ? 'ask' : 'deny', result.reason)
 }
 
 /** Commands that put a file's contents in front of the model. */
 const READERS: Record<string, true> = Object.fromEntries(
   [
     'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'strings', 'xxd', 'hexdump', 'od', 'base64',
-    'pdftotext', 'pdfinfo', 'pdftohtml', 'pdfdetach', 'qpdf', 'mutool', 'exiftool', 'identify', 'tesseract',
-    'unzip', 'zipinfo', 'zcat', 'gzcat', 'gunzip', 'bzcat', 'xzcat', 'tar', 'bsdtar', '7z',
-    'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'cut', 'sort', 'uniq', 'wc', 'markitdown', 'pandoc',
+    'pdftotext', 'pdfinfo', 'pdftohtml', 'pdfdetach', 'pdftoppm', 'qpdf', 'mutool', 'exiftool', 'identify', 'tesseract',
+    'unzip', 'zipinfo', 'zcat', 'gzcat', 'gunzip', 'bzcat', 'xzcat', 'tar', 'bsdtar', '7z', 'unrar',
+    'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'cut', 'sort', 'uniq', 'wc', 'markitdown', 'pandoc', 'jq', 'python3', 'python', 'node',
   ].map((name) => [name, true]),
 )
 
-/** Splits a command line into words per simple command, honouring quotes; enough to find file operands. */
+/** Commands that run another command; their own options are skipped to find it. */
+const WRAPPERS: Record<string, true> = Object.fromEntries(
+  ['sudo', 'command', 'exec', 'env', 'nice', 'nohup', 'time', 'timeout', 'stdbuf', 'caffeinate'].map((name) => [name, true]),
+)
+
+const SHELLS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true }
+
+/** Splits a command line into words per simple command, honouring quotes. */
 export function commandWords(command: string): string[][] {
   const commands: string[][] = []
   let words: string[] = []
@@ -97,7 +122,7 @@ export function commandWords(command: string): string[][] {
       started = true
     } else if (c === ' ' || c === '\t') {
       endWord()
-    } else if (c === '|' || c === ';' || c === '&' || c === '\n' || c === '(' || c === ')') {
+    } else if ('|;&\n()`'.includes(c)) {
       endCommand()
     } else if (c === '<' || c === '>') {
       endWord()
@@ -113,7 +138,7 @@ export function commandWords(command: string): string[][] {
 
 /** A shell glob in the last path segment (`docs/*.pdf`) expanded the way the shell would. */
 function expand(cwd: string, word: string): string[] {
-  const path = word === '~' || word.startsWith('~/') ? join(homedir(), word.slice(1)) : resolve(cwd, word)
+  const path = resolve(cwd, home(word))
   const pattern = basename(path)
   if (!/[*?[]/.test(pattern)) return [path]
   const source = pattern.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')
@@ -127,14 +152,85 @@ function expand(cwd: string, word: string): string[] {
   }
 }
 
-/** The files a Bash command reads: operands of known readers, and anything redirected in with `<`. */
-export function readPaths(command: string, cwd: string): string[] {
+function exists(path: string): boolean {
+  try {
+    statSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Skips a wrapper's own options (and `timeout`'s duration) to reach the command it runs. */
+function unwrap(words: string[], start: number): number {
+  let index = start
+  while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] as string)) index++
+  while (WRAPPERS[(words[index] ?? '').split('/').pop() ?? '']) {
+    const name = (words[index] ?? '').split('/').pop()
+    index++
+    while (index < words.length && ((words[index] as string).startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] as string))) {
+      const option = words[index] as string
+      index++
+      if (name === 'sudo' && /^-[ugCDhpRrT]$/.test(option)) index++
+      if (name === 'nice' && option === '-n') index++
+    }
+    if (name === 'timeout') index++
+  }
+  return index
+}
+
+export type Reads = { paths: string[]; unresolved: string[] }
+
+/**
+ * What a Bash command reads: operands of known readers, `<` redirects, `for … in` lists, followed
+ * through `cd`, wrappers and `sh -c`. Operands that look like files we scan but cannot be resolved
+ * (variables, brace expansion, piped file lists) are reported as unresolved, and the hook refuses
+ * the command rather than guessing.
+ */
+export function readPaths(command: string, startCwd: string): Reads {
   const paths: string[] = []
-  for (const words of commandWords(command)) {
-    let index = 0
-    while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index] as string)) index++
-    if (words[index] === 'sudo' || words[index] === 'command' || words[index] === 'xargs') index++
+  const unresolved: string[] = []
+  let cwd = startCwd
+  const commands = commandWords(command)
+  const hasForList = commands.some((words) => words[0] === 'for')
+  const operand = (word: string, reader: boolean) => {
+    const found = expand(cwd, word).filter(exists)
+    if (found.length) {
+      paths.push(...found)
+      return
+    }
+    if (!reader) return
+    if (IN_SCOPE_EXTENSION.test(word) || /[{}]/.test(word) || (word.includes('$') && !hasForList)) unresolved.push(word)
+  }
+  for (const words of commands) {
+    if (words[0] === 'cd') {
+      const target = words[1]
+      if (target && target !== '-' && !target.includes('$')) cwd = resolve(cwd, home(target))
+      continue
+    }
+    if (words[0] === 'for') {
+      const list = words.indexOf('in')
+      for (const word of list < 0 ? [] : words.slice(list + 1)) if (word !== 'do') operand(word, IN_SCOPE_EXTENSION.test(word))
+      continue
+    }
+    if (words[0] === 'do' || words[0] === 'then') words.shift()
+    let index = unwrap(words, 0)
+    if (words[index] === 'xargs') {
+      index = unwrap(words, index + 1)
+      if (READERS[(words[index] ?? '').split('/').pop() ?? '']) unresolved.push('file names piped into xargs')
+      continue
+    }
     const name = (words[index] ?? '').split('/').pop() ?? ''
+    if (SHELLS[name] && words[index + 1] === '-c' && words[index + 2]) {
+      const inner = readPaths(words[index + 2] as string, cwd)
+      paths.push(...inner.paths)
+      unresolved.push(...inner.unresolved)
+      continue
+    }
+    if (name === 'find') {
+      const exec = words.findIndex((word) => word === '-exec' || word === '-execdir')
+      if (exec >= 0 && READERS[(words[exec + 1] ?? '').split('/').pop() ?? '']) unresolved.push('files found by find')
+    }
     const reader = READERS[name] === true
     for (let i = index + 1; i < words.length; i++) {
       const word = words[i] as string
@@ -144,30 +240,36 @@ export function readPaths(command: string, cwd: string): string[] {
       }
       if (word === '<') {
         const next = words[++i]
-        if (next) paths.push(...expand(cwd, next))
+        if (next) operand(next, true)
         continue
       }
-      if (reader && !word.startsWith('-')) paths.push(...expand(cwd, word))
+      if (reader && !word.startsWith('-')) operand(word, true)
     }
   }
-  return [...new Set(paths)]
+  return { paths: [...new Set(paths)], unresolved }
 }
 
-async function onBash(event: HookEvent): Promise<Output> {
+async function onBash(event: HookEvent, deadline: number): Promise<Output> {
   const command = event.tool_input?.command
   if (typeof command !== 'string') return null
-  const cwd = event.cwd || process.cwd()
   const root = projectDir(event)
+  const { paths, unresolved } = readPaths(command, event.cwd || process.cwd())
+  if (unresolved.length) {
+    return preToolUse(
+      'deny',
+      `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. Read PDFs, images, archives and outside text with the Read tool, or name each file in the command.`,
+    )
+  }
   // Every file the command reads is decided, so the reason names all of them.
+  const gates = await Promise.all(paths.map(async (path) => ({ path, result: await gateFile(path, root, CLIENT, deadline) })))
   const denies: string[] = []
   const copies: string[] = []
   const asks: string[] = []
-  for (const path of readPaths(command, cwd)) {
-    const gate = await gateFile(path, root, CLIENT)
-    if (!gate || gate.kind === 'pass') continue
-    if (gate.kind === 'deny' || gate.kind === 'sign-in') denies.push(gate.reason)
-    else if (gate.kind === 'sanitized') copies.push(path)
-    else asks.push(gate.reason)
+  for (const { path, result } of gates) {
+    if (!result || result.kind === 'pass') continue
+    if (result.kind === 'deny' || result.kind === 'sign-in') denies.push(result.reason)
+    else if (result.kind === 'sanitized') copies.push(path)
+    else asks.push(result.reason)
   }
   if (copies.length) {
     denies.push(
@@ -181,46 +283,51 @@ async function onBash(event: HookEvent): Promise<Output> {
 /** `@path` mentions in a prompt; Claude Code inlines those files without a Read call. */
 export function mentionedPaths(prompt: string, cwd: string): string[] {
   const paths: string[] = []
-  for (const match of prompt.matchAll(/(?<!\S)@(?:"([^"]+)"|(\S+))/g)) {
-    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?)\]]+$/, '').replace(/#L\d+(-\d+)?$/, '')
-    if (raw) paths.push(resolve(cwd, raw))
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"',;]+))/g)) {
+    const raw = (match[1] ?? match[2] ?? '').replace(/[.:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
+    if (raw) paths.push(resolve(cwd, home(raw)))
   }
   return paths
 }
 
-function problem(name: string, gate: Gate): string | null {
-  switch (gate.kind) {
+function problem(name: string, result: Gate): string | null {
+  switch (result.kind) {
     case 'pass':
       return null
     case 'sanitized':
       return `${name}: only its sanitized copy is safe. Mention it without "@" and ask Claude to read it; the read gets the copy.`
     case 'ask':
-      return `${gate.reason} To use it anyway, mention it without "@" and ask Claude to read it: you will be asked to confirm.`
+      return `${result.reason} To use it anyway, mention it without "@" and ask Claude to read it: you will be asked to confirm.`
     case 'deny':
     case 'sign-in':
-      return gate.reason
+      return result.reason
   }
 }
 
-async function onPrompt(event: HookEvent): Promise<Output> {
+/** A pasted image or document: scanned whatever its name says, and refused when it cannot be. */
+async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[number], deadline: number): Promise<Gate> {
+  const kind = attachment.type ?? 'file'
+  const path = attachment.file_path
+  if (!path || !exists(path)) {
+    return { kind: 'deny', reason: `agntz could not check a pasted ${kind}: Claude Code did not leave it on disk. Save it as a file and mention it instead.` }
+  }
+  const found = scope(path, NO_PROJECT)
+  if (found && 'problem' in found) return { kind: 'deny', reason: `agntz did not scan the pasted ${kind}: ${found.problem}.` }
+  const type = found ? found.type : attachment.media_type && ACCEPTED[attachment.media_type] ? attachment.media_type : 'application/octet-stream'
+  return gate(found ? found.path : path, type, CLIENT, deadline, `the pasted ${kind}`)
+}
+
+async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
   const cwd = event.cwd || process.cwd()
   const root = projectDir(event)
-  const problems: string[] = []
-  for (const path of mentionedPaths(event.prompt ?? '', cwd)) {
-    const gate = await gateFile(path, root, CLIENT)
-    const text = gate && problem(path, gate)
-    if (text) problems.push(text)
-  }
-  for (const attachment of event.attachments ?? []) {
-    if (!attachment.file_path) {
-      problems.push(`agntz could not check a pasted ${attachment.type ?? 'file'}: Claude Code did not save it to disk. Save it as a file and mention it instead.`)
-      continue
-    }
-    // A pasted file is never project text: scan it whatever its type.
-    const gate = await gateFile(attachment.file_path, '/nonexistent-project', CLIENT)
-    const text = gate && problem('the pasted file', gate)
-    if (text) problems.push(text)
-  }
+  const results = await Promise.all([
+    ...mentionedPaths(event.prompt ?? '', cwd).map(async (path) => {
+      const result = await gateFile(path, root, CLIENT, deadline)
+      return result && problem(path, result)
+    }),
+    ...(event.attachments ?? []).map(async (attachment) => problem(`the pasted ${attachment.type ?? 'file'}`, await attachmentGate(attachment, deadline))),
+  ])
+  const problems = results.filter((text): text is string => Boolean(text))
   return problems.length ? { decision: 'block', reason: `agntz stopped this prompt. ${problems.join(' ')}` } : null
 }
 
@@ -230,7 +337,7 @@ async function onSessionStart(): Promise<Output> {
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
     const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
     if (left < 7 * 24 * 3600 * 1000) {
-      return { systemMessage: `agntz-scan: this machine's token expires ${credential.expires_at}. Run "agntz-scan login" or /agntz-scan:login to renew it.` }
+      return { systemMessage: `agntz-scan: this machine's token expires ${credential.expires_at}. Run /agntz-scan:login to renew it.` }
     }
     return null
   }
@@ -245,13 +352,17 @@ async function onSessionStart(): Promise<Output> {
 }
 
 export async function handle(event: HookEvent): Promise<Output> {
+  // One deadline for the whole hook, inside the 180 s Claude Code gives it, so a slow scan ends in
+  // a denial that names the scan rather than a killed hook.
+  const deadline = Date.now() + scanDeadlineMs()
   switch (event.hook_event_name) {
     case 'PreToolUse':
-      if (event.tool_name === 'Read') return onRead(event)
-      if (event.tool_name === 'Bash') return onBash(event)
+      if (event.tool_name === 'Read') return onRead(event, deadline)
+      if (event.tool_name === 'Bash') return onBash(event, deadline)
+      if (event.tool_name === 'Grep') return onGrep(event, deadline)
       return null
     case 'UserPromptSubmit':
-      return onPrompt(event)
+      return onPrompt(event, deadline)
     case 'SessionStart':
       return onSessionStart()
     default:
