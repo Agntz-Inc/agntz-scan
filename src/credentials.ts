@@ -28,10 +28,11 @@ export function store(): Store {
   const forced = process.env.AGNTZ_SCAN_CREDENTIAL_STORE
   if (forced === 'file' || forced === 'keychain' || forced === 'secret-service') return forced
   if (process.platform === 'darwin') return 'keychain'
-  // secret-tool has no --version; a search that finds nothing exits 0 or 1 when the service answers.
+  // secret-tool has no --version; a search exits 0 when the service answers (with or without
+  // matches) and 1 when it cannot reach a keyring.
   if (process.platform === 'linux' && process.env.DBUS_SESSION_BUS_ADDRESS) {
     const probe = run('secret-tool', ['search', 'service', SERVICE, 'account', '__probe__'])
-    if (!probe.error && (probe.status === 0 || probe.status === 1)) return 'secret-service'
+    if (!probe.error && probe.status === 0) return 'secret-service'
   }
   return 'file'
 }

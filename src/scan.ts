@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ApiError, type Decision, downloadReleased, json, type Release, type Scan, TERMINAL, upload } from './api.ts'
-import { account, cacheDir } from './config.ts'
+import { account, cacheDir, configDir } from './config.ts'
 import type { Credential } from './credentials.ts'
 import { MAX_BYTES } from './scope.ts'
 
@@ -114,22 +114,26 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /**
- * The newest engine version seen on this machine. Each version seen is its own file, so two hooks
- * recording different versions at once can never leave the older one as the answer.
+ * The newest engine version seen on this machine for this API and account. Kept with the
+ * configuration, not the cache, so clearing the cache cannot bring back a superseded scan; each
+ * version seen is its own empty file, so two hooks recording at once never roll it back.
  */
-function newestEngine(dir: string): string | null {
+const enginesDir = (credential: Credential) => join(configDir(), 'engines', account(), hash(credential.account_email, 16))
+
+function newestEngine(credential: Credential): string | null {
   let names: string[] = []
   try {
-    names = readdirSync(join(dir, 'engines'))
+    names = readdirSync(enginesDir(credential))
   } catch {
     return null
   }
-  const versions = names.map((name) => decodeURIComponent(name))
+  const versions = names.filter((name) => name.startsWith('v=')).map((name) => decodeURIComponent(name.slice(2)))
   return versions.length ? versions.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b)) : null
 }
 
-function recordEngine(dir: string, version: string): void {
-  writeAtomic(join(dir, 'engines', encodeURIComponent(version)), '')
+function recordEngine(credential: Credential, version: string): void {
+  mkdirSync(enginesDir(credential), { recursive: true, mode: 0o700 })
+  writeFileSync(join(enginesDir(credential), `v=${encodeURIComponent(version)}`), '', { mode: 0o600 })
 }
 
 /** A presign answer is a reference without a decision, even for a finished replay: read the scan. */
@@ -182,22 +186,23 @@ export async function scanFile(credential: Credential, path: string, contentType
   // The engine reads the file's name too, so the same bytes under another name or type are another scan.
   const identity = `${sha}-${hash(`${contentType}|${name}`, 12)}`
   const entryPath = join(dir, 'scans', `${identity}.json`)
-  const engine = newestEngine(dir)
+  const engine = newestEngine(credential)
 
   const hit = readJson<Entry>(entryPath)
   if (hit && hit.sha256 === sha && Date.now() - hit.cached_at < RETENTION_MS) {
     // One small authenticated request: a revoked token or an unreachable API still denies (D-2),
     // and the decision applied is the one the API holds, not the local copy of it.
-    let scan: Scan
+    let scan: Scan | null = null
     try {
       scan = await json<Scan>('GET', `/scans/${encodeURIComponent(hit.scan_id)}`, { token, deadline })
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) throw error
-      throw new ScanRequestFailed(hit.scan_id, error)
+      // A scan deleted or expired since is not an answer: the file is scanned again below.
+      if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error)
     }
     // A cached decision stands while the engine that made it is the newest one seen here (D-8).
     const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
-    if (scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
+    if (scan && scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
       if (!wantsCopy(scan)) {
         prune(dir)
         return verdict(scan, null, true)
@@ -227,18 +232,22 @@ export async function scanFile(credential: Credential, path: string, contentType
         key = `${base}-${Date.now()}`
         continue
       }
-      if (ref.status === 'awaiting_upload' && ref.upload) await upload(ref.upload, data, name, contentType, deadline)
+      const uploaded = ref.status === 'awaiting_upload' && Boolean(ref.upload)
+      if (uploaded && ref.upload) await upload(ref.upload, data, name, contentType, deadline)
       const scan = await finish(token, ref.id, deadline)
       if (scan.status !== 'succeeded' || !scan.decision) {
         throw new ScanFailed(scan.id, scan.error?.code ?? (scan.status === 'succeeded' ? 'no_decision' : scan.status))
       }
       const version = await engineOf(token, scan.id, deadline)
-      const newest = newestEngine(dir)
-      if (version && newest && compareVersions(version, newest) < 0 && attempt < 3) {
+      const newest = newestEngine(credential)
+      // A replay made by an older engine is scanned again under a key naming the newer one. A scan
+      // just uploaded is the server's current answer and is taken as is (one credit, no loop).
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded) {
+        if (key === `${base}-${newest}`) throw new ScanFailed(scan.id, 'stale_engine')
         key = `${base}-${newest}`
         continue
       }
-      if (version) recordEngine(dir, version)
+      if (version) recordEngine(credential, version)
       let sanitized: string | null = null
       if (wantsCopy(scan)) {
         try {

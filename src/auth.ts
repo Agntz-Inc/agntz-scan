@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -76,22 +76,38 @@ function alive(pid: number | undefined): boolean {
 }
 
 /**
- * Runs `body` holding the sign-in lock. The lock file carries its owner's token, so an owner whose
- * lock was taken over as stale never removes its successor's. Every read-modify-write of the
- * pending sign-in goes through here.
+ * Runs `body` holding the sign-in lock. The lock file names its owner's process; it is stale only
+ * when that process is gone, and a stale lock is taken over by renaming it away, which exactly one
+ * waiter can do. A live owner's lock is never removed by anyone else. Every read-modify-write of
+ * the pending sign-in goes through here.
  */
 async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promise<T> {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 })
-  const owner = randomUUID()
+  const owner = `${process.pid}:${randomUUID()}`
   for (;;) {
     try {
       writeFileSync(lockPath(), owner, { flag: 'wx', mode: 0o600 })
       break
-    } catch {
+    } catch (error) {
+      // Only an existing lock means wait; anything else (an unwritable directory) is reported.
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+      let holder = ''
       try {
-        if (Date.now() - statSync(lockPath()).mtimeMs > 60_000) rmSync(lockPath(), { force: true })
+        holder = readFileSync(lockPath(), 'utf8')
       } catch {
-        // released meanwhile
+        continue // released meanwhile: try again at once
+      }
+      if (!alive(Number(holder.split(':')[0]))) {
+        const aside = `${lockPath()}.${randomUUID()}`
+        try {
+          renameSync(lockPath(), aside)
+          // Renamed someone else's fresh lock after all (it changed since it was read): put it back.
+          if (readFileSync(aside, 'utf8') !== holder) renameSync(aside, lockPath())
+          else rmSync(aside, { force: true })
+        } catch {
+          // another waiter took it over first
+        }
+        continue
       }
       if (Date.now() + 100 > deadline) throw new Error('another agntz-scan process is starting a sign-in')
       await sleep(100)
@@ -103,7 +119,7 @@ async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promi
     try {
       if (readFileSync(lockPath(), 'utf8') === owner) rmSync(lockPath(), { force: true })
     } catch {
-      // taken over and released
+      // already gone
     }
   }
 }
@@ -186,16 +202,17 @@ export async function waitForApproval(value: Pending): Promise<Credential> {
 }
 
 /**
- * A foreground `agntz-scan login`: reuses a code a hook is already polling for (the browser shows
- * it once), or starts one that this process polls, so hooks running meanwhile reuse it too.
+ * A foreground `agntz-scan login`. Reuses a code already waiting, so the browser shows one; when
+ * another live process polls for it, `owner` is false and this process only watches for the token
+ * that process stores. Otherwise this process polls, and hooks running meanwhile reuse its code.
  */
-export async function beginLogin(client: string): Promise<Pending> {
+export async function beginLogin(client: string): Promise<{ pending: Pending; owner: boolean }> {
   return exclusive(Date.now() + 30_000, async () => {
     const existing = pending()
-    if (existing) return existing
-    const value = { ...(await start(client, Date.now() + 30_000)), poller_pid: process.pid }
+    if (existing && alive(existing.poller_pid) && existing.poller_pid !== process.pid) return { pending: existing, owner: false }
+    const value = { ...(existing ?? (await start(client, Date.now() + 30_000))), poller_pid: process.pid }
     writePending(value)
-    return value
+    return { pending: value, owner: true }
   })
 }
 

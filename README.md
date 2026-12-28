@@ -41,14 +41,18 @@ npx agntz-scan init
 | Markdown and plain text | only from outside the project, or untracked by git inside it |
 | source code and every other type | never; it is not uploaded |
 
-Files are scanned when Claude reads them with the Read or Grep tool, when a shell command reads them
-(`cat`, `pdftotext`, `head` and other readers, also after `cd`, inside `sh -c` and `for` loops), and
-when you mention them with `@` or paste them into the prompt. A shell command whose files cannot be
-told from the command line (`xargs`, `find -exec`, variables, brace expansion) is refused, with a
-pointer to the Read tool. A file is uploaded once: the decision is cached on this machine by the
-file's SHA-256, its type and the engine version, and a repeat on the same token replays the earlier
-scan. Each read of a cached file still makes one small request, so a revoked token or an unreachable
-API stops it too.
+Files are scanned when Claude reads them with the Read or Grep tool, when you mention them with `@`
+or paste them into the prompt, and when a shell command names them: every existing file a command
+names is scanned before it runs, unless the command is one that never prints a file (`cp`, `mv`,
+`rm`, `ls`, `mkdir`, `echo` and a few others). A command whose files cannot be told from the command
+line is refused, with a pointer to the Read tool: a variable or brace expansion among a reader's
+operands, file names fed through `xargs`, `find -exec` or `parallel`, commands piped into a shell or
+built by `eval`, and a glob or PDF name after a `cd` into a directory that cannot be worked out.
+
+A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
+and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one
+small request, so a revoked token or an unreachable API stops it too, and the decision applied is
+the one the API holds. When the scanning engine is updated, files are scanned again by the new one.
 
 What leaves your machine: the bytes of in-scope files, their names and sizes, to `app.agntz.io` and
 the storage it signs an upload for. Results are kept 30 days and are visible to you, and to your
@@ -103,9 +107,9 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 
 ## Known limits
 
-- The shell check is a best effort beyond the cases above: a script that opens files by itself
-  (`python parse.py` with the names inside the script) and recursive searches over a directory
-  (`rg pattern ~/Downloads`) are not seen. The Read tool, `@` mentions and pasted files are.
+- The shell check is a best effort beyond the cases above: a program that finds files by itself
+  (a script with the names inside it, `rg pattern ~/Downloads` over a directory) is not seen. The
+  Read tool, `@` mentions and pasted files are.
 - Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
   rule written for one file does not stop Claude reading that file's sanitized copy.
 - A file replaced on disk between the scan and the read is read as replaced.

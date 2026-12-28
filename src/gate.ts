@@ -71,13 +71,13 @@ function decide(name: string, verdict: Verdict): Gate {
 }
 
 /** Scans `path` as `contentType` and says what to do. Every error denies (D-2). */
-export async function gate(path: string, contentType: string, client: string, deadline: number, name = basename(path)): Promise<Gate> {
+export async function gate(path: string, contentType: string, client: string, deadline: number, name = basename(path), filename = basename(path)): Promise<Gate> {
   const credential = load()
   if (!credential || (credential.expires_at && Date.parse(credential.expires_at) <= Date.now())) {
     return signIn(client, `agntz scans ${name} before Claude reads it, and this machine is not signed in to agntz.`, deadline)
   }
   try {
-    return decide(name, await scanFile(credential, path, contentType, deadline))
+    return decide(name, await scanFile(credential, path, contentType, deadline, filename))
   } catch (error) {
     if (error instanceof ApiError && UNAUTHORIZED[error.code]) {
       remove()
@@ -103,5 +103,6 @@ export async function gateFile(path: string, projectDir: string, client: string,
   const found = scope(path, projectDir)
   if (!found) return null
   if ('problem' in found) return { kind: 'deny', reason: `agntz did not scan ${basename(path)}: ${found.problem}, so it may not be read.` }
-  return gate(found.path, found.type, client, deadline, basename(path))
+  // The bytes come from the link's target; the name the engine judges is the one the agent asked for.
+  return gate(found.path, found.type, client, deadline, basename(path), basename(path))
 }

@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { ApiError, describe, json } from './api.ts'
 import { beginLogin, openBrowser, type Pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
@@ -40,17 +41,27 @@ async function login(args: string[]): Promise<number> {
     })
     return 0
   }
-  const value = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
+  const before = load()?.token_id
+  const { pending: value, owner } = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
   console.log(`To connect this machine, approve code ${value.user_code} at:\n  ${value.verification_uri_complete}\n`)
   if (!args.includes('--no-browser')) openBrowser(value.verification_uri_complete)
   console.log('Waiting for the approval…')
+  // A token stored since this login began is this sign-in's, whoever collected it.
+  const fresh = () => {
+    const current = load()
+    return current && current.token_id !== before ? current : null
+  }
   let credential = null
-  try {
-    credential = await waitForApproval(value)
-  } catch (error) {
-    // A hook's background poller may have collected the same code first and stored the token.
-    credential = error instanceof ApiError && error.code === 'expired_token' ? load() : null
-    if (!credential) throw error
+  if (owner) {
+    try {
+      credential = await waitForApproval(value)
+    } catch (error) {
+      credential = error instanceof ApiError && error.code === 'expired_token' ? fresh() : null
+      if (!credential) throw error
+    }
+  } else {
+    while (!(credential = fresh()) && Date.now() < value.expires_at) await sleep(1_000)
+    if (!credential) throw new ApiError(400, 'expired_token', 'the code expired before it was approved')
   }
   console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? 'never'}).`)
   return 0

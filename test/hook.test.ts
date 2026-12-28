@@ -188,6 +188,19 @@ describe('Read', () => {
     assert.equal(decision(await handle(read(path))).permissionDecision, 'deny')
   })
 
+  test('untracked text outside any repository is scanned whatever the locale', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'original' }
+    const outside = join(mkdtempSync(join(tmpdir(), 'agntz-nogit-')), 'notes.md')
+    writeFileSync(outside, '# notes')
+    process.env.LC_ALL = 'de_DE.UTF-8'
+    try {
+      assert.equal(await handle(read(outside)), null)
+      assert.equal(api.count('POST /scans/presign'), 1)
+    } finally {
+      delete process.env.LC_ALL
+    }
+  })
+
   test('tracked text is not uploaded when git cannot read its index', async () => {
     const tracked = file('NOTES.md', '# tracked')
     execFileSync('git', ['-C', project, 'add', 'NOTES.md'])
@@ -221,6 +234,17 @@ describe('UserPromptSubmit', () => {
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'summarise (@docs/brief.pdf#5-10), please' })
     assert.equal(out?.decision, 'block')
     assert.match(String(out?.reason), /finding:x/)
+  })
+
+  test('a pasted tracked file without an extension is not uploaded; an image with an odd name is', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:qr'] }
+    const license = file('LICENSE', 'MIT')
+    execFileSync('git', ['-C', project, 'add', 'LICENSE'])
+    const prompt = (attachment: NonNullable<HookEvent['attachments']>[number]) =>
+      handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [attachment] })
+    assert.equal(await prompt({ type: 'document', file_path: license }), null)
+    assert.equal(api.count('POST /scans/presign'), 0)
+    assert.equal((await prompt({ type: 'image', media_type: 'image/png', file_path: file('shot.heic', 'png') }))?.decision, 'block')
   })
 
   test('a pasted source file is not uploaded', async () => {
@@ -310,7 +334,17 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths("awk '{print $1}' notes.txt | sort"), ['notes.txt'])
   assert.deepEqual(readPaths("grep -n '$HOME' notes.txt", dir).unresolved, [])
   assert.deepEqual(readPaths('pdftotext -f 1 -l 2 docs/a.pdf docs/a.txt', dir), { paths: [join(dir, 'docs/a.pdf')], unresolved: [] })
-  assert.deepEqual(readPaths('cat docs/missing.pdf', dir).unresolved, ['docs/missing.pdf'])
+  assert.deepEqual(paths('python3 extract.py docs/a.pdf'), ['docs/a.pdf'])
+  assert.deepEqual(paths("python3 -c 'import sys; print(sys.argv)' docs/b.pdf"), ['docs/b.pdf'])
+  assert.deepEqual(paths('grep --regexp=x notes.txt; sed -ep notes.txt; rg -e x -- docs/a.pdf'), ['notes.txt', 'docs/a.pdf'])
+  assert.deepEqual(paths('if grep -q x docs/a.pdf; then echo y; fi; { cat docs/b.pdf; }'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('bash build.sh < notes.txt'), ['notes.txt'])
+  assert.deepEqual(paths("grep -A 3 'x$' notes.txt; awk -v n=1 -F , '{print $n}' notes.txt"), ['notes.txt'])
+  assert.deepEqual(readPaths('cat docs/missing.pdf', dir), { paths: [], unresolved: [] })
+  for (const command of ["echo 'cat docs/a.pdf' | sh", 'eval "cat docs/a.pdf"', 'ls docs | parallel cat', 'cd "$(git rev-parse --show-toplevel)" && cat *.pdf']) {
+    assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
+  }
+  assert.deepEqual(readPaths('cd "$(git rev-parse --show-toplevel)" && grep -rn foo src && cat package.json', dir).unresolved, [])
 })
 
 test('@ mentions resolve quotes, parentheses, line ranges and the home directory', () => {

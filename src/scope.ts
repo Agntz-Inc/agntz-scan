@@ -69,12 +69,26 @@ function tracked(path: string): boolean | null {
     stdio: ['ignore', 'ignore', 'pipe'],
     encoding: 'utf8',
     timeout: 5_000,
+    // English messages whatever the user's locale, and no GIT_DIR from the agent's environment.
+    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C', GIT_DIR: undefined, GIT_WORK_TREE: undefined },
   })
   if (result.status === 0) return true
   if (result.status === 1) return false
-  // Outside any repository nothing tracks it; every other fatal error leaves the answer unknown.
-  if (result.status === 128 && /not a git repository/i.test(result.stderr ?? '')) return false
+  // Only ordinary discovery finding no repository means nothing tracks it; a repository git
+  // cannot open (a broken index or .git) leaves the answer unknown.
+  if (result.status === 128 && /not a git repository \(or any of the parent directories\)/.test(result.stderr ?? '')) return false
   return null
+}
+
+/** Whether `path` is the user's tracked project work (never uploaded); null when git cannot say. */
+export function projectWork(path: string, projectDir: string): boolean | null {
+  let target = path
+  try {
+    target = realpathSync(path)
+  } catch {
+    return false
+  }
+  return inside(target, projectDir) ? tracked(target) : false
 }
 
 function typeOf(path: string, projectDir: string): string | null | { problem: string } {

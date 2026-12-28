@@ -57,7 +57,7 @@ test('a foreground login and a hook started at the same time show one code', asy
   isolate(api)
   api.reset()
   api.approveAfter = 1000
-  const [code] = await Promise.all([beginLogin('Claude Code'), ensureSignInStarted('Claude Code', Date.now() + 10_000)])
+  const [{ pending: code }] = await Promise.all([beginLogin('Claude Code'), ensureSignInStarted('Claude Code', Date.now() + 10_000)])
   const again = await ensureSignInStarted('Claude Code', Date.now() + 10_000)
   assert.equal(again.device_code, code.device_code)
   assert.equal(api.count('POST /cli-auth'), 1)

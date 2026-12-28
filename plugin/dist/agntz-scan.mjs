@@ -4,6 +4,7 @@
 // src/cli.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { resolve as resolve4 } from "node:path";
+import { setTimeout as sleep4 } from "node:timers/promises";
 
 // src/api.ts
 import { setTimeout as sleep } from "node:timers/promises";
@@ -155,7 +156,7 @@ async function downloadReleased(token, scanId, deadline) {
 // src/auth.ts
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { hostname } from "node:os";
 import { join as join3 } from "node:path";
 import { setTimeout as sleep2 } from "node:timers/promises";
@@ -174,7 +175,7 @@ function store() {
   if (process.platform === "darwin") return "keychain";
   if (process.platform === "linux" && process.env.DBUS_SESSION_BUS_ADDRESS) {
     const probe = run("secret-tool", ["search", "service", SERVICE, "account", "__probe__"]);
-    if (!probe.error && (probe.status === 0 || probe.status === 1)) return "secret-service";
+    if (!probe.error && probe.status === 0) return "secret-service";
   }
   return "file";
 }
@@ -295,15 +296,28 @@ function alive(pid) {
 }
 async function exclusive(deadline, body) {
   mkdirSync2(configDir(), { recursive: true, mode: 448 });
-  const owner = randomUUID();
+  const owner = `${process.pid}:${randomUUID()}`;
   for (; ; ) {
     try {
       writeFileSync2(lockPath(), owner, { flag: "wx", mode: 384 });
       break;
-    } catch {
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+      let holder = "";
       try {
-        if (Date.now() - statSync(lockPath()).mtimeMs > 6e4) rmSync(lockPath(), { force: true });
+        holder = readFileSync2(lockPath(), "utf8");
       } catch {
+        continue;
+      }
+      if (!alive(Number(holder.split(":")[0]))) {
+        const aside = `${lockPath()}.${randomUUID()}`;
+        try {
+          renameSync2(lockPath(), aside);
+          if (readFileSync2(aside, "utf8") !== holder) renameSync2(aside, lockPath());
+          else rmSync(aside, { force: true });
+        } catch {
+        }
+        continue;
       }
       if (Date.now() + 100 > deadline) throw new Error("another agntz-scan process is starting a sign-in");
       await sleep2(100);
@@ -382,10 +396,10 @@ async function waitForApproval(value) {
 async function beginLogin(client) {
   return exclusive(Date.now() + 3e4, async () => {
     const existing = pending();
-    if (existing) return existing;
-    const value = { ...await start(client, Date.now() + 3e4), poller_pid: process.pid };
+    if (existing && alive(existing.poller_pid) && existing.poller_pid !== process.pid) return { pending: existing, owner: false };
+    const value = { ...existing ?? await start(client, Date.now() + 3e4), poller_pid: process.pid };
     writePending(value);
-    return value;
+    return { pending: value, owner: true };
   });
 }
 function spawnPoller(value) {
@@ -410,7 +424,7 @@ function ensureSignInStarted(client, deadline) {
 }
 
 // src/hooks/claude.ts
-import { readdirSync as readdirSync2, statSync as statSync4 } from "node:fs";
+import { readdirSync as readdirSync2, statSync as statSync3 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename4, dirname as dirname2, extname as extname2, isAbsolute as isAbsolute2, join as join6, relative as relative2, resolve as resolve2 } from "node:path";
 
@@ -419,13 +433,13 @@ import { basename as basename3 } from "node:path";
 
 // src/scan.ts
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync, mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
 import { basename as basename2, join as join5 } from "node:path";
 import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/scope.ts
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { realpathSync, statSync as statSync2 } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
 var MEDIA = {
   ".pdf": "application/pdf",
@@ -480,12 +494,23 @@ function tracked(path) {
   const result = spawnSync2("git", ["-C", dirname(path), "ls-files", "--error-unmatch", "--", path], {
     stdio: ["ignore", "ignore", "pipe"],
     encoding: "utf8",
-    timeout: 5e3
+    timeout: 5e3,
+    // English messages whatever the user's locale, and no GIT_DIR from the agent's environment.
+    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C", GIT_DIR: void 0, GIT_WORK_TREE: void 0 }
   });
   if (result.status === 0) return true;
   if (result.status === 1) return false;
-  if (result.status === 128 && /not a git repository/i.test(result.stderr ?? "")) return false;
+  if (result.status === 128 && /not a git repository \(or any of the parent directories\)/.test(result.stderr ?? "")) return false;
   return null;
+}
+function projectWork(path, projectDir2) {
+  let target = path;
+  try {
+    target = realpathSync(path);
+  } catch {
+    return false;
+  }
+  return inside(target, projectDir2) ? tracked(target) : false;
 }
 function typeOf(path, projectDir2) {
   const extension = extname(path).toLowerCase();
@@ -502,7 +527,7 @@ function scope(path, projectDir2) {
   let named;
   try {
     target = realpathSync(path);
-    if (!statSync2(target).isFile()) return null;
+    if (!statSync(target).isFile()) return null;
     named = join4(realpathSync(dirname(resolve(path))), basename(path));
   } catch {
     return null;
@@ -562,7 +587,7 @@ function readJson(path) {
 function prune(dir) {
   const marker = join5(dir, "pruned");
   try {
-    if (Date.now() - statSync3(marker).mtimeMs < 24 * 3600 * 1e3) return;
+    if (Date.now() - statSync2(marker).mtimeMs < 24 * 3600 * 1e3) return;
   } catch {
   }
   for (const sub of ["scans", "released"]) {
@@ -575,7 +600,7 @@ function prune(dir) {
     for (const name of names) {
       const path = join5(dir, sub, name);
       try {
-        if (Date.now() - statSync3(path).mtimeMs > RETENTION_MS) rmSync2(path, { recursive: true, force: true });
+        if (Date.now() - statSync2(path).mtimeMs > RETENTION_MS) rmSync2(path, { recursive: true, force: true });
       } catch {
       }
     }
@@ -592,18 +617,20 @@ function compareVersions(a, b) {
   }
   return 0;
 }
-function newestEngine(dir) {
+var enginesDir = (credential) => join5(configDir(), "engines", account(), hash(credential.account_email, 16));
+function newestEngine(credential) {
   let names = [];
   try {
-    names = readdirSync(join5(dir, "engines"));
+    names = readdirSync(enginesDir(credential));
   } catch {
     return null;
   }
-  const versions = names.map((name) => decodeURIComponent(name));
+  const versions = names.filter((name) => name.startsWith("v=")).map((name) => decodeURIComponent(name.slice(2)));
   return versions.length ? versions.reduce((a, b) => compareVersions(a, b) >= 0 ? a : b) : null;
 }
-function recordEngine(dir, version) {
-  writeAtomic(join5(dir, "engines", encodeURIComponent(version)), "");
+function recordEngine(credential, version) {
+  mkdirSync3(enginesDir(credential), { recursive: true, mode: 448 });
+  writeFileSync3(join5(enginesDir(credential), `v=${encodeURIComponent(version)}`), "", { mode: 384 });
 }
 async function finish(token, scanId, deadline) {
   let delay = 0;
@@ -634,25 +661,25 @@ function verdict(scan2, sanitizedPath, cached) {
 }
 async function scanFile(credential, path, contentType, deadline, name = basename2(path)) {
   const { token } = credential;
-  if (statSync3(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
+  if (statSync2(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
   const data = readFileSync3(path);
   if (data.byteLength > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
   const sha = createHash("sha256").update(data).digest("hex");
   const dir = root(credential);
   const identity = `${sha}-${hash(`${contentType}|${name}`, 12)}`;
   const entryPath = join5(dir, "scans", `${identity}.json`);
-  const engine = newestEngine(dir);
+  const engine = newestEngine(credential);
   const hit = readJson(entryPath);
   if (hit && hit.sha256 === sha && Date.now() - hit.cached_at < RETENTION_MS) {
-    let scan2;
+    let scan2 = null;
     try {
       scan2 = await json("GET", `/scans/${encodeURIComponent(hit.scan_id)}`, { token, deadline });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) throw error;
-      throw new ScanRequestFailed(hit.scan_id, error);
+      if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error);
     }
     const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
-    if (scan2.status === "succeeded" && scan2.decision && scan2.sha256 === sha && !stale) {
+    if (scan2 && scan2.status === "succeeded" && scan2.decision && scan2.sha256 === sha && !stale) {
       if (!wantsCopy(scan2)) {
         prune(dir);
         return verdict(scan2, null, true);
@@ -678,18 +705,20 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         key = `${base}-${Date.now()}`;
         continue;
       }
-      if (ref.status === "awaiting_upload" && ref.upload) await upload(ref.upload, data, name, contentType, deadline);
+      const uploaded = ref.status === "awaiting_upload" && Boolean(ref.upload);
+      if (uploaded && ref.upload) await upload(ref.upload, data, name, contentType, deadline);
       const scan2 = await finish(token, ref.id, deadline);
       if (scan2.status !== "succeeded" || !scan2.decision) {
         throw new ScanFailed(scan2.id, scan2.error?.code ?? (scan2.status === "succeeded" ? "no_decision" : scan2.status));
       }
       const version = await engineOf(token, scan2.id, deadline);
-      const newest = newestEngine(dir);
-      if (version && newest && compareVersions(version, newest) < 0 && attempt < 3) {
+      const newest = newestEngine(credential);
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded) {
+        if (key === `${base}-${newest}`) throw new ScanFailed(scan2.id, "stale_engine");
         key = `${base}-${newest}`;
         continue;
       }
-      if (version) recordEngine(dir, version);
+      if (version) recordEngine(credential, version);
       let sanitized = null;
       if (wantsCopy(scan2)) {
         try {
@@ -764,13 +793,13 @@ function decide(name, verdict2) {
   }
   return failure(name, `unknown decision ${String(outcome)}`, verdict2.scanId);
 }
-async function gate(path, contentType, client, deadline, name = basename3(path)) {
+async function gate(path, contentType, client, deadline, name = basename3(path), filename = basename3(path)) {
   const credential = load();
   if (!credential || credential.expires_at && Date.parse(credential.expires_at) <= Date.now()) {
     return signIn(client, `agntz scans ${name} before Claude reads it, and this machine is not signed in to agntz.`, deadline);
   }
   try {
-    return decide(name, await scanFile(credential, path, contentType, deadline));
+    return decide(name, await scanFile(credential, path, contentType, deadline, filename));
   } catch (error) {
     if (error instanceof ApiError && UNAUTHORIZED[error.code]) {
       remove();
@@ -794,7 +823,7 @@ async function gateFile(path, projectDir2, client, deadline) {
   const found = scope(path, projectDir2);
   if (!found) return null;
   if ("problem" in found) return { kind: "deny", reason: `agntz did not scan ${basename3(path)}: ${found.problem}, so it may not be read.` };
-  return gate(found.path, found.type, client, deadline, basename3(path));
+  return gate(found.path, found.type, client, deadline, basename3(path), basename3(path));
 }
 
 // src/hooks/claude.ts
@@ -838,6 +867,9 @@ async function onGrep(event, deadline) {
   if (result.kind === "sanitized") return preToolUse("deny", `agntz releases only a sanitized copy of ${path}. Read it with the Read tool instead.`);
   return preToolUse(result.kind === "ask" ? "ask" : "deny", result.reason);
 }
+var NON_READERS = Object.fromEntries(
+  ["cp", "mv", "rm", "ln", "ls", "mkdir", "rmdir", "touch", "chmod", "chown", "stat", "du", "echo", "printf", "true", "false", "test", "[", "export", "unset", "which", "type", "popd", "sleep", "kill", "mktemp", "open", "xdg-open"].map((name) => [name, true])
+);
 var READERS = Object.fromEntries(
   [
     "cat",
@@ -886,13 +918,46 @@ var READERS = Object.fromEntries(
     "wc",
     "markitdown",
     "pandoc",
-    "jq"
+    "jq",
+    "python",
+    "python3",
+    "node",
+    "ruby",
+    "perl",
+    "deno",
+    "bun"
   ].map((name) => [name, true])
 );
 var WRAPPERS = Object.fromEntries(
-  ["sudo", "command", "exec", "env", "nice", "nohup", "time", "timeout", "stdbuf", "caffeinate"].map((name) => [name, true])
+  ["sudo", "command", "builtin", "exec", "env", "nice", "nohup", "time", "timeout", "stdbuf", "caffeinate"].map((name) => [name, true])
 );
-var SHELLS = { sh: true, bash: true, zsh: true, dash: true };
+var KEYWORDS = Object.fromEntries(
+  ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}"].map((name) => [name, true])
+);
+var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true };
+var RUNNERS = { xargs: true, parallel: true };
+var PATTERN_FIRST = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true };
+var PATTERN_OPTION = /^(-e|-f|--regexp|--expression|--file|--from-file)(=.*)?$|^-[ef].+/;
+var VALUE_OPTIONS = {
+  grep: ["-A", "-B", "-C", "-m", "-d", "-D", "--max-count", "--include", "--exclude"],
+  egrep: ["-A", "-B", "-C", "-m"],
+  fgrep: ["-A", "-B", "-C", "-m"],
+  rg: ["-A", "-B", "-C", "-m", "-g", "-t", "-T", "-M", "-j", "--glob", "--type", "--max-count"],
+  awk: ["-v", "-F"],
+  head: ["-n", "-c"],
+  tail: ["-n", "-c"],
+  cut: ["-d", "-f", "-c", "-b"],
+  sort: ["-k", "-t", "-o"],
+  pdftotext: ["-f", "-l", "-r", "-x", "-y", "-W", "-H", "-enc", "-opw", "-upw"],
+  pdftoppm: ["-f", "-l", "-r", "-scale-to"],
+  tesseract: ["-l", "--psm", "--oem"],
+  python: ["-m", "-W", "-X"],
+  python3: ["-m", "-W", "-X"]
+};
+var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
+var commandName = (word) => (word ?? "").split("/").pop() ?? "";
+var isGlob = (word) => /[*?[]/.test(word);
+var isDynamic = (word) => /[$`{}]/.test(word);
 function commandWords(command) {
   const commands = [];
   let words = [];
@@ -952,7 +1017,7 @@ function expand(cwd, word) {
 }
 function exists(path) {
   try {
-    statSync4(path);
+    statSync3(path);
     return true;
   } catch {
     return false;
@@ -961,8 +1026,8 @@ function exists(path) {
 function unwrap(words, start2) {
   let index = start2;
   while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index++;
-  while (WRAPPERS[(words[index] ?? "").split("/").pop() ?? ""]) {
-    const name = (words[index] ?? "").split("/").pop();
+  while (WRAPPERS[commandName(words[index])]) {
+    const name = commandName(words[index]);
     index++;
     while (index < words.length && (words[index].startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index]))) {
       const option = words[index];
@@ -974,76 +1039,100 @@ function unwrap(words, start2) {
   }
   return index;
 }
-var PATTERN_FIRST = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true };
-var INPUT_THEN_OUTPUT = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true };
-var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 function readPaths(command, startCwd) {
   const paths = [];
   const unresolved = [];
+  const commands = commandWords(command);
   let cwds = [startCwd];
   let cwdKnown = true;
+  const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const loopVars = {};
-  const operand = (word, reader) => {
+  const operand = (word, strict) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
-    if (word.includes("$") || /[{}]/.test(word)) {
-      if (reader) unresolved.push(word);
+    if (isDynamic(word)) {
+      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word);
       return;
     }
     const absolute = isAbsolute2(home(word));
     if (!absolute && !cwdKnown) {
-      if (reader) unresolved.push(`${word} (after a cd it cannot follow)`);
+      if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
       return;
     }
-    const found = (absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists);
-    if (found.length) {
-      paths.push(...found);
-      return;
-    }
-    if (reader && IN_SCOPE_EXTENSION.test(word)) unresolved.push(word);
+    paths.push(...(absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists));
   };
-  for (const words of commandWords(command)) {
-    if (words[0] === "do" || words[0] === "then" || words[0] === "else") words.shift();
-    if (words[0] === "cd") {
-      const target = words[1];
-      if (!target || target === "-" || target.includes("$")) cwdKnown = false;
-      else cwds = [.../* @__PURE__ */ new Set([...cwds, ...cwds.map((cwd) => resolve2(cwd, home(target)))])];
+  for (const original of commands) {
+    const words = [...original];
+    while (words.length && KEYWORDS[words[0]]) words.shift();
+    if (!words.length) continue;
+    if (words[0] === "builtin") words.shift();
+    const head = commandName(words[0]);
+    if (head === "cd" || head === "pushd") {
+      const target = words.slice(1).find((word) => !word.startsWith("-") || word === "-");
+      if (!target || target === "-" || isDynamic(target) || isGlob(target) || /^~[^/]/.test(target)) {
+        cwdKnown = false;
+      } else {
+        const next = cwds.map((cwd) => resolve2(cwd, home(target))).filter((dir) => exists(dir));
+        if (!next.length) cwdKnown = false;
+        cwds = [.../* @__PURE__ */ new Set([...cwds, ...next])];
+      }
       continue;
     }
-    if (words[0] === "for") {
+    if (head === "for") {
+      const variable = words[1];
       const list = words.indexOf("in");
-      if (words[1]) loopVars[words[1]] = true;
-      for (const word of list < 0 ? [] : words.slice(list + 1)) {
-        if (word === "do") continue;
-        const before = unresolved.length;
-        operand(word, true);
-        if (unresolved.length > before && words[1]) delete loopVars[words[1]];
+      if (list < 0) {
+        unresolved.push("a for loop over its arguments");
+        continue;
       }
-      if (list < 0) unresolved.push("a for loop over its arguments");
+      const before = unresolved.length;
+      for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
+      const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
+      if (variable && unresolved.length === before && !hasCd && !assigned) loopVars[variable] = true;
+      continue;
+    }
+    if (head === "eval") {
+      if (words.length > 1) unresolved.push("a command built by eval");
       continue;
     }
     const index = unwrap(words, 0);
     const name = commandName(words[index]);
-    if (name === "xargs" || name === "find" && words.some((word) => /^-(exec|execdir|ok|okdir)$/.test(word))) {
-      const rest = words.slice(index + 1).map(commandName);
-      if (rest.some((word) => READERS[word] || SHELLS[word] || WRAPPERS[word])) unresolved.push(`file names fed through ${name}`);
+    if (!name || NON_READERS[name]) {
+      redirects(words, index, operand);
+      continue;
+    }
+    if (RUNNERS[name] || name === "find" || name === "fd") {
+      let at = -1;
+      if (RUNNERS[name]) at = words.findIndex((word, i) => i > index && !word.startsWith("-") && !/^\d+$/.test(word));
+      else {
+        const exec = words.findIndex((word) => /^(-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(word));
+        at = exec >= 0 ? exec + 1 : -1;
+      }
+      if (at >= 0 && at < words.length && !NON_READERS[commandName(words[unwrap(words, at)])]) unresolved.push(`file names fed through ${name}`);
       continue;
     }
     if (SHELLS[name]) {
       const flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word));
       const code = flag >= 0 ? words[flag + 1] : void 0;
-      if (code && !cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
-      else if (code) {
-        for (const cwd of cwds) {
-          const inner = readPaths(code, cwd);
-          paths.push(...inner.paths);
-          unresolved.push(...inner.unresolved);
+      if (code !== void 0) {
+        if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
+        else {
+          for (const cwd of cwds) {
+            const inner = readPaths(code, cwd);
+            paths.push(...inner.paths);
+            unresolved.push(...inner.unresolved);
+          }
         }
+        redirects(words, index, operand, flag + 1);
+        continue;
       }
-      continue;
+      if (!words.slice(index + 1).some((word) => !word.startsWith("-") && word !== "<" && word !== ">")) {
+        unresolved.push("commands piped into a shell");
+        continue;
+      }
     }
-    const reader = READERS[name] === true;
-    let inputSeen = false;
+    const strict = READERS[name] === true;
+    const valueOptions = VALUE_OPTIONS[name] ?? [];
     let patternPending = PATTERN_FIRST[name] === true;
     for (let i = index + 1; i < words.length; i++) {
       const word = words[i];
@@ -1056,24 +1145,35 @@ function readPaths(command, startCwd) {
         if (next) operand(next, true);
         continue;
       }
-      if (!reader) continue;
-      if (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--file)$/.test(word)) {
-        i++;
-        patternPending = false;
+      if (word.startsWith("-") && word !== "-") {
+        if (PATTERN_FIRST[name] && PATTERN_OPTION.test(word)) patternPending = false;
+        const equals = word.indexOf("=");
+        if (equals > 0) {
+          operand(word.slice(equals + 1), false);
+          continue;
+        }
+        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+        if (takesValue && i + 1 < words.length) {
+          const value = words[++i];
+          if (!isDynamic(value)) operand(value, false);
+        }
         continue;
       }
-      if (word.startsWith("-")) continue;
       if (patternPending) {
         patternPending = false;
+        if (!isDynamic(word)) operand(word, false);
         continue;
       }
-      if (INPUT_THEN_OUTPUT[name] && inputSeen) continue;
-      if (INPUT_THEN_OUTPUT[name] && !IN_SCOPE_EXTENSION.test(word) && !exists(resolve2(cwds[0], home(word)))) continue;
-      operand(word, true);
-      inputSeen = true;
+      operand(word, strict);
     }
   }
   return { paths: [...new Set(paths)], unresolved };
+}
+function redirects(words, from, operand, skipTo = from) {
+  for (let i = Math.max(from, skipTo) + 1; i < words.length; i++) {
+    if (words[i] === ">") i++;
+    else if (words[i] === "<" && words[i + 1]) operand(words[++i], true);
+  }
 }
 async function bounded(items, limit, work) {
   const results = new Array(items.length);
@@ -1139,16 +1239,21 @@ function problem(name, result) {
 }
 async function attachmentGate(attachment, root2, deadline) {
   const kind = attachment.type ?? "file";
+  const label = `the pasted ${kind}`;
   const path = attachment.file_path;
   if (!path || !exists(path)) {
     return { kind: "deny", reason: `agntz could not check a pasted ${kind}: Claude Code did not leave it on disk. Save it as a file and mention it instead.` };
   }
   const found = scope(path, root2);
-  if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan the pasted ${kind}: ${found.problem}.` };
-  if (found) return gate(found.path, found.type, CLIENT, deadline, `the pasted ${kind}`);
+  if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan ${label}: ${found.problem}.` };
+  if (found) return gate(found.path, found.type, CLIENT, deadline, label);
+  const work = projectWork(path, root2);
+  if (work === null) return { kind: "deny", reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` };
+  if (work) return { kind: "pass" };
+  const media = attachment.media_type;
+  if (media && ACCEPTED[media] && (media.startsWith("image/") || media === "application/pdf")) return gate(path, media, CLIENT, deadline, label);
   if (extname2(path)) return { kind: "pass" };
-  const type = attachment.media_type && ACCEPTED[attachment.media_type] ? attachment.media_type : "application/octet-stream";
-  return gate(path, type, CLIENT, deadline, `the pasted ${kind}`);
+  return gate(path, "application/octet-stream", CLIENT, deadline, label);
 }
 async function onPrompt(event, deadline) {
   const cwd = event.cwd || process.cwd();
@@ -1318,18 +1423,28 @@ async function login(args) {
     });
     return 0;
   }
-  const value = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || "Claude Code");
+  const before = load()?.token_id;
+  const { pending: value, owner } = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || "Claude Code");
   console.log(`To connect this machine, approve code ${value.user_code} at:
   ${value.verification_uri_complete}
 `);
   if (!args.includes("--no-browser")) openBrowser(value.verification_uri_complete);
   console.log("Waiting for the approval\u2026");
+  const fresh = () => {
+    const current = load();
+    return current && current.token_id !== before ? current : null;
+  };
   let credential = null;
-  try {
-    credential = await waitForApproval(value);
-  } catch (error) {
-    credential = error instanceof ApiError && error.code === "expired_token" ? load() : null;
-    if (!credential) throw error;
+  if (owner) {
+    try {
+      credential = await waitForApproval(value);
+    } catch (error) {
+      credential = error instanceof ApiError && error.code === "expired_token" ? fresh() : null;
+      if (!credential) throw error;
+    }
+  } else {
+    while (!(credential = fresh()) && Date.now() < value.expires_at) await sleep4(1e3);
+    if (!credential) throw new ApiError(400, "expired_token", "the code expired before it was approved");
   }
   console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? "never"}).`);
   return 0;
