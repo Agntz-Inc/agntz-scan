@@ -1,6 +1,6 @@
 import { readdirSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { describe } from '../api.ts'
 import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
@@ -9,8 +9,6 @@ import { type Gate, gate, gateFile } from '../gate.ts'
 import { ACCEPTED, IN_SCOPE_EXTENSION, scope } from '../scope.ts'
 
 const CLIENT = 'Claude Code'
-/** Pasted files and explicit requests are never project text: scan them whatever their type. */
-const NO_PROJECT = '/nonexistent-project'
 
 /** The fields of a Claude Code hook event this integration reads. */
 export type HookEvent = {
@@ -78,7 +76,7 @@ const READERS: Record<string, true> = Object.fromEntries(
     'cat', 'tac', 'head', 'tail', 'less', 'more', 'bat', 'nl', 'strings', 'xxd', 'hexdump', 'od', 'base64',
     'pdftotext', 'pdfinfo', 'pdftohtml', 'pdfdetach', 'pdftoppm', 'qpdf', 'mutool', 'exiftool', 'identify', 'tesseract',
     'unzip', 'zipinfo', 'zcat', 'gzcat', 'gunzip', 'bzcat', 'xzcat', 'tar', 'bsdtar', '7z', 'unrar',
-    'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'cut', 'sort', 'uniq', 'wc', 'markitdown', 'pandoc', 'jq', 'python3', 'python', 'node',
+    'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'cut', 'sort', 'uniq', 'wc', 'markitdown', 'pandoc', 'jq',
   ].map((name) => [name, true]),
 )
 
@@ -181,57 +179,96 @@ function unwrap(words: string[], start: number): number {
 
 export type Reads = { paths: string[]; unresolved: string[] }
 
+/** Readers whose first operand is a pattern or program, unless `-e`/`-f` supplied it. */
+const PATTERN_FIRST: Record<string, true> = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true }
+
+/** Readers whose operands after the input are outputs (`pdftotext in.pdf out.txt`). */
+const INPUT_THEN_OUTPUT: Record<string, true> = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true }
+
+const commandName = (word: string | undefined) => (word ?? '').split('/').pop() ?? ''
+
 /**
- * What a Bash command reads: operands of known readers, `<` redirects, `for … in` lists, followed
- * through `cd`, wrappers and `sh -c`. Operands that look like files we scan but cannot be resolved
- * (variables, brace expansion, piped file lists) are reported as unresolved, and the hook refuses
- * the command rather than guessing.
+ * What a Bash command reads: operands of known readers, `<` redirects and `for … in` lists,
+ * followed through `cd`, wrappers and `sh -c`. Anything it cannot pin down is reported as
+ * unresolved, and the hook refuses the command rather than guessing: an operand that looks like a
+ * file we scan but is not found, a variable that is not a resolved loop variable, brace expansion,
+ * file names fed through `xargs` or `find -exec`, and a working directory it cannot follow.
+ *
+ * The operators between commands are not parsed, so a relative operand after a `cd` is checked
+ * in every directory the command may be in at that point.
  */
 export function readPaths(command: string, startCwd: string): Reads {
   const paths: string[] = []
   const unresolved: string[] = []
-  let cwd = startCwd
-  const commands = commandWords(command)
-  const hasForList = commands.some((words) => words[0] === 'for')
+  let cwds = [startCwd]
+  let cwdKnown = true
+  const loopVars: Record<string, true> = {}
   const operand = (word: string, reader: boolean) => {
-    const found = expand(cwd, word).filter(exists)
+    const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
+    if (variable && loopVars[variable[1] as string]) return // its list was gated where it was set
+    if (word.includes('$') || /[{}]/.test(word)) {
+      if (reader) unresolved.push(word)
+      return
+    }
+    const absolute = isAbsolute(home(word))
+    if (!absolute && !cwdKnown) {
+      if (reader) unresolved.push(`${word} (after a cd it cannot follow)`)
+      return
+    }
+    const found = (absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists)
     if (found.length) {
       paths.push(...found)
       return
     }
-    if (!reader) return
-    if (IN_SCOPE_EXTENSION.test(word) || /[{}]/.test(word) || (word.includes('$') && !hasForList)) unresolved.push(word)
+    if (reader && IN_SCOPE_EXTENSION.test(word)) unresolved.push(word)
   }
-  for (const words of commands) {
+  for (const words of commandWords(command)) {
+    if (words[0] === 'do' || words[0] === 'then' || words[0] === 'else') words.shift()
     if (words[0] === 'cd') {
       const target = words[1]
-      if (target && target !== '-' && !target.includes('$')) cwd = resolve(cwd, home(target))
+      if (!target || target === '-' || target.includes('$')) cwdKnown = false
+      else cwds = [...new Set([...cwds, ...cwds.map((cwd) => resolve(cwd, home(target)))])]
       continue
     }
     if (words[0] === 'for') {
       const list = words.indexOf('in')
-      for (const word of list < 0 ? [] : words.slice(list + 1)) if (word !== 'do') operand(word, IN_SCOPE_EXTENSION.test(word))
+      if (words[1]) loopVars[words[1]] = true
+      // Every listed item is gated; one that cannot be resolved leaves the loop variable unknown.
+      for (const word of list < 0 ? [] : words.slice(list + 1)) {
+        if (word === 'do') continue
+        const before = unresolved.length
+        operand(word, true)
+        if (unresolved.length > before && words[1]) delete loopVars[words[1]]
+      }
+      if (list < 0) unresolved.push('a for loop over its arguments')
       continue
     }
-    if (words[0] === 'do' || words[0] === 'then') words.shift()
-    let index = unwrap(words, 0)
-    if (words[index] === 'xargs') {
-      index = unwrap(words, index + 1)
-      if (READERS[(words[index] ?? '').split('/').pop() ?? '']) unresolved.push('file names piped into xargs')
+    const index = unwrap(words, 0)
+    const name = commandName(words[index])
+    // File names produced at run time: refused when anything after them could read a file.
+    if (name === 'xargs' || (name === 'find' && words.some((word) => /^-(exec|execdir|ok|okdir)$/.test(word)))) {
+      const rest = words.slice(index + 1).map(commandName)
+      if (rest.some((word) => READERS[word] || SHELLS[word] || WRAPPERS[word])) unresolved.push(`file names fed through ${name}`)
       continue
     }
-    const name = (words[index] ?? '').split('/').pop() ?? ''
-    if (SHELLS[name] && words[index + 1] === '-c' && words[index + 2]) {
-      const inner = readPaths(words[index + 2] as string, cwd)
-      paths.push(...inner.paths)
-      unresolved.push(...inner.unresolved)
+    if (SHELLS[name]) {
+      // `sh -c '…'` is parsed in every directory the command may be in; a script file is not
+      // followed (documented as best effort, like any program that opens files itself).
+      const flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word))
+      const code = flag >= 0 ? words[flag + 1] : undefined
+      if (code && !cwdKnown) unresolved.push('sh -c after a cd it cannot follow')
+      else if (code) {
+        for (const cwd of cwds) {
+          const inner = readPaths(code, cwd)
+          paths.push(...inner.paths)
+          unresolved.push(...inner.unresolved)
+        }
+      }
       continue
-    }
-    if (name === 'find') {
-      const exec = words.findIndex((word) => word === '-exec' || word === '-execdir')
-      if (exec >= 0 && READERS[(words[exec + 1] ?? '').split('/').pop() ?? '']) unresolved.push('files found by find')
     }
     const reader = READERS[name] === true
+    let inputSeen = false
+    let patternPending = PATTERN_FIRST[name] === true
     for (let i = index + 1; i < words.length; i++) {
       const word = words[i] as string
       if (word === '>') {
@@ -243,10 +280,38 @@ export function readPaths(command: string, startCwd: string): Reads {
         if (next) operand(next, true)
         continue
       }
-      if (reader && !word.startsWith('-')) operand(word, true)
+      if (!reader) continue
+      if (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--file)$/.test(word)) {
+        i++
+        patternPending = false
+        continue
+      }
+      if (word.startsWith('-')) continue
+      if (patternPending) {
+        patternPending = false
+        continue
+      }
+      if (INPUT_THEN_OUTPUT[name] && inputSeen) continue
+      if (INPUT_THEN_OUTPUT[name] && !IN_SCOPE_EXTENSION.test(word) && !exists(resolve(cwds[0] as string, home(word)))) continue // an option's value
+      operand(word, true)
+      inputSeen = true
     }
   }
   return { paths: [...new Set(paths)], unresolved }
+}
+
+/** Runs `work` over `items`, at most `limit` at a time (one token runs two scans at once). */
+async function bounded<T, R>(items: T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await work(items[index] as T)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+  return results
 }
 
 async function onBash(event: HookEvent, deadline: number): Promise<Output> {
@@ -261,7 +326,7 @@ async function onBash(event: HookEvent, deadline: number): Promise<Output> {
     )
   }
   // Every file the command reads is decided, so the reason names all of them.
-  const gates = await Promise.all(paths.map(async (path) => ({ path, result: await gateFile(path, root, CLIENT, deadline) })))
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateFile(path, root, CLIENT, deadline) }))
   const denies: string[] = []
   const copies: string[] = []
   const asks: string[] = []
@@ -283,8 +348,8 @@ async function onBash(event: HookEvent, deadline: number): Promise<Output> {
 /** `@path` mentions in a prompt; Claude Code inlines those files without a Read call. */
 export function mentionedPaths(prompt: string, cwd: string): string[] {
   const paths: string[] = []
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"',;]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? '').replace(/[.:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"']+))/g)) {
+    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
     if (raw) paths.push(resolve(cwd, home(raw)))
   }
   return paths
@@ -304,34 +369,42 @@ function problem(name: string, result: Gate): string | null {
   }
 }
 
-/** A pasted image or document: scanned whatever its name says, and refused when it cannot be. */
-async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[number], deadline: number): Promise<Gate> {
+/**
+ * A pasted image or document. A file whose name says it is not ours to scan (source code, tracked
+ * project text) is left alone, as for a Read; one whose name says nothing is scanned by its media
+ * type; one that is not on disk stops the prompt.
+ */
+async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[number], root: string, deadline: number): Promise<Gate> {
   const kind = attachment.type ?? 'file'
   const path = attachment.file_path
   if (!path || !exists(path)) {
     return { kind: 'deny', reason: `agntz could not check a pasted ${kind}: Claude Code did not leave it on disk. Save it as a file and mention it instead.` }
   }
-  const found = scope(path, NO_PROJECT)
+  const found = scope(path, root)
   if (found && 'problem' in found) return { kind: 'deny', reason: `agntz did not scan the pasted ${kind}: ${found.problem}.` }
-  const type = found ? found.type : attachment.media_type && ACCEPTED[attachment.media_type] ? attachment.media_type : 'application/octet-stream'
-  return gate(found ? found.path : path, type, CLIENT, deadline, `the pasted ${kind}`)
+  if (found) return gate(found.path, found.type, CLIENT, deadline, `the pasted ${kind}`)
+  if (extname(path)) return { kind: 'pass' }
+  const type = attachment.media_type && ACCEPTED[attachment.media_type] ? attachment.media_type : 'application/octet-stream'
+  return gate(path, type, CLIENT, deadline, `the pasted ${kind}`)
 }
 
 async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
   const cwd = event.cwd || process.cwd()
   const root = projectDir(event)
-  const results = await Promise.all([
-    ...mentionedPaths(event.prompt ?? '', cwd).map(async (path) => {
-      const result = await gateFile(path, root, CLIENT, deadline)
-      return result && problem(path, result)
-    }),
-    ...(event.attachments ?? []).map(async (attachment) => problem(`the pasted ${attachment.type ?? 'file'}`, await attachmentGate(attachment, deadline))),
-  ])
+  type Item = { label: string; run: () => Promise<Gate | null> }
+  const items: Item[] = [
+    ...mentionedPaths(event.prompt ?? '', cwd).map((path) => ({ label: path, run: () => gateFile(path, root, CLIENT, deadline) })),
+    ...(event.attachments ?? []).map((attachment) => ({ label: `the pasted ${attachment.type ?? 'file'}`, run: () => attachmentGate(attachment, root, deadline) })),
+  ]
+  const results = await bounded(items, 2, async (item) => {
+    const result = await item.run()
+    return result && problem(item.label, result)
+  })
   const problems = results.filter((text): text is string => Boolean(text))
   return problems.length ? { decision: 'block', reason: `agntz stopped this prompt. ${problems.join(' ')}` } : null
 }
 
-async function onSessionStart(): Promise<Output> {
+async function onSessionStart(deadline: number): Promise<Output> {
   const credential = load()
   const now = Date.now()
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
@@ -342,7 +415,7 @@ async function onSessionStart(): Promise<Output> {
     return null
   }
   try {
-    const pending = await ensureSignInStarted(CLIENT)
+    const pending = await ensureSignInStarted(CLIENT, deadline)
     return {
       systemMessage: `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before Claude reads them. Until then, PDFs, images and archives are not read.`,
     }
@@ -364,7 +437,7 @@ export async function handle(event: HookEvent): Promise<Output> {
     case 'UserPromptSubmit':
       return onPrompt(event, deadline)
     case 'SessionStart':
-      return onSessionStart()
+      return onSessionStart(Date.now() + 15_000)
     default:
       return null
   }

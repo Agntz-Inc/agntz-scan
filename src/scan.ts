@@ -29,7 +29,7 @@ export class ScanTimeout extends Error {
   }
 }
 
-/** A request about a scan already submitted failed: the scan id is what support needs. */
+/** A request about a known scan failed: the scan id is what support needs. */
 export class ScanRequestFailed extends Error {
   readonly scanId: string
 
@@ -50,22 +50,14 @@ export type Verdict = {
   cached: boolean
 }
 
-type Entry = {
-  scan_id: string
-  decision: Decision
-  release: Release | null
-  engine_version: string | null
-  cached_at: number
-  sanitized_path: string | null
-}
+type Entry = { scan_id: string; sha256: string; cached_at: number; sanitized_path: string | null; engine_version: string | null }
 
 const RETENTION_MS = 30 * 24 * 3600 * 1000
 
+const hash = (text: string, length: number) => createHash('sha256').update(text).digest('hex').slice(0, length)
+
 /** One cache per API host and account: a later sign-in as someone else inherits nothing. */
-function root(credential: Credential): string {
-  const who = createHash('sha256').update(credential.account_email).digest('hex').slice(0, 16)
-  return join(cacheDir(), account(), who)
-}
+const root = (credential: Credential) => join(cacheDir(), account(), hash(credential.account_email, 16))
 
 function writeAtomic(path: string, data: string | Uint8Array): void {
   mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 })
@@ -109,138 +101,6 @@ function prune(dir: string): void {
   writeAtomic(marker, '')
 }
 
-async function finish(token: string, scan: Scan, deadline: number): Promise<Scan> {
-  // A presign answer is a reference without a decision, even for a finished replay: read the scan.
-  let current = scan
-  let delay = 0
-  do {
-    if (delay) {
-      if (Date.now() + delay > deadline) throw new ScanTimeout(current.id)
-      await sleep(delay)
-    }
-    current = await json<Scan>('GET', `/scans/${encodeURIComponent(current.id)}`, { token, deadline })
-    delay = delay ? Math.min(delay * 1.5, 2_000) : 500
-  } while (!TERMINAL[current.status])
-  return current
-}
-
-async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number): Promise<string> {
-  // Bound to the scan that released it, so a later release never reuses an earlier copy.
-  const name = basename(scan.release?.artifact?.filename || scan.filename || 'released')
-  const path = join(dir, 'released', scan.id, name === '..' || name === '.' ? 'released' : name)
-  if (existsSync(path)) return path
-  writeAtomic(path, await downloadReleased(token, scan.id, deadline))
-  return path
-}
-
-/**
- * Scans the file at `path` (or answers from the local cache, after checking with the API that the
- * token still works and the scan still exists) and, when the decision is to use the sanitized copy,
- * downloads it. Throws ApiError (401 and the like), UnreachableError, ScanFailed, ScanTimeout,
- * ScanRequestFailed or TooLarge; callers deny the read on every one of them.
- */
-export async function scanFile(credential: Credential, path: string, contentType: string, deadline: number): Promise<Verdict> {
-  const { token } = credential
-  if (statSync(path).size > MAX_BYTES) throw new TooLarge(`${basename(path)} is over the 25 MiB the scanner accepts`)
-  const data = readFileSync(path)
-  if (data.byteLength > MAX_BYTES) throw new TooLarge(`${basename(path)} is over the 25 MiB the scanner accepts`)
-  const sha = createHash('sha256').update(data).digest('hex')
-  const dir = root(credential)
-  const entryPath = join(dir, 'scans', `${sha}-${createHash('sha256').update(contentType).digest('hex').slice(0, 8)}.json`)
-  const enginePath = join(dir, 'engine.json')
-  const engine = readJson<{ engine_version: string | null }>(enginePath)?.engine_version ?? null
-
-  // A cached decision stands while the engine that made it is the newest one seen here (D-8).
-  const hit = readJson<Entry>(entryPath)
-  if (hit && Date.now() - hit.cached_at < RETENTION_MS && (engine === null || hit.engine_version === engine)) {
-    // One small authenticated request: a revoked token or an unreachable API still denies (D-2).
-    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(hit.scan_id)}`, { token, deadline })
-    if (scan.status === 'succeeded' && (!hit.sanitized_path || existsSync(hit.sanitized_path))) {
-      return { scanId: hit.scan_id, decision: hit.decision, release: hit.release, sanitizedPath: hit.sanitized_path, cached: true }
-    }
-  }
-
-  // The same file, type and engine on the same token replays its scan: no second upload, no
-  // second charge. A newer engine, or an old replay that can no longer finish, gets a fresh key.
-  const base = `agntz-scan-${sha}-${createHash('sha256').update(`${contentType}|${engine ?? ''}`).digest('hex').slice(0, 12)}`
-  let key = base
-  let scan: Scan | null = null
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const ref = await json<Scan>('POST', '/scans/presign', {
-      token,
-      deadline,
-      headers: { 'Idempotency-Key': key },
-      json: { filename: basename(path), content_type: contentType, size_bytes: data.byteLength, sha256: sha },
-    })
-    try {
-      if (ref.status === 'awaiting_upload' && ref.upload) await upload(ref.upload, data, basename(path), contentType, deadline)
-      const stale =
-        ref.status === 'expired' || ref.status === 'failed' || ref.status === 'canceled' || (ref.status === 'awaiting_upload' && !ref.upload)
-      if (stale && attempt === 1) {
-        key = `${base}-${Date.now()}`
-        continue
-      }
-      scan = await finish(token, ref, deadline)
-      if (scan.status !== 'succeeded' || !scan.decision) {
-        throw new ScanFailed(scan.id, scan.error?.code ?? (scan.status === 'succeeded' ? 'no_decision' : scan.status))
-      }
-      if (scan.decision.outcome === 'allow' && scan.decision.recommended_artifact === 'sanitized') {
-        try {
-          const sanitized = await fetchSanitized(token, dir, scan, deadline)
-          return await remember(token, dir, entryPath, enginePath, scan, sanitized, deadline)
-        } catch (error) {
-          // The copy is kept 24 h; a replay older than that is scanned anew.
-          if (error instanceof ApiError && error.code === 'file_expired' && attempt === 1) {
-            key = `${base}-${Date.now()}`
-            continue
-          }
-          throw error
-        }
-      }
-      return await remember(token, dir, entryPath, enginePath, scan, null, deadline)
-    } catch (error) {
-      if (error instanceof ScanFailed || error instanceof ScanTimeout || (error instanceof ApiError && error.status === 401)) throw error
-      throw new ScanRequestFailed(ref.id, error)
-    }
-  }
-  throw new ScanFailed(scan?.id ?? 'unknown', 'no_decision')
-}
-
-async function remember(
-  token: string,
-  dir: string,
-  entryPath: string,
-  enginePath: string,
-  scan: Scan,
-  sanitized: string | null,
-  deadline: number,
-): Promise<Verdict> {
-  const decision = scan.decision as Decision // checked by the caller
-  let engineVersion: string | null = null
-  try {
-    const result = await json<{ versions?: { engine_version?: string } }>('GET', `/scans/${encodeURIComponent(scan.id)}/result`, { token, deadline })
-    engineVersion = result.versions?.engine_version ?? null
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) throw error
-  }
-  // Only a newer-or-equal engine moves the marker: a replayed old scan must not roll it back.
-  const known = readJson<{ engine_version: string | null }>(enginePath)?.engine_version ?? null
-  if (engineVersion && (!known || compareVersions(engineVersion, known) > 0)) writeAtomic(enginePath, JSON.stringify({ engine_version: engineVersion }))
-  writeAtomic(
-    entryPath,
-    JSON.stringify({
-      scan_id: scan.id,
-      decision,
-      release: scan.release ?? null,
-      engine_version: engineVersion,
-      cached_at: Date.now(),
-      sanitized_path: sanitized,
-    } satisfies Entry),
-  )
-  prune(dir)
-  return { scanId: scan.id, decision, release: scan.release ?? null, sanitizedPath: sanitized, cached: false }
-}
-
 /** Orders `media-scan/1.10.0` after `media-scan/1.9.2`. */
 export function compareVersions(a: string, b: string): number {
   const parts = (v: string) => (v.match(/\d+/g) ?? []).map(Number)
@@ -251,4 +111,155 @@ export function compareVersions(a: string, b: string): number {
     if (d) return d
   }
   return 0
+}
+
+/**
+ * The newest engine version seen on this machine. Each version seen is its own file, so two hooks
+ * recording different versions at once can never leave the older one as the answer.
+ */
+function newestEngine(dir: string): string | null {
+  let names: string[] = []
+  try {
+    names = readdirSync(join(dir, 'engines'))
+  } catch {
+    return null
+  }
+  const versions = names.map((name) => decodeURIComponent(name))
+  return versions.length ? versions.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b)) : null
+}
+
+function recordEngine(dir: string, version: string): void {
+  writeAtomic(join(dir, 'engines', encodeURIComponent(version)), '')
+}
+
+/** A presign answer is a reference without a decision, even for a finished replay: read the scan. */
+async function finish(token: string, scanId: string, deadline: number): Promise<Scan> {
+  let delay = 0
+  for (;;) {
+    if (delay) {
+      if (Date.now() + delay > deadline) throw new ScanTimeout(scanId)
+      await sleep(delay)
+    }
+    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(scanId)}`, { token, deadline })
+    if (TERMINAL[scan.status]) return scan
+    delay = delay ? Math.min(delay * 1.5, 2_000) : 500
+  }
+}
+
+async function engineOf(token: string, scanId: string, deadline: number): Promise<string | null> {
+  const result = await json<{ versions?: { engine_version?: string } }>('GET', `/scans/${encodeURIComponent(scanId)}/result`, { token, deadline })
+  return result.versions?.engine_version ?? null
+}
+
+const wantsCopy = (scan: Scan) => scan.decision?.outcome === 'allow' && scan.decision.recommended_artifact === 'sanitized'
+
+async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number): Promise<string> {
+  // Bound to the scan that released it, so a later release never reuses an earlier copy.
+  const name = basename(scan.release?.artifact?.filename || scan.filename || 'released')
+  const path = join(dir, 'released', scan.id, name === '..' || name === '.' ? 'released' : name)
+  if (existsSync(path)) return path
+  writeAtomic(path, await downloadReleased(token, scan.id, deadline))
+  return path
+}
+
+function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean): Verdict {
+  return { scanId: scan.id, decision: scan.decision as Decision, release: scan.release ?? null, sanitizedPath, cached }
+}
+
+/**
+ * Scans the file at `path` as `name` (or answers from the local cache, after the API confirms the
+ * token, the scan and its decision) and, when the decision is to use the sanitized copy, downloads
+ * it. Throws ApiError (401 and the like), UnreachableError, ScanFailed, ScanTimeout,
+ * ScanRequestFailed or TooLarge; callers deny the read on every one of them.
+ */
+export async function scanFile(credential: Credential, path: string, contentType: string, deadline: number, name = basename(path)): Promise<Verdict> {
+  const { token } = credential
+  if (statSync(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`)
+  const data = readFileSync(path)
+  if (data.byteLength > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`)
+  const sha = createHash('sha256').update(data).digest('hex')
+  const dir = root(credential)
+  // The engine reads the file's name too, so the same bytes under another name or type are another scan.
+  const identity = `${sha}-${hash(`${contentType}|${name}`, 12)}`
+  const entryPath = join(dir, 'scans', `${identity}.json`)
+  const engine = newestEngine(dir)
+
+  const hit = readJson<Entry>(entryPath)
+  if (hit && hit.sha256 === sha && Date.now() - hit.cached_at < RETENTION_MS) {
+    // One small authenticated request: a revoked token or an unreachable API still denies (D-2),
+    // and the decision applied is the one the API holds, not the local copy of it.
+    let scan: Scan
+    try {
+      scan = await json<Scan>('GET', `/scans/${encodeURIComponent(hit.scan_id)}`, { token, deadline })
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) throw error
+      throw new ScanRequestFailed(hit.scan_id, error)
+    }
+    // A cached decision stands while the engine that made it is the newest one seen here (D-8).
+    const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
+    if (scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
+      if (!wantsCopy(scan)) {
+        prune(dir)
+        return verdict(scan, null, true)
+      }
+      if (hit.sanitized_path && existsSync(hit.sanitized_path)) {
+        prune(dir)
+        return verdict(scan, hit.sanitized_path, true)
+      }
+    }
+  }
+
+  // The same file on the same token replays its scan: no second upload, no second charge. A replay
+  // made by an older engine than this machine has seen, or one that can no longer finish, is
+  // scanned anew under a key that names the newer engine.
+  const base = `agntz-scan-${identity}`
+  let key = base
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const ref = await json<Scan>('POST', '/scans/presign', {
+      token,
+      deadline,
+      headers: { 'Idempotency-Key': key },
+      json: { filename: name, content_type: contentType, size_bytes: data.byteLength, sha256: sha },
+    })
+    try {
+      const stale = ref.status === 'expired' || ref.status === 'failed' || ref.status === 'canceled' || (ref.status === 'awaiting_upload' && !ref.upload)
+      if (stale && attempt < 3) {
+        key = `${base}-${Date.now()}`
+        continue
+      }
+      if (ref.status === 'awaiting_upload' && ref.upload) await upload(ref.upload, data, name, contentType, deadline)
+      const scan = await finish(token, ref.id, deadline)
+      if (scan.status !== 'succeeded' || !scan.decision) {
+        throw new ScanFailed(scan.id, scan.error?.code ?? (scan.status === 'succeeded' ? 'no_decision' : scan.status))
+      }
+      const version = await engineOf(token, scan.id, deadline)
+      const newest = newestEngine(dir)
+      if (version && newest && compareVersions(version, newest) < 0 && attempt < 3) {
+        key = `${base}-${newest}`
+        continue
+      }
+      if (version) recordEngine(dir, version)
+      let sanitized: string | null = null
+      if (wantsCopy(scan)) {
+        try {
+          sanitized = await fetchSanitized(token, dir, scan, deadline)
+        } catch (error) {
+          // The copy is kept 24 h; a replay older than that is scanned anew.
+          if (error instanceof ApiError && error.code === 'file_expired' && attempt < 3) {
+            key = `${base}-${Date.now()}`
+            continue
+          }
+          throw error
+        }
+      }
+      const entry: Entry = { scan_id: scan.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version }
+      writeAtomic(entryPath, JSON.stringify(entry))
+      prune(dir)
+      return verdict(scan, sanitized, false)
+    } catch (error) {
+      if (error instanceof ScanFailed || error instanceof ScanTimeout || (error instanceof ApiError && error.status === 401)) throw error
+      throw new ScanRequestFailed(ref.id, error)
+    }
+  }
+  throw new ScanFailed(key, 'no_decision')
 }

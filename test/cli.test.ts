@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from '
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { StoreFailed, waitForApproval } from '../src/auth.ts'
+import { beginLogin, ensureSignInStarted, StoreFailed, waitForApproval } from '../src/auth.ts'
 import { FakeApi, isolate } from './fake-api.ts'
 
 const BUNDLE = 'plugin/dist/agntz-scan.mjs'
@@ -41,15 +41,26 @@ test('a token that cannot be stored is reported, and its spent code is not polle
   const home = isolate(api)
   api.reset()
   const config = join(home, 'config')
+  const value = { device_code: 'd', user_code: 'BCDF-GHJK', verification_uri: '', verification_uri_complete: '', interval: 0, expires_at: Date.now() + 60_000 }
   mkdirSync(config, { recursive: true })
+  writeFileSync(join(config, `pending-${new URL(api.url).host.replace(/[^A-Za-z0-9.-]/g, '_')}.json`), JSON.stringify(value))
   chmodSync(config, 0o500)
   try {
-    const value = { device_code: 'd', user_code: 'BCDF-GHJK', verification_uri: '', verification_uri_complete: '', interval: 0, expires_at: Date.now() + 60_000 }
     await assert.rejects(waitForApproval(value), StoreFailed)
     assert.equal(api.count('POST /cli-auth/token'), 1)
   } finally {
     chmodSync(config, 0o700)
   }
+})
+
+test('a foreground login and a hook started at the same time show one code', async () => {
+  isolate(api)
+  api.reset()
+  api.approveAfter = 1000
+  const [code] = await Promise.all([beginLogin('Claude Code'), ensureSignInStarted('Claude Code', Date.now() + 10_000)])
+  const again = await ensureSignInStarted('Claude Code', Date.now() + 10_000)
+  assert.equal(again.device_code, code.device_code)
+  assert.equal(api.count('POST /cli-auth'), 1)
 })
 
 test('the MCP server lists its tools and scans a file on request', async () => {

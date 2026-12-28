@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
-import { describe, json } from './api.ts'
-import { openBrowser, type Pending, recordSignInError, runtime, start, StoreFailed, waitForApproval } from './auth.ts'
+import { ApiError, describe, json } from './api.ts'
+import { beginLogin, openBrowser, type Pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
@@ -40,11 +40,18 @@ async function login(args: string[]): Promise<number> {
     })
     return 0
   }
-  const value = await start(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
+  const value = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
   console.log(`To connect this machine, approve code ${value.user_code} at:\n  ${value.verification_uri_complete}\n`)
   if (!args.includes('--no-browser')) openBrowser(value.verification_uri_complete)
   console.log('Waiting for the approval…')
-  const credential = await waitForApproval(value)
+  let credential = null
+  try {
+    credential = await waitForApproval(value)
+  } catch (error) {
+    // A hook's background poller may have collected the same code first and stored the token.
+    credential = error instanceof ApiError && error.code === 'expired_token' ? load() : null
+    if (!credential) throw error
+  }
   console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? 'never'}).`)
   return 0
 }

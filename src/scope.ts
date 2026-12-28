@@ -63,15 +63,17 @@ function inside(path: string, root: string): boolean {
   return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)
 }
 
-/** True, false, or null when git could not say (not installed, timed out). */
+/** True, false, or null when git could not say (not installed, timed out, a broken index). */
 function tracked(path: string): boolean | null {
   const result = spawnSync('git', ['-C', dirname(path), 'ls-files', '--error-unmatch', '--', path], {
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
+    encoding: 'utf8',
     timeout: 5_000,
   })
   if (result.status === 0) return true
-  // 1: not tracked; 128: not inside a repository, so nothing tracks it.
-  if (result.status === 1 || result.status === 128) return false
+  if (result.status === 1) return false
+  // Outside any repository nothing tracks it; every other fatal error leaves the answer unknown.
+  if (result.status === 128 && /not a git repository/i.test(result.stderr ?? '')) return false
   return null
 }
 

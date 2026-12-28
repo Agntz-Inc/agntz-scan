@@ -14,9 +14,9 @@ control, and acts on the decision:
 
 ## Install
 
-Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`. The plugin declares the Claude Code
-floor in its manifest; versions before 2.1.323 do not read that field, so check with
-`/agntz-scan:doctor` there.
+Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`. The plugin declares that floor in
+its manifest (`engines`), which Claude Code reads from 2.1.323; 2.0.15 to 2.1.75 refuse to load the
+plugin because of the field, and the versions between install it without checking. Run `npx agntz-scan doctor` to check a machine.
 
 ```bash
 claude plugin install agntz-scan --marketplace Agntz-Inc/agntz-scan
@@ -37,7 +37,7 @@ npx agntz-scan init
 | File | Scanned |
 |---|---|
 | PDF, PNG, JPEG, GIF, WebP, SVG | always |
-| ZIP, TAR, gzip, bzip2, xz | always |
+| ZIP, TAR, gzip, bzip2, xz, 7-Zip, RAR | always (7-Zip and RAR cannot be opened, so you are asked) |
 | Markdown and plain text | only from outside the project, or untracked by git inside it |
 | source code and every other type | never; it is not uploaded |
 

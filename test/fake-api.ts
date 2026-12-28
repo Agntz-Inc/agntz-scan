@@ -66,6 +66,12 @@ export class FakeApi {
     for (const key of Object.keys(this.scripts)) delete this.scripts[key]
   }
 
+  /** Changes what a scan reports from now on (as a server-side change would). */
+  rescript(id: string, script: Script): void {
+    const scan = this.scans.find((item) => item.id === id)
+    if (scan) scan.script = script
+  }
+
   count(prefix: string): number {
     return this.calls.filter((call) => call.startsWith(prefix)).length
   }

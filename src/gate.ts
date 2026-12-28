@@ -26,11 +26,11 @@ function failure(name: string, cause: string, scanId?: string, requestId?: strin
   }
 }
 
-async function signIn(client: string, why: string): Promise<Gate> {
+async function signIn(client: string, why: string, deadline: number): Promise<Gate> {
   const failed = takeSignInError()
   if (failed) return { kind: 'sign-in', reason: `${why} The last sign-in failed on this machine: ${failed}. Run: agntz-scan doctor` }
   try {
-    const pending = await ensureSignInStarted(client)
+    const pending = await ensureSignInStarted(client, deadline)
     return {
       kind: 'sign-in',
       reason: `${why} Approve code ${pending.user_code} at ${pending.verification_uri_complete} (opened in the browser), then try again.`,
@@ -74,14 +74,14 @@ function decide(name: string, verdict: Verdict): Gate {
 export async function gate(path: string, contentType: string, client: string, deadline: number, name = basename(path)): Promise<Gate> {
   const credential = load()
   if (!credential || (credential.expires_at && Date.parse(credential.expires_at) <= Date.now())) {
-    return signIn(client, `agntz scans ${name} before Claude reads it, and this machine is not signed in to agntz.`)
+    return signIn(client, `agntz scans ${name} before Claude reads it, and this machine is not signed in to agntz.`, deadline)
   }
   try {
     return decide(name, await scanFile(credential, path, contentType, deadline))
   } catch (error) {
     if (error instanceof ApiError && UNAUTHORIZED[error.code]) {
       remove()
-      return signIn(client, `agntz no longer accepts this machine's token (revoked, expired or its owner left the organization).`)
+      return signIn(client, `agntz no longer accepts this machine's token (revoked, expired or its owner left the organization).`, deadline)
     }
     if (error instanceof ApiError) return failure(name, `${error.code}: ${error.message}`, undefined, error.requestId)
     if (error instanceof ScanFailed && error.code === 'not_funded') {

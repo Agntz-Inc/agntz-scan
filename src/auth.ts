@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -15,7 +16,7 @@ export type Pending = {
   verification_uri_complete: string
   interval: number
   expires_at: number
-  /** The detached `login --resume` polling for this code, when a hook started one. */
+  /** The process polling for this code: a foreground `login`, or the detached poller a hook started. */
   poller_pid?: number
 }
 
@@ -57,25 +58,11 @@ export function pending(): Pending | null {
   }
 }
 
-/** Clears the waiting sign-in, but only if it is still the one that `deviceCode` started. */
-function clearPending(deviceCode: string): void {
-  const current = pending()
-  if (!current || current.device_code === deviceCode) rmSync(pendingPath(), { force: true })
-}
-
 function writePending(value: Pending): void {
   mkdirSync(configDir(), { recursive: true, mode: 0o700 })
   const temp = `${pendingPath()}.${process.pid}.tmp`
   writeFileSync(temp, JSON.stringify(value), { mode: 0o600 })
   renameSync(temp, pendingPath())
-}
-
-export async function start(client: string): Promise<Pending> {
-  const started = await json<Start>('POST', '/cli-auth', { json: { client, device: hostname() } })
-  const { expires_in, ...rest } = started
-  const value: Pending = { ...rest, expires_at: Date.now() + expires_in * 1000 }
-  writePending(value)
-  return value
 }
 
 function alive(pid: number | undefined): boolean {
@@ -86,6 +73,53 @@ function alive(pid: number | undefined): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Runs `body` holding the sign-in lock. The lock file carries its owner's token, so an owner whose
+ * lock was taken over as stale never removes its successor's. Every read-modify-write of the
+ * pending sign-in goes through here.
+ */
+async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promise<T> {
+  mkdirSync(configDir(), { recursive: true, mode: 0o700 })
+  const owner = randomUUID()
+  for (;;) {
+    try {
+      writeFileSync(lockPath(), owner, { flag: 'wx', mode: 0o600 })
+      break
+    } catch {
+      try {
+        if (Date.now() - statSync(lockPath()).mtimeMs > 60_000) rmSync(lockPath(), { force: true })
+      } catch {
+        // released meanwhile
+      }
+      if (Date.now() + 100 > deadline) throw new Error('another agntz-scan process is starting a sign-in')
+      await sleep(100)
+    }
+  }
+  try {
+    return await body()
+  } finally {
+    try {
+      if (readFileSync(lockPath(), 'utf8') === owner) rmSync(lockPath(), { force: true })
+    } catch {
+      // taken over and released
+    }
+  }
+}
+
+/** Clears the waiting sign-in, but only if it is still the one that `deviceCode` started. */
+function clearPending(deviceCode: string): Promise<void> {
+  return exclusive(Date.now() + 15_000, () => {
+    const current = pending()
+    if (!current || current.device_code === deviceCode) rmSync(pendingPath(), { force: true })
+  })
+}
+
+async function start(client: string, deadline: number): Promise<Pending> {
+  const started = await json<Start>('POST', '/cli-auth', { json: { client, device: hostname() }, deadline })
+  const { expires_in, ...rest } = started
+  return { ...rest, expires_at: Date.now() + expires_in * 1000 }
 }
 
 export function openBrowser(url: string): void {
@@ -127,10 +161,10 @@ export async function waitForApproval(value: Pending): Promise<Credential> {
         interval += 5
         continue
       }
-      clearPending(value.device_code)
+      await clearPending(value.device_code).catch(() => {})
       throw error
     }
-    // The token exists now and is handed out once: storing it must not fall back into polling.
+    // The token exists now and is handed out once: store it first, and never poll again.
     const credential: Credential = {
       token: token.access_token,
       token_id: token.token_id,
@@ -138,41 +172,31 @@ export async function waitForApproval(value: Pending): Promise<Credential> {
       account_email: token.account_email,
       expires_at: token.expires_at,
     }
-    clearPending(value.device_code)
     try {
       save(credential)
     } catch (error) {
+      await clearPending(value.device_code).catch(() => {})
       throw new StoreFailed(`approved, but the token could not be stored: ${error instanceof Error ? error.message : String(error)}`)
     }
+    await clearPending(value.device_code).catch(() => {})
     return credential
   }
-  clearPending(value.device_code)
+  await clearPending(value.device_code).catch(() => {})
   throw new ApiError(400, 'expired_token', 'the code expired before it was approved')
 }
 
-/** Runs `body` while holding an exclusive lock file; a lock older than 30 s is taken over. */
-async function exclusive<T>(body: () => Promise<T>): Promise<T> {
-  mkdirSync(configDir(), { recursive: true, mode: 0o700 })
-  const deadline = Date.now() + 15_000
-  for (;;) {
-    try {
-      closeSync(openSync(lockPath(), 'wx', 0o600))
-      break
-    } catch {
-      try {
-        if (Date.now() - statSync(lockPath()).mtimeMs > 30_000) rmSync(lockPath(), { force: true })
-      } catch {
-        // released meanwhile
-      }
-      if (Date.now() > deadline) throw new Error('another agntz-scan process is starting a sign-in')
-      await sleep(100)
-    }
-  }
-  try {
-    return await body()
-  } finally {
-    rmSync(lockPath(), { force: true })
-  }
+/**
+ * A foreground `agntz-scan login`: reuses a code a hook is already polling for (the browser shows
+ * it once), or starts one that this process polls, so hooks running meanwhile reuse it too.
+ */
+export async function beginLogin(client: string): Promise<Pending> {
+  return exclusive(Date.now() + 30_000, async () => {
+    const existing = pending()
+    if (existing) return existing
+    const value = { ...(await start(client, Date.now() + 30_000)), poller_pid: process.pid }
+    writePending(value)
+    return value
+  })
 }
 
 /** Starts the detached poller for `value`, handing it the device code on stdin, never in argv. */
@@ -187,16 +211,17 @@ function spawnPoller(value: Pending): Pending {
 }
 
 /**
- * For hooks, which must answer at once: reuse a sign-in already waiting, or start one, open the
- * browser and leave a detached `login --resume` polling for the Approve. Hooks running at the same
- * time share one code.
+ * For hooks, which must answer within `deadline`: reuse a sign-in already waiting, or start one,
+ * open the browser and leave a detached `login --resume` polling for the Approve. Hooks and a
+ * foreground login running at the same time share one code.
  */
-export function ensureSignInStarted(client: string): Promise<Pending> {
-  return exclusive(async () => {
+export function ensureSignInStarted(client: string, deadline: number): Promise<Pending> {
+  return exclusive(deadline, async () => {
     const value = pending()
     if (value && alive(value.poller_pid)) return value
     if (value) return spawnPoller(value)
-    const started = await start(client)
+    const started = await start(client, deadline)
+    writePending(started)
     openBrowser(started.verification_uri_complete)
     return spawnPoller(started)
   })
