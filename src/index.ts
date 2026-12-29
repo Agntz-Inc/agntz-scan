@@ -1,25 +1,26 @@
 // The library entry point (`import { scanned } from 'agntz-scan'`), for teams that build their own
 // agent: every file it is given is scanned, and only what the scan released comes back.
 import { createHash, randomUUID } from 'node:crypto'
-import { readFileSync, statSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
-import { ApiError, type Decision, downloadReleased, json, type Release, type Scan, UnreachableError, upload } from './api.ts'
+import { ApiError, call, DeadlineExceeded, downloadReleased, json, type Scan, StorageError, UnreachableError, upload } from './api.ts'
 import { apiBase } from './config.ts'
 import { finish, ScanTimeout } from './scan.ts'
 import { ACCEPTED, MAX_BYTES, typeForExtension } from './scope.ts'
+import type { Decision, Release } from './types.ts'
 
-export type { Decision, Release } from './api.ts'
+export type { Decision, Release, ReleaseArtifact } from './types.ts'
 
 export type ScanOptions = {
   /** An agntz API token with `scans:read` and `scans:write`. Default: `AGNTZ_API_TOKEN`. */
   token?: string
   /** The scan API base. Default: `AGNTZ_API_URL`, else `https://app.agntz.io/api/public/v1`. */
   apiUrl?: string
-  /** The file's name as the scan sees it. Default: the path's base name. Needed for bytes without `contentType`. */
+  /** The file's name as the scan sees it. Default: the path's base name, or `upload` for bytes. */
   filename?: string
   /** The type to scan the file as; one the API accepts. Default: from the name, else the first bytes. */
   contentType?: string
-  /** How long the whole call may take, upload, scan and download included. Default 300000 (5 minutes). */
+  /** How long the whole call may take, from reading the file to downloading what was released. Default 300000 (5 minutes). */
   timeoutMs?: number
 }
 
@@ -35,135 +36,140 @@ export type Released = {
   filename: string
 }
 
+/** What an `AgntzScanError` knows about the failure; every field is optional. */
+export type ErrorDetails = {
+  scanId?: string
+  outcome?: Decision['outcome']
+  reasons?: string[]
+  requestId?: string
+  /** The HTTP status of the answer that failed, when there was one. */
+  status?: number
+  cause?: unknown
+}
+
 const DEFAULT_TIMEOUT_MS = 300_000
 const TOKEN_FIX = 'Create a token with scans:read and scans:write in the agntz app (Settings → API tokens) and set it in AGNTZ_API_TOKEN.'
 
 /** Every error `scanned()` rejects with. `scanId`, `outcome` and `reasons` are set where known. */
 export class AgntzScanError extends Error {
+  override name = 'AgntzScanError'
   readonly code: string
   readonly scanId: string | undefined
   readonly outcome: Decision['outcome'] | undefined
   readonly reasons: string[]
   readonly requestId: string | undefined
+  readonly status: number | undefined
 
-  constructor(
-    code: string,
-    message: string,
-    details: { scanId?: string; outcome?: Decision['outcome']; reasons?: string[]; requestId?: string; cause?: unknown } = {},
-  ) {
+  constructor(code: string, message: string, details: ErrorDetails = {}) {
     super(message, details.cause === undefined ? undefined : { cause: details.cause })
-    this.name = new.target.name
     this.code = code
     this.scanId = details.scanId
     this.outcome = details.outcome
     this.reasons = details.reasons ?? []
     this.requestId = details.requestId
+    this.status = details.status
   }
+}
+
+/** The input could not be read: a missing path, a directory, a file without read permission. */
+export class InputError extends AgntzScanError {
+  override name = 'InputError'
 }
 
 /** No token: neither `options.token` nor `AGNTZ_API_TOKEN` is set. */
 export class MissingTokenError extends AgntzScanError {
-  constructor() {
-    super('missing_token', `No agntz API token: set AGNTZ_API_TOKEN (or pass options.token). ${TOKEN_FIX}`)
-  }
+  override name = 'MissingTokenError'
 }
 
 /** The scan finished and did not allow the file (`review`, `block`, `indeterminate`), or released nothing. */
 export class NotAllowedError extends AgntzScanError {
+  override name = 'NotAllowedError'
   readonly decision: Decision | null
   readonly release: Release | null
 
-  constructor(scan: Scan, why?: string) {
-    const decision = scan.decision ?? null
-    const reasons = decision?.reasons ?? []
-    const outcome = decision?.outcome
-    super(
-      outcome === 'allow' ? 'not_released' : (outcome ?? 'no_decision'),
-      `agntz did not allow ${scan.filename ?? 'the file'} (scan ${scan.id}: ${why ?? `${outcome}, ${reasons.length ? reasons.join(', ') : 'no reasons given'}`}). Do not give it to the model.`,
-      { scanId: scan.id, outcome, reasons },
-    )
-    this.decision = decision
-    this.release = scan.release ?? null
+  constructor(code: string, message: string, details: ErrorDetails & { decision?: Decision | null; release?: Release | null } = {}) {
+    super(code, message, details)
+    this.decision = details.decision ?? null
+    this.release = details.release ?? null
   }
 }
 
 /** The scan ended `failed`, `canceled` or `expired` without a decision to act on; `code` names the cause. */
 export class ScanFailedError extends AgntzScanError {
-  constructor(scan: Scan) {
-    const code = scan.status === 'failed' ? (scan.error?.code ?? 'internal_error') : scan.status === 'succeeded' ? 'no_decision' : scan.status
-    super(code, `agntz scan ${scan.id} ${scan.status === 'canceled' ? 'was canceled' : `failed: ${code}`}; nothing was concluded about the file.`, {
-      scanId: scan.id,
-      outcome: scan.decision?.outcome ?? 'indeterminate',
-      reasons: scan.decision?.reasons ?? [],
-    })
-  }
+  override name = 'ScanFailedError'
 }
 
-/** The call ran out of `timeoutMs` before the scan finished and its file was downloaded. */
+/** The call ran out of `timeoutMs` before the file was read, scanned and what was released downloaded. */
 export class ScanTimeoutError extends AgntzScanError {
-  constructor(scanId: string | undefined, cause?: unknown) {
-    super('timeout', `agntz ${scanId ? `scan ${scanId}` : 'scan'} did not finish in time; raise options.timeoutMs or try again.`, { scanId, cause })
-  }
+  override name = 'ScanTimeoutError'
 }
 
 /** The API, or the storage it signs uploads and downloads for, could not be reached after retries. */
 export class UnreachableApiError extends AgntzScanError {
-  constructor(message: string, scanId: string | undefined, cause?: unknown) {
-    super('unreachable', `${message}${scanId ? ` (scan ${scanId})` : ''}`, { scanId, cause })
-  }
+  override name = 'UnreachableApiError'
 }
 
-/** 401: the token is missing, unknown, revoked or expired. */
+/** 401: the token is unknown, revoked or expired. */
 export class UnauthorizedError extends AgntzScanError {
-  constructor(error: ApiError, scanId: string | undefined) {
-    super(error.code, `agntz rejected the token (revoked, expired or unknown). ${TOKEN_FIX}`, { scanId, requestId: error.requestId, cause: error })
-  }
+  override name = 'UnauthorizedError'
 }
 
 /** 403: the token lacks a scope this call needs. */
 export class ForbiddenError extends AgntzScanError {
-  constructor(error: ApiError, scanId: string | undefined) {
-    super(error.code, `the agntz token is not allowed to do this (${error.message}). ${TOKEN_FIX}`, { scanId, requestId: error.requestId, cause: error })
-  }
+  override name = 'ForbiddenError'
 }
 
 /** 429: the token is over its per-minute request limit. */
 export class RateLimitedError extends AgntzScanError {
-  constructor(error: ApiError, scanId: string | undefined) {
-    super(error.code, "the agntz token is over its per-minute request limit: retry in a minute, or spread the calls out (GET /me shows the limit).", {
-      scanId,
-      requestId: error.requestId,
-      cause: error,
-    })
-  }
+  override name = 'RateLimitedError'
 }
 
 /** The file is over the 25 MiB the scanner accepts. */
 export class TooLargeError extends AgntzScanError {
-  constructor(filename: string, requestId?: string) {
-    super('payload_too_large', `${filename} is over the 25 MiB agntz scans; it was not scanned.`, { requestId })
-  }
+  override name = 'TooLargeError'
 }
 
 /** The file is not of a type agntz scans; refused before anything is uploaded. */
 export class UnsupportedTypeError extends AgntzScanError {
-  constructor(filename: string, what: string, requestId?: string) {
-    super('unsupported_media_type', `${filename}: ${what}; agntz scans PDF, PNG, JPEG, GIF, WebP, SVG, archives and text, and refuses anything else.`, { requestId })
-  }
+  override name = 'UnsupportedTypeError'
 }
 
-/** Any other error answer from the API; `code` and `status` are the API's. */
+/** Any other error answer from the API or its storage; `code` and `status` are theirs. */
 export class ApiRequestError extends AgntzScanError {
-  readonly status: number
+  override name = 'ApiRequestError'
+}
 
-  constructor(error: ApiError, scanId: string | undefined) {
-    super(error.code, `the agntz API answered HTTP ${error.status} ${error.code}: ${error.message}${scanId ? ` (scan ${scanId})` : ''}`, {
-      scanId,
-      requestId: error.requestId,
-      cause: error,
-    })
-    this.status = error.status
-  }
+const tooLarge = (filename: string, requestId?: string) =>
+  new TooLargeError('payload_too_large', `${filename} is over the 25 MiB agntz scans; it was not scanned.`, { requestId, status: requestId ? 413 : undefined })
+
+const unsupported = (filename: string, what: string, requestId?: string) =>
+  new UnsupportedTypeError(
+    'unsupported_media_type',
+    `${filename}: ${what}; agntz scans PDF, PNG, JPEG, GIF, WebP, SVG, archives and text, and refuses anything else.`,
+    { requestId },
+  )
+
+const timedOut = (scanId: string | undefined, cause?: unknown) =>
+  new ScanTimeoutError('timeout', `agntz ${scanId ? `scan ${scanId}` : 'scan'} did not finish in time; raise options.timeoutMs or try again.`, { scanId, cause })
+
+function notAllowed(scan: Scan, why?: string): NotAllowedError {
+  const decision = scan.decision ?? null
+  const reasons = decision?.reasons ?? []
+  const outcome = decision?.outcome
+  return new NotAllowedError(
+    outcome === 'allow' ? 'not_released' : (outcome ?? 'no_decision'),
+    `agntz did not allow ${scan.filename ?? 'the file'} (scan ${scan.id}: ${why ?? `${outcome}, ${reasons.length ? reasons.join(', ') : 'no reasons given'}`}). Do not give it to the model.`,
+    { scanId: scan.id, outcome, reasons, decision, release: scan.release ?? null },
+  )
+}
+
+function scanFailed(scan: Scan): ScanFailedError {
+  const code = scan.status === 'failed' ? (scan.error?.code ?? 'internal_error') : scan.status === 'succeeded' ? 'no_decision' : scan.status
+  return new ScanFailedError(code, `agntz scan ${scan.id} ${scan.status === 'canceled' ? 'was canceled' : `failed: ${code}`}; nothing was concluded about the file.`, {
+    scanId: scan.id,
+    outcome: scan.decision?.outcome ?? 'indeterminate',
+    reasons: scan.decision?.reasons ?? [],
+  })
 }
 
 const startsWith = (data: Uint8Array, bytes: number[], at = 0) => bytes.every((byte, i) => data[at + i] === byte)
@@ -202,39 +208,81 @@ function sniff(data: Uint8Array): string | null {
 function typeOf(data: Uint8Array, filename: string, contentType: string | undefined): string {
   if (contentType !== undefined) {
     const type = contentType.split(';')[0]?.trim().toLowerCase() ?? ''
-    if (!ACCEPTED[type]) throw new UnsupportedTypeError(filename, `${contentType} is not a type the scan API accepts`)
+    if (!Object.hasOwn(ACCEPTED, type)) throw unsupported(filename, `${contentType} is not a type the scan API accepts`)
     return type
   }
   const type = typeForExtension(extname(filename).toLowerCase()) ?? sniff(data)
-  if (!type) throw new UnsupportedTypeError(filename, 'neither its name nor its first bytes show a type agntz scans')
+  if (!type) throw unsupported(filename, 'neither its name nor its first bytes show a type agntz scans')
   return type
 }
 
-function read(input: string | Uint8Array, options: ScanOptions): { data: Uint8Array; filename: string } {
-  if (typeof input === 'string') {
-    const filename = options.filename || basename(input)
-    if (statSync(input).size > MAX_BYTES) throw new TooLargeError(filename)
-    return { data: readFileSync(input), filename }
+const unreadable = (path: string, error: unknown) =>
+  new InputError((error as NodeJS.ErrnoException).code ?? 'unreadable', `${path} could not be read: ${(error as Error).message}`, { cause: error })
+
+/**
+ * Reads a path without blocking the event loop, stopping at 25 MiB and at the deadline: a pipe or a
+ * slow disk cannot hold the call past `timeoutMs`.
+ */
+async function readPath(path: string, filename: string, deadline: number): Promise<Uint8Array> {
+  let abandoned = false
+  const reading = (async () => {
+    const handle = await open(path, 'r').catch((error: unknown) => {
+      throw unreadable(path, error)
+    })
+    try {
+      const info = await handle.stat()
+      if (info.isDirectory()) throw new InputError('EISDIR', `${path} is a directory, not a file`)
+      if (info.isFile() && info.size > MAX_BYTES) throw tooLarge(filename)
+      const chunks: Uint8Array[] = []
+      let total = 0
+      while (!abandoned) {
+        const chunk = new Uint8Array(info.isFile() ? Math.min(info.size + 1, MAX_BYTES + 1) : 64 * 1024)
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null).catch((error: unknown) => {
+          throw unreadable(path, error)
+        })
+        if (!bytesRead) return Buffer.concat(chunks, total)
+        total += bytesRead
+        if (total > MAX_BYTES) throw tooLarge(filename)
+        chunks.push(chunk.subarray(0, bytesRead))
+      }
+      return new Uint8Array()
+    } finally {
+      await handle.close().catch(() => {})
+    }
+  })()
+  // Abandoned at the deadline; its own failure later must not surface as an unhandled rejection.
+  reading.catch(() => {})
+  let timer: NodeJS.Timeout | undefined
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(timedOut(undefined)), Math.max(0, deadline - Date.now()))
+  })
+  try {
+    return await Promise.race([reading, expired])
+  } finally {
+    abandoned = true
+    clearTimeout(timer)
   }
-  if (!(input instanceof Uint8Array)) throw new TypeError('scanned() takes a file path or a Uint8Array')
-  if (!options.filename && !options.contentType) throw new TypeError('scanned() needs options.filename or options.contentType for a Uint8Array')
-  return { data: input, filename: options.filename || 'upload' }
 }
 
 /** Maps what the shared scan code throws to the library's errors. */
-function translate(error: unknown, scanId: string | undefined, filename: string, deadline: number): unknown {
+function translate(error: unknown, scanId: string | undefined, filename: string): unknown {
   if (error instanceof AgntzScanError) return error
-  if (error instanceof ScanTimeout) return new ScanTimeoutError(error.scanId, error)
-  if (error instanceof UnreachableError) {
-    return Date.now() >= deadline ? new ScanTimeoutError(scanId, error) : new UnreachableApiError(error.message, scanId, error)
+  if (error instanceof ScanTimeout) return timedOut(error.scanId, error)
+  if (error instanceof DeadlineExceeded) return timedOut(scanId, error)
+  if (error instanceof UnreachableError) return new UnreachableApiError('unreachable', `${error.message}${scanId ? ` (scan ${scanId})` : ''}`, { scanId, cause: error })
+  if (error instanceof StorageError) {
+    return new ApiRequestError(error.code, `${error.message}${scanId ? ` (scan ${scanId})` : ''}`, { scanId, status: error.status, cause: error })
   }
   if (error instanceof ApiError) {
-    if (error.status === 401) return new UnauthorizedError(error, scanId)
-    if (error.status === 403) return new ForbiddenError(error, scanId)
-    if (error.status === 429) return new RateLimitedError(error, scanId)
-    if (error.status === 413) return new TooLargeError(filename, error.requestId)
-    if (error.status === 415) return new UnsupportedTypeError(filename, error.message, error.requestId)
-    return new ApiRequestError(error, scanId)
+    const details = { scanId, requestId: error.requestId, status: error.status, cause: error }
+    if (error.status === 401) return new UnauthorizedError(error.code, `agntz rejected the token (revoked, expired or unknown). ${TOKEN_FIX}`, details)
+    if (error.status === 403) return new ForbiddenError(error.code, `the agntz token is not allowed to do this (${error.message}). ${TOKEN_FIX}`, details)
+    if (error.status === 429) {
+      return new RateLimitedError(error.code, 'the agntz token is over its per-minute request limit: retry in a minute, or spread the calls out (GET /me shows the limit).', details)
+    }
+    if (error.status === 413) return tooLarge(filename, error.requestId)
+    if (error.status === 415) return unsupported(filename, error.message, error.requestId)
+    return new ApiRequestError(error.code, `the agntz API answered HTTP ${error.status} ${error.code}: ${error.message}${scanId ? ` (scan ${scanId})` : ''}`, details)
   }
   return error
 }
@@ -244,14 +292,24 @@ function translate(error: unknown, scanId: string | undefined, filename: string,
  * Rejects with an `AgntzScanError` unless the decision is `allow` and a file was released.
  */
 export async function scanFile(input: string | Uint8Array, options: ScanOptions = {}): Promise<Released> {
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   const token = options.token || process.env.AGNTZ_API_TOKEN
-  if (!token) throw new MissingTokenError()
+  if (!token) throw new MissingTokenError('missing_token', `No agntz API token: set AGNTZ_API_TOKEN (or pass options.token). ${TOKEN_FIX}`)
   const base = apiBase(options.apiUrl)
-  const { data, filename } = read(input, options)
-  if (data.byteLength > MAX_BYTES) throw new TooLargeError(filename)
+  let data: Uint8Array
+  let filename: string
+  if (typeof input === 'string') {
+    filename = options.filename || basename(input)
+    data = await readPath(input, filename, deadline)
+  } else if (input instanceof Uint8Array) {
+    filename = options.filename || 'upload'
+    data = input
+  } else {
+    throw new InputError('invalid_input', 'scanned() takes a file path or a Uint8Array')
+  }
+  if (data.byteLength > MAX_BYTES) throw tooLarge(filename)
   // Decided before anything is sent: a type the scanner does not read is never uploaded.
   const contentType = typeOf(data, filename, options.contentType)
-  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
   let scanId: string | undefined
   try {
     // A fresh key per call: retries inside it are safe, and every call is its own scan.
@@ -265,18 +323,18 @@ export async function scanFile(input: string | Uint8Array, options: ScanOptions 
     scanId = ref.id
     if (ref.status === 'awaiting_upload' && ref.upload) await upload(ref.upload, data, filename, contentType, deadline)
     const scan = await finish(token, ref.id, deadline, base)
-    if (scan.status !== 'succeeded' || !scan.decision) throw new ScanFailedError(scan)
-    if (scan.decision.outcome !== 'allow') throw new NotAllowedError(scan)
+    if (scan.status !== 'succeeded' || !scan.decision) throw scanFailed(scan)
+    if (scan.decision.outcome !== 'allow') throw notAllowed(scan)
     const { decision, release } = scan
     const artifact = release?.allowed ? release.artifact : null
     if (!release || !artifact || decision.recommended_artifact === 'none' || artifact.type !== decision.recommended_artifact) {
-      throw new NotAllowedError(scan, 'allowed, but nothing was released')
+      throw notAllowed(scan, 'allowed, but nothing was released')
     }
     let released: Uint8Array
     try {
       released = await downloadReleased(token, scan.id, deadline, base)
     } catch (error) {
-      if (error instanceof ApiError && error.code === 'file_blocked') throw new NotAllowedError(scan, error.message)
+      if (error instanceof ApiError && error.code === 'file_blocked') throw notAllowed(scan, error.message)
       throw error
     }
     return {
@@ -288,14 +346,23 @@ export async function scanFile(input: string | Uint8Array, options: ScanOptions 
       filename: artifact.filename || filename,
     }
   } catch (error) {
-    throw translate(error, scanId, filename, deadline)
+    const failure = translate(error, scanId, filename)
+    // A scan given up on is canceled, so it is not finished (and charged) for nobody. Best effort:
+    // the timeout is what the caller hears, whatever the cancel answers.
+    if (failure instanceof ScanTimeoutError && scanId) {
+      await call('POST', `/scans/${encodeURIComponent(scanId)}/cancel`, { token, base, attempts: 1, deadline: Date.now() + 5_000 }).then(
+        (response) => response.body?.cancel(),
+        () => {},
+      )
+    }
+    throw failure
   }
 }
 
 /**
- * Scans a file (a path, or its bytes with `filename` or `contentType`) and resolves with the bytes
- * the model may see: the released file, which is the cleaned copy when the scan rebuilt it. Rejects
- * with an `AgntzScanError` unless the scan's decision is `allow`; refuse the file then.
+ * Scans a file (a path, or its bytes) and resolves with the bytes the model may see: the released
+ * file, which is the cleaned copy when the scan rebuilt it. Rejects with an `AgntzScanError` unless
+ * the scan's decision is `allow`; refuse the file then.
  */
 export async function scanned(input: string | Uint8Array, options: ScanOptions = {}): Promise<Uint8Array> {
   return (await scanFile(input, options)).data

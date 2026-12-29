@@ -6,7 +6,7 @@
 // `--check` fails when the committed bundle differs from a fresh build, and builds the library in
 // memory so a library that no longer builds fails too. `--library` writes the library only.
 import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, relative } from 'node:path'
+import { dirname, relative, sep } from 'node:path'
 import { build } from 'esbuild'
 import ts from 'typescript'
 
@@ -36,7 +36,8 @@ async function library() {
   const options = { ...parsed.options, noEmit: false, declaration: true, emitDeclarationOnly: true, rootDir: 'src', outDir: 'dist' }
   const emitted = {}
   const emit = ts.createProgram(['src/index.ts'], options).emit(undefined, (name, text) => {
-    emitted[relative(process.cwd(), name)] = text
+    // Keyed with forward slashes on every platform, as the lookup below builds its paths.
+    emitted[relative(process.cwd(), name).split(sep).join('/')] = text
   }, undefined, true)
   if (emit.diagnostics.length) throw new Error(ts.formatDiagnostics(emit.diagnostics, { getCanonicalFileName: (f) => f, getCurrentDirectory: () => process.cwd(), getNewLine: () => '\n' }))
   // Only the declarations the entry's types reach, with `./x.ts` imports pointed at `./x.js`

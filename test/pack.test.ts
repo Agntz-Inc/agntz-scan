@@ -27,9 +27,9 @@ test('the packed tarball holds the library, its types and the plugin bundle, and
   assert.deepEqual(packed.files.map((f) => f.path).sort(), [
     'LICENSE',
     'README.md',
-    'dist/api.d.ts',
     'dist/index.d.ts',
     'dist/index.js',
+    'dist/types.d.ts',
     'package.json',
     'plugin/dist/agntz-scan.mjs',
   ])
@@ -41,15 +41,28 @@ test('the packed tarball holds the library, its types and the plugin bundle, and
 
   writeFileSync(
     join(project, 'consumer.ts'),
-    "import { scanned, NotAllowedError, type ScanOptions } from 'agntz-scan'\n" +
+    "import { scanFile, scanned, AgntzScanError, NotAllowedError, type Release, type ScanOptions } from 'agntz-scan'\n" +
       "const options: ScanOptions = { filename: 'note.txt' }\n" +
       'const data: Uint8Array = await scanned(new Uint8Array([104, 105]), options)\n' +
-      'export const blocked = (error: unknown) => error instanceof NotAllowedError && error.outcome\n' +
+      "const release: Release = (await scanFile('note.txt')).release\n" +
+      'export const removed: string[] = release.removed\n' +
+      'export const blocked = (error: unknown) => (error instanceof NotAllowedError ? error.outcome : error instanceof AgntzScanError && error.scanId)\n' +
       'export { data }\n',
   )
-  execFileSync(process.execPath, [resolve('node_modules/typescript/bin/tsc'), '--noEmit', '--strict', '--module', 'nodenext', '--target', 'es2022', '--types', 'node', '--typeRoots', resolve('node_modules/@types'), 'consumer.ts'], {
-    cwd: project,
-  })
+  // The shipped types stand alone: no @types/node, no DOM, under both resolutions a consumer may use.
+  const tsc = resolve('node_modules/typescript/bin/tsc')
+  for (const [module, resolution] of [
+    ['nodenext', 'nodenext'],
+    ['esnext', 'bundler'],
+  ]) {
+    const config = { compilerOptions: { strict: true, noEmit: true, target: 'es2022', lib: ['es2022'], types: [], module, moduleResolution: resolution }, files: ['consumer.ts'] }
+    writeFileSync(join(project, 'tsconfig.json'), JSON.stringify(config))
+    try {
+      execFileSync(process.execPath, [tsc, '-p', 'tsconfig.json'], { cwd: project, encoding: 'utf8' })
+    } catch (error) {
+      assert.fail(`${resolution}: ${(error as { stdout: string }).stdout}`)
+    }
+  }
 
   writeFileSync(
     join(project, 'scan.mjs'),

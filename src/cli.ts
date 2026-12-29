@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { ApiError, describe, downloadReleased, json } from './api.ts'
+import { ApiError, describe, json } from './api.ts'
 import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
@@ -185,13 +185,17 @@ async function scan(args: string[]): Promise<number> {
     console.error(`${path}: ${found ? found.problem : 'not a file type agntz scans'}`)
     return 2
   }
-  const verdict = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs())
+  // With --out, the released bytes come from the API on every run, under the scan's own deadline:
+  // never the file on disk, which may have changed since, nor a cached copy.
+  const { released, ...verdict } = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs(), undefined, Boolean(out))
   console.log(JSON.stringify(verdict, null, 2))
   const artifact = verdict.release?.allowed ? verdict.release.artifact?.type : undefined
   if (verdict.decision.outcome !== 'allow' || !artifact || artifact !== verdict.decision.recommended_artifact) return 1
   if (artifact === 'sanitized' && !verdict.sanitizedPath) return 1
-  // The released bytes, never the file on disk, which may have changed since it was scanned.
-  if (out) writeFileSync(out, verdict.sanitizedPath ? readFileSync(verdict.sanitizedPath) : await downloadReleased(credential.token, verdict.scanId))
+  if (out) {
+    if (!released) return 1
+    writeFileSync(out, released)
+  }
   return 0
 }
 

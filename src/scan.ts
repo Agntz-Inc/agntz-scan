@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { ApiError, type Decision, downloadReleased, json, type Release, type Scan, TERMINAL, upload } from './api.ts'
+import { ApiError, downloadReleased, json, type Scan, TERMINAL, upload } from './api.ts'
 import { account, cacheDir, configDir } from './config.ts'
 import type { Credential } from './credentials.ts'
 import { MAX_BYTES } from './scope.ts'
+import type { Decision, Release } from './types.ts'
 
 /** The scan finished without a decision we can act on (`failed`, `canceled`). */
 export class ScanFailed extends Error {
@@ -48,6 +49,8 @@ export type Verdict = {
   /** The released sanitized copy on disk, when the decision recommends it. */
   sanitizedPath: string | null
   cached: boolean
+  /** The released bytes, fetched from the API, when the caller asked for them and the scan released its recommendation. */
+  released?: Uint8Array
 }
 
 type Entry = {
@@ -179,26 +182,35 @@ async function engineOf(token: string, scanId: string, deadline: number): Promis
 
 const wantsCopy = (scan: Scan) => scan.decision?.outcome === 'allow' && scan.decision.recommended_artifact === 'sanitized'
 
-async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number): Promise<string> {
+/** The scan allowed the file and released what its decision recommends: the only bytes to hand on. */
+const releasesRecommended = (scan: Scan) =>
+  scan.decision?.outcome === 'allow' &&
+  scan.release?.allowed === true &&
+  scan.decision.recommended_artifact !== 'none' &&
+  scan.release.artifact?.type === scan.decision.recommended_artifact
+
+async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number, downloaded?: Uint8Array): Promise<string> {
   // Bound to the scan that released it, so a later release never reuses an earlier copy.
   const name = basename(scan.release?.artifact?.filename || scan.filename || 'released')
   const path = join(dir, 'released', scan.id, name === '..' || name === '.' ? 'released' : name)
   if (existsSync(path)) return path
-  writeAtomic(path, await downloadReleased(token, scan.id, deadline))
+  writeAtomic(path, downloaded ?? (await downloadReleased(token, scan.id, deadline)))
   return path
 }
 
-function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean): Verdict {
-  return { scanId: scan.id, decision: scan.decision as Decision, release: scan.release ?? null, sanitizedPath, cached }
+function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean, released?: Uint8Array): Verdict {
+  return { scanId: scan.id, decision: scan.decision as Decision, release: scan.release ?? null, sanitizedPath, cached, ...(released && { released }) }
 }
 
 /**
  * Scans the file at `path` as `name` (or answers from the local cache, after the API confirms the
  * token, the scan and its decision) and, when the decision is to use the sanitized copy, downloads
- * it. Throws ApiError (401 and the like), UnreachableError, ScanFailed, ScanTimeout,
- * ScanRequestFailed or TooLarge; callers deny the read on every one of them.
+ * it. With `withBytes`, the released file is also downloaded from the API, cached decision or not,
+ * and a release past its retention is scanned anew. Throws ApiError (401 and the like),
+ * UnreachableError, ScanFailed, ScanTimeout, ScanRequestFailed or TooLarge; callers deny the read on
+ * every one of them.
  */
-export async function scanFile(credential: Credential, path: string, contentType: string, deadline: number, name = basename(path)): Promise<Verdict> {
+export async function scanFile(credential: Credential, path: string, contentType: string, deadline: number, name = basename(path), withBytes = false): Promise<Verdict> {
   const { token } = credential
   if (statSync(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`)
   const data = readFileSync(path)
@@ -233,13 +245,24 @@ export async function scanFile(credential: Credential, path: string, contentType
     const accepted = hit.accepted_under === engine && rollbackOn
     const stale = engine !== null && !accepted && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
     if (scan && scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
-      if (!wantsCopy(scan)) {
-        prune(dir)
-        return verdict(scan, null, true)
+      let released: Uint8Array | undefined
+      if (withBytes && releasesRecommended(scan)) {
+        try {
+          released = await downloadReleased(token, scan.id, deadline)
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) throw error
+          // The release is kept 24 h: an older cached decision is scanned anew, under a fresh key.
+          if (!(error instanceof ApiError && error.code === 'file_expired')) throw new ScanRequestFailed(scan.id, error)
+          gone = true
+        }
       }
-      if (hit.sanitized_path && existsSync(hit.sanitized_path)) {
+      if (!gone && !wantsCopy(scan)) {
         prune(dir)
-        return verdict(scan, hit.sanitized_path, true)
+        return verdict(scan, null, true, released)
+      }
+      if (!gone && hit.sanitized_path && existsSync(hit.sanitized_path)) {
+        prune(dir)
+        return verdict(scan, hit.sanitized_path, true, released)
       }
     }
   }
@@ -292,9 +315,11 @@ export async function scanFile(credential: Credential, path: string, contentType
       if (version) recordEngine(credential, version)
       if (version && uploaded) recordServed(credential, version)
       let sanitized: string | null = null
-      if (wantsCopy(scan)) {
+      let released: Uint8Array | undefined
+      if (wantsCopy(scan) || (withBytes && releasesRecommended(scan))) {
         try {
-          sanitized = await fetchSanitized(token, dir, scan, deadline)
+          if (withBytes && releasesRecommended(scan)) released = await downloadReleased(token, scan.id, deadline)
+          if (wantsCopy(scan)) sanitized = await fetchSanitized(token, dir, scan, deadline, released)
         } catch (error) {
           // The copy is kept 24 h; a replay older than that is scanned anew.
           if (error instanceof ApiError && error.code === 'file_expired' && attempt < 3) {
@@ -307,7 +332,7 @@ export async function scanFile(credential: Credential, path: string, contentType
       const entry: Entry = { scan_id: scan.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version, accepted_under: acceptedUnder }
       writeAtomic(entryPath, JSON.stringify(entry))
       prune(dir)
-      return verdict(scan, sanitized, false)
+      return verdict(scan, sanitized, false, released)
     } catch (error) {
       if (error instanceof ScanFailed || error instanceof ScanTimeout || (error instanceof ApiError && error.status === 401)) throw error
       throw new ScanRequestFailed(ref.id, error)

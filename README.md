@@ -128,13 +128,17 @@ try {
 // Give `bytes` to the model, never the file you passed in.
 ```
 
-`scanned(input, options?)` takes a file path or a `Uint8Array` (bytes need `filename` or
-`contentType`) and resolves with the bytes the scan released only when its decision is `allow`.
+`scanned(input, options?)` takes a file path or a `Uint8Array` and resolves with the bytes the scan
+released only when its decision is `allow`. The type is `options.contentType`, else the one the
+name's extension says (`options.filename`, else the path's name), else the one the first bytes
+show; give bytes a `filename` when you have one, since the scan reads the name too.
 When the scan rebuilt the file (PDF, SVG, images), that is the cleaned copy, downloaded from the
 API: give the model those bytes, not the file you passed in. `scanFile()` takes the same arguments
 and also returns the decision, the release and the released file's type and name (a cleaned SVG
 comes back as a PNG). Every file given to either is scanned; the coding-agent rules above (source
 code and tracked project files are never sent) do not apply. Nothing is cached on disk.
+`timeoutMs` (default 5 minutes) bounds the whole call, from reading the file to downloading what
+was released; a scan given up on before it finishes is canceled, so it is not charged.
 
 Everything else rejects with an `AgntzScanError`, one subclass per case:
 
@@ -142,13 +146,14 @@ Everything else rejects with an `AgntzScanError`, one subclass per case:
 |---|---|
 | `NotAllowedError` | the decision is `review`, `block` or `indeterminate` (`outcome`, `reasons`), or nothing was released |
 | `ScanFailedError` | the scan failed or was canceled; `code` names the cause |
-| `ScanTimeoutError` | the call took longer than `timeoutMs` (default 5 minutes) |
+| `ScanTimeoutError` | the call took longer than `timeoutMs`, reading the input included |
+| `InputError` | the path cannot be read: missing, a directory, no permission (`code` is Node's, such as `ENOENT`) |
 | `UnreachableApiError` | the API or its storage could not be reached after retries |
 | `MissingTokenError`, `UnauthorizedError`, `ForbiddenError` | no token, or a token that is revoked, expired or lacks `scans:read`/`scans:write` |
 | `RateLimitedError` | the token is over its per-minute limit |
 | `TooLargeError` | the file is over 25 MiB; nothing is sent |
 | `UnsupportedTypeError` | neither the name, the first bytes nor `contentType` is a type agntz scans (PDF, PNG, JPEG, GIF, WebP, SVG, archives, text); nothing is sent |
-| `ApiRequestError` | any other error answer from the API |
+| `ApiRequestError` | any other error answer from the API or its storage (`status`), or an answer that is not valid JSON |
 
 The token is read from `AGNTZ_API_TOKEN` (or `options.token`). Create one with `scans:read` and
 `scans:write` in the app under Settings → API tokens and set it the way the project sets its other

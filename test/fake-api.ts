@@ -19,9 +19,21 @@ export type Script = {
   engine?: string
   /** Overrides whether the release released anything (a release policy can withhold an `allow`). */
   released?: boolean
+  /** `download` answers 410 `file_expired`, as for a release past its 24 h retention. */
+  downloadExpired?: boolean
 }
 
-type FakeScan = { id: string; sha: string; key: string; status: string; filename: string; pollsLeft: number; script: Script; uploaded?: Uint8Array }
+type FakeScan = {
+  id: string
+  sha: string
+  key: string
+  status: string
+  filename: string
+  contentType: string
+  pollsLeft: number
+  script: Script
+  uploaded?: Uint8Array
+}
 
 export class FakeApi {
   readonly calls: string[] = []
@@ -31,6 +43,14 @@ export class FakeApi {
   unauthorized = false
   /** Every authenticated request is answered with this error. */
   fail: { status: number; code: string } | null = null
+  /** Requests starting with `match` (`GET /scans/msr_1`) get a 200 whose body stalls or is not JSON. */
+  garble: { match: string; mode: 'stall' | 'invalid' } | null = null
+  /** Where `download` sends the client for the released file; default this server's `/files/`. */
+  storage: string | null = null
+  /** The presigned upload is refused with this status. */
+  uploadStatus: number | null = null
+  /** `cancel` answers with this error status. */
+  cancelStatus: number | null = null
   /** Every connection is dropped, as when the API cannot be reached. */
   down = false
   approveAfter = 1
@@ -56,6 +76,7 @@ export class FakeApi {
   }
 
   close(): Promise<void> {
+    this.server.closeAllConnections()
     return new Promise((resolve) => this.server.close(() => resolve()))
   }
 
@@ -63,6 +84,10 @@ export class FakeApi {
     this.calls.length = 0
     this.presigned.length = 0
     this.fail = null
+    this.garble = null
+    this.storage = null
+    this.uploadStatus = null
+    this.cancelStatus = null
     this.scans = []
     this.tokenPolls = 0
     this.minted = false
@@ -121,8 +146,18 @@ export class FakeApi {
       release: done
         ? {
             allowed: released,
-            message: recommended === 'sanitized' ? 'The copy carries no hidden text.' : null,
-            artifact: !released || recommended === 'none' ? null : { type: recommended, filename: scan.filename },
+            policy: 'clean_or_unsupported',
+            reason: released ? 'Released: the file is clean.' : 'Not released.',
+            removed: released && recommended === 'sanitized' ? ['hidden text'] : [],
+            message: released && recommended === 'sanitized' ? 'The copy carries no hidden text.' : null,
+            artifact:
+              !released || recommended === 'none'
+                ? null
+                : {
+                    type: recommended,
+                    content_type: recommended === 'original' ? scan.contentType : scan.filename.endsWith('.pdf') ? 'application/pdf' : 'image/png',
+                    filename: scan.filename,
+                  },
           }
         : null,
     }
@@ -166,6 +201,7 @@ export class FakeApi {
         account_email: 'dev@example.test',
       })
     }
+    if (path.startsWith('/s3') && this.uploadStatus) return this.error(response, this.uploadStatus, 'AccessDenied')
     if (path.startsWith('/s3')) {
       const form = await new Response(raw, { headers: { 'content-type': String(request.headers['content-type']) } }).formData()
       const scan = this.scans.find((item) => item.id === form.get('key'))
@@ -185,6 +221,17 @@ export class FakeApi {
     }
     if (this.unauthorized || request.headers.authorization !== 'Bearer agntz_sk_test') return this.error(response, 401, 'unauthorized')
     if (this.fail) return this.error(response, this.fail.status, this.fail.code)
+    if (this.garble && `${request.method} ${path}`.startsWith(this.garble.match)) {
+      if (this.garble.mode === 'invalid') {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end('{"id": "msr_1", "status": <html>')
+        return
+      }
+      // Headers and the start of the body, then nothing: the client is left reading.
+      response.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' })
+      response.write('{"id": "msr_1",')
+      return
+    }
 
     if (path === '/me') return this.send(response, 200, { token_name: 'Claude Code on test', scopes: ['scans:read', 'scans:write'] })
     if (path === '/scans/presign' && request.method === 'POST') {
@@ -200,18 +247,26 @@ export class FakeApi {
         key,
         status: 'awaiting_upload',
         filename: body.filename,
+        contentType: body.content_type,
         pollsLeft: script.polls ?? 1,
         script,
       }
       this.scans.push(scan)
       return this.send(response, 201, this.ref(scan))
     }
-    const match = /^\/scans\/([^/]+)(\/result|\/download)?$/.exec(path)
+    const match = /^\/scans\/([^/]+)(\/result|\/download|\/cancel)?$/.exec(path)
     const scan = match && this.scans.find((item) => item.id === match[1])
     if (!match || !scan) return this.error(response, 404, 'not_found')
     if (match[2] === '/download') {
       if (!this.view(scan).release?.allowed) return this.error(response, 403, 'file_blocked')
-      return this.send(response, 302, undefined, { location: this.url.replace('/api/public/v1', `/files/${scan.id}`) })
+      if (scan.script.downloadExpired) return this.error(response, 410, 'file_expired')
+      const location = this.storage ? `${this.storage}/${scan.id}` : this.url.replace('/api/public/v1', `/files/${scan.id}`)
+      return this.send(response, 302, undefined, { location })
+    }
+    if (match[2] === '/cancel') {
+      if (this.cancelStatus) return this.error(response, this.cancelStatus, 'internal_error')
+      if (scan.status === 'awaiting_upload' || scan.status === 'queued' || scan.status === 'running') scan.status = 'canceled'
+      return this.send(response, 200, this.view(scan))
     }
     if (match[2] === '/result') return this.send(response, 200, { versions: { engine_version: scan.script.engine ?? this.engine } })
     if (scan.status === 'queued' || scan.status === 'running') {

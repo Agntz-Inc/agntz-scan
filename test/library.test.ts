@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { type AddressInfo } from 'node:net'
+import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, afterEach, before, beforeEach, describe, test } from 'node:test'
 import {
+  ApiRequestError,
   ForbiddenError,
+  InputError,
   MissingTokenError,
   NotAllowedError,
   RateLimitedError,
@@ -120,6 +124,120 @@ describe('scanned()', () => {
       assert.equal(error.scanId, 'msr_1')
       return true
     })
+    // Given up on, the scan is canceled so nobody is charged for it.
+    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+  })
+
+  test('a failed cancel does not replace the timeout', async () => {
+    api.scripts.default = { polls: 1000 }
+    api.cancelStatus = 500
+    await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 1_000 }), ScanTimeoutError)
+    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+  })
+
+  test('a poll answer that is not JSON rejects as an API error naming the scan', async () => {
+    api.garble = { match: 'GET /scans/msr_1', mode: 'invalid' }
+    await assert.rejects(scanned(file('a.txt', 'x')), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError)
+      assert.deepEqual([error.code, error.scanId], ['invalid_response', 'msr_1'])
+      return true
+    })
+  })
+
+  test('a poll answer whose body stalls rejects at the deadline as a timeout, and cancels the scan', async () => {
+    api.garble = { match: 'GET /scans/msr_1', mode: 'stall' }
+    const started = Date.now()
+    await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 1_000 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === 'msr_1')
+    assert.ok(Date.now() - started < 4_000)
+    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+  })
+
+  test('an upload the storage refuses rejects with its status, without retrying', async () => {
+    api.uploadStatus = 403
+    await assert.rejects(scanned(file('a.txt', 'x')), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError)
+      assert.deepEqual([error.status, error.scanId], [403, 'msr_1'])
+      return true
+    })
+    assert.equal(api.count('POST /s3'), 1)
+  })
+
+  describe('downloading the released file from storage', () => {
+    let storage: Server
+    let behaviour: 'hang' | 'flaky' = 'flaky'
+    let requests = 0
+
+    before(async () => {
+      storage = createServer((_, response) => {
+        requests++
+        if (behaviour === 'hang') return
+        if (requests === 1) {
+          response.writeHead(503)
+          response.end()
+          return
+        }
+        response.end('stored bytes')
+      })
+      await new Promise<void>((done) => storage.listen(0, '127.0.0.1', done))
+    })
+
+    after(() => {
+      storage.closeAllConnections()
+      storage.close()
+    })
+
+    beforeEach(() => {
+      requests = 0
+      api.storage = `http://127.0.0.1:${(storage.address() as AddressInfo).port}/files`
+    })
+
+    test('one 503 is retried and the file arrives', async () => {
+      behaviour = 'flaky'
+      assert.equal(text(await scanned(file('a.txt', 'x'))), 'stored bytes')
+      assert.equal(requests, 2)
+    })
+
+    test('storage that never answers rejects at the deadline as a timeout naming the scan', async () => {
+      behaviour = 'hang'
+      await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 1_500 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === 'msr_1')
+    })
+
+    test('storage that refuses connections rejects as unreachable after retries, naming the scan', async () => {
+      api.storage = 'http://127.0.0.1:9/files'
+      await assert.rejects(scanned(file('a.txt', 'x')), (error: unknown) => error instanceof UnreachableApiError && error.scanId === 'msr_1')
+    })
+  })
+
+  test('a path that cannot be read rejects with an InputError, before anything is sent', async () => {
+    await assert.rejects(scanned(join(dir, 'missing.pdf')), (error: unknown) => error instanceof InputError && error.code === 'ENOENT')
+    await assert.rejects(scanned(dir), (error: unknown) => error instanceof InputError && error.code === 'EISDIR')
+    if (process.getuid?.() !== 0) {
+      const locked = file('locked.pdf', '%PDF-1.7')
+      chmodSync(locked, 0o000)
+      await assert.rejects(scanned(locked), (error: unknown) => error instanceof InputError && error.code === 'EACCES')
+    }
+    await assert.rejects(scanned(42 as unknown as string), InputError)
+    assert.deepEqual(api.calls, [])
+  })
+
+  test('a pipe is read without blocking, and one that stalls is given up at the deadline', async () => {
+    const fifo = join(dir, 'pipe')
+    execFileSync('mkfifo', [fifo])
+    const writer = spawn('sh', ['-c', 'printf "piped text" > "$0"', fifo])
+    const written = new Promise((done) => writer.on('close', done))
+    assert.equal(text(await scanned(fifo, { filename: 'piped.txt' })), 'piped text')
+    await written
+
+    // A writer that opens the pipe, writes a little and then holds it open.
+    const stalled = spawn('sh', ['-c', 'exec 3>"$0"; printf x >&3; exec sleep 30', fifo])
+    try {
+      const started = Date.now()
+      await assert.rejects(scanned(fifo, { filename: 'slow.txt', timeoutMs: 500 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === undefined)
+      assert.ok(Date.now() - started < 2_000)
+      assert.equal(api.count('POST /scans/presign'), 1)
+    } finally {
+      stalled.kill()
+    }
   })
 
   test('an unreachable API rejects as unreachable', async () => {
@@ -148,6 +266,9 @@ describe('scanned()', () => {
     await assert.rejects(scanned(file('tool.exe', new Uint8Array([0x4d, 0x5a, 0x90, 0x00, 0x03]))), UnsupportedTypeError)
     await assert.rejects(scanned(file('a.docx', 'x'), { contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), UnsupportedTypeError)
     await assert.rejects(scanned(new Uint8Array([0, 1, 2, 3]), { filename: 'blob' }), UnsupportedTypeError)
+    await assert.rejects(scanned(new Uint8Array([0, 1, 2, 3])), UnsupportedTypeError)
+    // Names inherited by every object are not types the API accepts.
+    await assert.rejects(scanned(new TextEncoder().encode('x'), { contentType: 'constructor' }), UnsupportedTypeError)
     assert.deepEqual(api.calls, [])
   })
 
@@ -162,15 +283,23 @@ describe('scanned()', () => {
     const svg = new TextEncoder().encode('<?xml version="1.0"?>\n<!-- x -->\n<svg xmlns="http://www.w3.org/2000/svg"/>')
     await scanned(svg, { filename: 'drawing' })
     await scanned(new TextEncoder().encode('hello'), { contentType: 'text/markdown; charset=utf-8' })
+    const pdf = new TextEncoder().encode('%PDF-1.7')
+    await scanned(pdf)
     assert.deepEqual(
       api.presigned.map((p) => [p.filename, p.content_type, p.sha256]),
       [
         ['pasted', 'image/png', sha256(Buffer.from(png))],
         ['drawing', 'image/svg+xml', sha256(Buffer.from(svg))],
         ['upload', 'text/markdown', sha256('hello')],
+        ['upload', 'application/pdf', sha256(Buffer.from(pdf))],
       ],
     )
-    await assert.rejects(scanned(new Uint8Array([1])), TypeError)
+  })
+
+  test('the release a cleaned copy comes with says what was removed', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'PNG' }
+    const released = await scanFile(file('logo.svg', '<svg xmlns="http://www.w3.org/2000/svg"/>'))
+    assert.deepEqual([released.release.policy, released.release.removed, released.contentType], ['clean_or_unsupported', ['hidden text'], 'image/png'])
   })
 
   test('the token comes from options.token, else AGNTZ_API_TOKEN, and none is refused naming it', async () => {
@@ -215,19 +344,64 @@ describe('agntz-scan scan with AGNTZ_API_TOKEN', () => {
     assert.equal(existsSync(out), false)
   })
 
-  test('without it, the stored sign-in scans and --out gets the released file from the API', async () => {
+  /** The CLI's own sign-in instead of AGNTZ_API_TOKEN. */
+  function signIn(): void {
     delete process.env.AGNTZ_API_TOKEN
     mkdirSync(join(home, 'config'), { recursive: true })
     writeFileSync(
       join(home, 'config', 'credentials.json'),
       JSON.stringify({ [new URL(api.url).host]: { token: 'agntz_sk_test', token_id: 't', token_name: 'n', account_email: 'e', expires_at: null } }),
     )
+  }
+
+  test('without it, the stored sign-in scans and --out gets the released file from the API', async () => {
+    signIn()
     const out = join(dir, 'out.pdf')
     const { code, stdout } = await run([file('in.pdf', '%PDF-1.7'), '--out', out])
     assert.equal(code, 0)
     assert.equal(JSON.parse(stdout).decision.outcome, 'allow')
     assert.equal(readFileSync(out, 'utf8'), '%PDF-1.7')
     assert.equal(api.count('GET /scans/msr_1/download'), 1)
+  })
+
+  test('signed in, a second run of a cached file still writes what /download serves, not the cached copy', async () => {
+    signIn()
+    api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'FIRST COPY' }
+    const input = file('in.pdf', '%PDF-1.7')
+    const out = join(dir, 'out.pdf')
+    assert.equal((await run([input, '--out', out])).code, 0)
+    assert.equal(readFileSync(out, 'utf8'), 'FIRST COPY')
+    api.rescript('msr_1', { outcome: 'allow', recommended: 'sanitized', sanitized: 'SERVED NOW' })
+    const second = await run([input, '--out', out])
+    assert.equal(second.code, 0)
+    assert.equal(JSON.parse(second.stdout).cached, true)
+    assert.equal(readFileSync(out, 'utf8'), 'SERVED NOW')
+    assert.equal(api.count('GET /scans/msr_1/download'), 2)
+    assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
+  test('signed in, a cached decision whose release has expired is scanned anew and written', async () => {
+    signIn()
+    const input = file('in.pdf', '%PDF-1.7')
+    const out = join(dir, 'out.pdf')
+    assert.equal((await run([input, '--out', out])).code, 0)
+    api.rescript('msr_1', { outcome: 'allow', downloadExpired: true })
+    rmSync(out)
+    const { code, stdout } = await run([input, '--out', out])
+    assert.equal(code, 0)
+    assert.equal(JSON.parse(stdout).scanId, 'msr_2')
+    assert.equal(readFileSync(out, 'utf8'), '%PDF-1.7')
+    assert.equal(api.count('POST /scans/presign'), 2)
+  })
+
+  test('signed in, an allow that released nothing exits 1 and writes nothing', async () => {
+    signIn()
+    api.scripts.default = { outcome: 'allow', recommended: 'none', released: false }
+    const out = join(dir, 'out.pdf')
+    const { code, stdout } = await run([file('in.pdf', '%PDF-1.7'), '--out', out])
+    assert.equal(code, 1)
+    assert.equal(JSON.parse(stdout).decision.outcome, 'allow')
+    assert.equal(existsSync(out), false)
   })
 
   test('an unsupported type exits non-zero without an upload', async () => {
