@@ -1,0 +1,123 @@
+// What a coding agent should do with a read, a search, a shell command or an `@` mention, whatever
+// the agent. Each adapter (claude.ts, copilot.ts) turns a verdict into its agent's hook output.
+import { isAbsolute, relative, resolve } from 'node:path'
+import { type Gate, gateFile } from '../gate.ts'
+import { home, readPaths } from '../shell.ts'
+
+/** The agent an adapter serves: its name for sign-in and messages, and the name of its read tool. */
+export type Host = { client: string; agent: string; readTool: string }
+
+/**
+ * `readFrom`: read this path instead (the sanitized copy). `allow` with no `readFrom` never occurs:
+ * a file that passes yields null, and the agent's own permission flow decides.
+ */
+export type Verdict = { decision: 'allow' | 'ask' | 'deny'; reason: string; readFrom?: string } | null
+
+export function inside(path: string, root: string): boolean {
+  const rel = relative(root, path)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/** Runs `work` over `items`, at most `limit` at a time (one token runs two scans at once). */
+export async function bounded<T, R>(items: T[], limit: number, work: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length)
+  let next = 0
+  const lane = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await work(items[index] as T)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane))
+  return results
+}
+
+/** A read of one file through the agent's read tool. */
+export async function readVerdict(host: Host, path: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
+  const target = resolve(cwd, path)
+  const result = await gateFile(target, root, host.client, deadline)
+  if (!result || result.kind === 'pass') return null
+  switch (result.kind) {
+    case 'sanitized':
+      // The copy sits in our cache, outside the project: auto-approve only what the agent's own
+      // rules would have let it read without asking. Its deny and ask rules still apply.
+      return { decision: inside(target, root) ? 'allow' : 'ask', reason: result.note, readFrom: result.path }
+    case 'ask':
+      return { decision: 'ask', reason: result.reason }
+    case 'deny':
+    case 'sign-in':
+      return { decision: 'deny', reason: result.reason }
+  }
+}
+
+/** A search tool reads file contents too; a single named file is gated like a read. */
+export async function searchVerdict(host: Host, path: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
+  const result = await gateFile(resolve(cwd, path), root, host.client, deadline)
+  if (!result || result.kind === 'pass') return null
+  if (result.kind === 'sanitized') {
+    return { decision: 'deny', reason: `agntz releases only a sanitized copy of ${path}. Read it with the ${host.readTool} tool instead.` }
+  }
+  return { decision: result.kind === 'ask' ? 'ask' : 'deny', reason: result.reason }
+}
+
+/** A shell command: every file it reads is decided, so the reason names all of them (D-12). */
+export async function shellVerdict(host: Host, command: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
+  const { paths, unresolved } = readPaths(command, cwd)
+  if (unresolved.length) {
+    return {
+      decision: 'deny',
+      reason: `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`,
+    }
+  }
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateFile(path, root, host.client, deadline) }))
+  const denies: string[] = []
+  const copies: string[] = []
+  const asks: string[] = []
+  for (const { path, result } of gates) {
+    if (!result || result.kind === 'pass') continue
+    if (result.kind === 'deny' || result.kind === 'sign-in') denies.push(result.reason)
+    else if (result.kind === 'sanitized') copies.push(path)
+    else asks.push(result.reason)
+  }
+  if (copies.length) {
+    denies.push(
+      `agntz releases only a sanitized copy of ${copies.join(', ')}. Use the ${host.readTool} tool on ${copies.length > 1 ? 'them' : 'it'} instead of a shell command: the read is redirected to the copy.`,
+    )
+  }
+  if (denies.length) return { decision: 'deny', reason: [...denies, ...asks].join(' ') }
+  return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
+}
+
+/** `@path` mentions in a prompt; agents inline those files without a read call. */
+export function mentionedPaths(prompt: string, cwd: string): string[] {
+  const paths: string[] = []
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"']+))/g)) {
+    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
+    if (raw) paths.push(resolve(cwd, home(raw)))
+  }
+  return paths
+}
+
+/** Why a mentioned or pasted file stops the prompt, or null when it may go through. */
+export function mentionProblem(host: Host, name: string, result: Gate): string | null {
+  switch (result.kind) {
+    case 'pass':
+      return null
+    case 'sanitized':
+      return `${name}: only its sanitized copy is safe. Mention it without "@" and ask ${host.agent} to read it; the read gets the copy.`
+    case 'ask':
+      return `${result.reason} To use it anyway, mention it without "@" and ask ${host.agent} to read it: you will be asked to confirm.`
+    case 'deny':
+    case 'sign-in':
+      return result.reason
+  }
+}
+
+/** The problems of every file a prompt mentions with `@`, two scans at a time. */
+export async function mentionProblems(host: Host, prompt: string, cwd: string, root: string, deadline: number): Promise<string[]> {
+  const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
+    const result = await gateFile(path, root, host.client, deadline)
+    return result && mentionProblem(host, path, result)
+  })
+  return results.filter((text): text is string => Boolean(text))
+}

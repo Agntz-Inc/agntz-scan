@@ -74,7 +74,7 @@ function decide(name: string, verdict: Verdict): Gate {
 export async function gate(path: string, contentType: string, client: string, deadline: number, name = basename(path), filename = basename(path)): Promise<Gate> {
   const credential = load()
   if (!credential || (credential.expires_at && Date.parse(credential.expires_at) <= Date.now())) {
-    return signIn(client, `agntz scans ${name} before Claude reads it, and this machine is not signed in to agntz.`, deadline)
+    return signIn(client, `agntz scans ${name} before ${client} reads it, and this machine is not signed in to agntz.`, deadline)
   }
   try {
     return decide(name, await scanFile(credential, path, contentType, deadline, filename))
