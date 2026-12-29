@@ -70,6 +70,23 @@ export async function searchVerdict(host: Host, path: string, cwd: string, root:
   return { decision: result.kind === 'ask' ? 'ask' : 'deny', reason: result.reason }
 }
 
+/** A search over several named paths: every file among them is gated, and the reason names each refusal. */
+export async function searchManyVerdict(host: Host, paths: string[], cwd: string, root: string, deadline: number): Promise<Verdict> {
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(resolve(cwd, path), root, host, deadline) }))
+  const denies: string[] = []
+  const copies: string[] = []
+  const asks: string[] = []
+  for (const { path, result } of gates) {
+    if (!result || result.kind === 'pass') continue
+    if (result.kind === 'deny' || result.kind === 'sign-in') denies.push(result.reason)
+    else if (result.kind === 'sanitized') copies.push(path)
+    else asks.push(result.reason)
+  }
+  if (copies.length) denies.push(`agntz releases only a sanitized copy of ${copies.join(', ')}. Read ${copies.length > 1 ? 'them' : 'it'} with the ${host.readTool} tool instead.`)
+  if (denies.length) return { decision: 'deny', reason: denies.join(' ') }
+  return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
+}
+
 /** A shell command: every file it reads is decided, so the reason names all of them (D-12). */
 export async function shellVerdict(host: Host, command: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
   const { paths, unresolved } = readPaths(command, cwd)

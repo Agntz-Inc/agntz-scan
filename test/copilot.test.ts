@@ -110,6 +110,16 @@ describe('Copilot preToolUse', () => {
     assert.equal(decision(await handle('preToolUse', event)).permissionDecision, 'deny')
   })
 
+  test('a search over an array of paths gates every file in it; an entry it cannot read is refused', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const rg = (paths: unknown): CopilotEvent => ({ cwd: project, toolName: 'rg', toolArgs: { pattern: 'alpha', paths } })
+    const out = decision(await handle('preToolUse', rg([project, file('report.pdf')])))
+    assert.equal(out.permissionDecision, 'deny')
+    assert.match(out.permissionDecisionReason ?? '', /finding:x/)
+    assert.equal(decision(await handle('preToolUse', rg([project, 7]))).permissionDecision, 'deny')
+    assert.equal(await handle('preToolUse', rg([project])), null)
+  })
+
   test('PowerShell and input to a running shell are refused when they name a file we scan', async () => {
     file('docs/report.pdf')
     file('notes.md', '# tracked')

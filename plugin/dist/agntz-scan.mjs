@@ -1899,6 +1899,21 @@ async function searchVerdict(host, path, cwd, root2, deadline) {
   }
   return { decision: result.kind === "ask" ? "ask" : "deny", reason: result.reason };
 }
+async function searchManyVerdict(host, paths, cwd, root2, deadline) {
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(resolve3(cwd, path), root2, host, deadline) }));
+  const denies = [];
+  const copies = [];
+  const asks = [];
+  for (const { path, result } of gates) {
+    if (!result || result.kind === "pass") continue;
+    if (result.kind === "deny" || result.kind === "sign-in") denies.push(result.reason);
+    else if (result.kind === "sanitized") copies.push(path);
+    else asks.push(result.reason);
+  }
+  if (copies.length) denies.push(`agntz releases only a sanitized copy of ${copies.join(", ")}. Read ${copies.length > 1 ? "them" : "it"} with the ${host.readTool} tool instead.`);
+  if (denies.length) return { decision: "deny", reason: denies.join(" ") };
+  return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
+}
 async function shellVerdict(host, command, cwd, root2, deadline) {
   const { paths, unresolved } = readPaths(command, cwd);
   if (unresolved.length) {
@@ -2218,6 +2233,13 @@ async function onTool2(event, deadline) {
     return decision(await readVerdict(HOST2, path, cwd, cwd, deadline), args, key);
   }
   if (isSearch) {
+    const many = args.paths;
+    if (Array.isArray(many)) {
+      if (!many.every((path) => typeof path === "string" && path !== "")) {
+        return deny(`agntz could not tell which files this ${tool} call searches, so it cannot scan them first.`);
+      }
+      return decision(await searchManyVerdict(HOST2, many, cwd, cwd, deadline), args, "paths");
+    }
     const found2 = argument(args, ["path", "paths", "file_path"]);
     if (!found2) return null;
     return decision(await searchVerdict(HOST2, found2[1], cwd, cwd, deadline), args, found2[0]);

@@ -13,7 +13,7 @@ import { describe } from '../api.ts'
 import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { load } from '../credentials.ts'
-import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, unparsedVerdict, type Verdict } from './verdicts.ts'
+import { type Host, mentionProblems, readVerdict, searchManyVerdict, searchVerdict, shellVerdict, unparsedVerdict, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
@@ -110,9 +110,16 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
     return decision(await readVerdict(HOST, path, cwd, cwd, deadline), args, key)
   }
   if (isSearch) {
-    // A search over a directory or the whole project names no single file; the shell net and the
-    // read hook cover the files it would open.
-    // Copilot CLI's `rg` names its target `paths` (one string), observed live on 1.0.129.
+    // A file the search names is gated like a read. A directory, or no path (the whole project), is
+    // searched unscanned: the search opens its files itself (accepted, as for Claude's Grep).
+    // Copilot CLI 1.0.129's `rg` takes `paths` as one string or an array of strings.
+    const many = args.paths
+    if (Array.isArray(many)) {
+      if (!many.every((path) => typeof path === 'string' && path !== '')) {
+        return deny(`agntz could not tell which files this ${tool} call searches, so it cannot scan them first.`)
+      }
+      return decision(await searchManyVerdict(HOST, many as string[], cwd, cwd, deadline), args, 'paths')
+    }
     const found = argument(args, ['path', 'paths', 'file_path'])
     if (!found) return null
     return decision(await searchVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0])

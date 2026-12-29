@@ -60,8 +60,9 @@ and Claude Code its own. What differs from Claude Code:
   pass it on, since Copilot shows nothing a session hook prints; a read it refuses names the fix.
 - A scan shows no status line: Copilot drops a hook's answer when one is printed, so the read
   waits the few seconds of the scan without a message.
-- Copilot reads a PDF as raw bytes. A cleaned PDF is rebuilt from its page images, so its copy
-  carries no text, and Copilot reports it as too large to read at once.
+- Copilot reads a PDF as raw bytes. A cleaned PDF is rebuilt as page images with an invisible OCR
+  layer, whose text does not come through raw bytes; Copilot may report a larger copy as too large
+  to read at once.
 - `review` and `indeterminate` ask you in an interactive session; in autopilot, `-p` and the cloud
   agent, Copilot cannot ask and refuses the read.
 - Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
