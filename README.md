@@ -12,6 +12,9 @@ control, and acts on the decision:
 | `block` | refuses the read and tells you which findings stopped it |
 | the scan failed, the API cannot be reached, the scan takes too long | refuses the read and names the scan id for support |
 
+Building your own agent? The same package is a library and a CLI: see
+[For your own agent](#for-your-own-agent).
+
 ## Install
 
 Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`. The plugin declares that floor in
@@ -104,6 +107,70 @@ declare it instead: `"source": { "source": "directory", "path": "<that absolute 
 plugin is listed by relative path and needs no packages installed. See Claude Code's
 [Make force-enabled plugin hooks harder to edit](https://code.claude.com/docs/en/settings-reference#make-force-enabled-plugin-hooks-harder-to-edit).
 
+## For your own agent
+
+> Not yet published on npm: until it is, install from a tarball built with `npm pack` in this
+> repository.
+
+An agent you build reads files from outside: uploads, attachments, downloads. Pass each one through
+`scanned()` before the model sees it, and give the model what it returns:
+
+```ts
+import { scanned } from 'agntz-scan'
+
+let bytes: Uint8Array
+try {
+  bytes = await scanned('/tmp/upload/invoice.pdf') // or scanned(buffer, { filename: 'invoice.pdf' })
+} catch (error) {
+  // Refuse the file. An AgntzScanError's code, scanId, outcome and reasons say why.
+  throw error
+}
+// Give `bytes` to the model, never the file you passed in.
+```
+
+`scanned(input, options?)` takes a file path or a `Uint8Array` (bytes need `filename` or
+`contentType`) and resolves with the bytes the scan released only when its decision is `allow`.
+When the scan rebuilt the file (PDF, SVG, images), that is the cleaned copy, downloaded from the
+API: give the model those bytes, not the file you passed in. `scanFile()` takes the same arguments
+and also returns the decision, the release and the released file's type and name (a cleaned SVG
+comes back as a PNG). Every file given to either is scanned; the coding-agent rules above (source
+code and tracked project files are never sent) do not apply. Nothing is cached on disk.
+
+Everything else rejects with an `AgntzScanError`, one subclass per case:
+
+| Error | When |
+|---|---|
+| `NotAllowedError` | the decision is `review`, `block` or `indeterminate` (`outcome`, `reasons`), or nothing was released |
+| `ScanFailedError` | the scan failed or was canceled; `code` names the cause |
+| `ScanTimeoutError` | the call took longer than `timeoutMs` (default 5 minutes) |
+| `UnreachableApiError` | the API or its storage could not be reached after retries |
+| `MissingTokenError`, `UnauthorizedError`, `ForbiddenError` | no token, or a token that is revoked, expired or lacks `scans:read`/`scans:write` |
+| `RateLimitedError` | the token is over its per-minute limit |
+| `TooLargeError` | the file is over 25 MiB; nothing is sent |
+| `UnsupportedTypeError` | neither the name, the first bytes nor `contentType` is a type agntz scans (PDF, PNG, JPEG, GIF, WebP, SVG, archives, text); nothing is sent |
+| `ApiRequestError` | any other error answer from the API |
+
+The token is read from `AGNTZ_API_TOKEN` (or `options.token`). Create one with `scans:read` and
+`scans:write` in the app under Settings → API tokens and set it the way the project sets its other
+API keys (its secret store or environment), never in code. `AGNTZ_API_URL` (or `options.apiUrl`)
+points it at another environment.
+
+From any other language, use the CLI: with `AGNTZ_API_TOKEN` set it needs no sign-in, prints the
+decision as JSON, writes the released bytes to `--out` and exits 0 only when the file is allowed.
+
+```bash
+AGNTZ_API_TOKEN=… npx agntz-scan scan invoice.pdf --out invoice.scanned.pdf
+```
+
+Or call the REST API directly: <https://app.agntz.io/api/public/v1/docs>.
+
+To set it up with a coding agent, give it this:
+
+> Install `agntz-scan`. Wherever the agent receives a file from outside (uploads, attachments,
+> downloads), pass it through `scanned()` before the model sees it, and give the model what it
+> returns; refuse the file when it throws. Read the token from `AGNTZ_API_TOKEN`, like this
+> project's other API keys.
+
 ## The token
 
 The sign-in mints a token with `scans:read` and `scans:write` only, named after the tool and the
@@ -119,13 +186,17 @@ agntz-scan init             install the Claude Code plugin and sign in
 agntz-scan login            sign in by approving a code in the browser
 agntz-scan logout           forget this machine's token
 agntz-scan doctor           check the setup
-agntz-scan scan <file>      scan one file and print the decision
+agntz-scan scan <file> [--out <path>]
+                            scan one file, print the decision, write the released bytes to
+                            <path>; exits 0 only when the file is allowed
 agntz-scan hook claude      the Claude Code hook (reads the event on stdin)
 agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 ```
 
 `AGNTZ_API_URL` points everything at another environment, for example
-`https://dev.agntz.io/api/public/v1`. Tokens are kept per API host.
+`https://dev.agntz.io/api/public/v1`. Tokens are kept per API host. With `AGNTZ_API_TOKEN` set,
+`scan` uses that token instead of the sign-in and follows the library's rules: every file is
+scanned and nothing is cached.
 
 ## Known limits
 
@@ -155,7 +226,7 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 - A file replaced on disk between the scan and the read is read as replaced.
 - Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
   `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
-- Codex, Cursor and other agents are not supported yet.
+- Codex, Cursor and other coding agents are not supported yet.
 
 ## Development
 
@@ -164,6 +235,8 @@ npm ci
 npm run typecheck
 npm test
 npm run build     # rebuilds plugin/dist/agntz-scan.mjs, which is committed: the plugin runs it as is
+                  # and dist/ (the library and its types), which is not: npm pack builds it
+npm run check:bundle
 ```
 
 ## License

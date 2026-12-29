@@ -55,6 +55,8 @@ type Options = {
   attempts?: number
   /** Epoch ms after which no request is started and no retry waited for. */
   deadline?: number
+  /** The API to call instead of the configured one (a library caller's `apiUrl`). */
+  base?: string
 }
 
 /** How long a request may take: its own cap, or what is left before the deadline. */
@@ -82,11 +84,12 @@ export async function call(method: string, path: string, options: Options = {}):
     body = options.body
   }
   const attempts = options.attempts ?? 3
+  const base = apiBase(options.base)
   let lastError: unknown
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let response: Response
     try {
-      response = await fetch(apiBase() + path, {
+      response = await fetch(base + path, {
         method,
         headers,
         body,
@@ -111,7 +114,7 @@ export async function call(method: string, path: string, options: Options = {}):
     if (response.status >= 400) throw await apiError(response)
     return response
   }
-  throw new UnreachableError(`${apiBase()} could not be reached: ${describe(lastError)}`)
+  throw new UnreachableError(`${base} could not be reached: ${describe(lastError)}`)
 }
 
 async function apiError(response: Response): Promise<ApiError> {
@@ -157,12 +160,12 @@ export async function upload(form: Upload, data: Uint8Array, filename: string, c
 }
 
 /** Downloads what the scan released, following the one-time link `download` answers with. */
-export async function downloadReleased(token: string, scanId: string, deadline?: number): Promise<Uint8Array> {
-  const response = await call('GET', `/scans/${encodeURIComponent(scanId)}/download`, { token, deadline })
+export async function downloadReleased(token: string, scanId: string, deadline?: number, base?: string): Promise<Uint8Array> {
+  const response = await call('GET', `/scans/${encodeURIComponent(scanId)}/download`, { token, deadline, base })
   const location = response.headers.get('location')
   await response.body?.cancel()
   if (response.status !== 302 || !location) throw new ApiError(response.status, 'unexpected_response', 'download did not redirect')
-  const file = await fetch(new URL(location, apiBase()), { signal: timeout(60_000, deadline) })
+  const file = await fetch(new URL(location, apiBase(base)), { signal: timeout(60_000, deadline) })
   if (!file.ok) throw new UnreachableError(`the released file could not be downloaded: HTTP ${file.status}`)
   return new Uint8Array(await file.arrayBuffer())
 }

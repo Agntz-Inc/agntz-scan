@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { ApiError, describe, json } from './api.ts'
+import { ApiError, describe, downloadReleased, json } from './api.ts'
 import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
+import { NotAllowedError, scanFile as scanReleased } from './index.ts'
 import { serve } from './mcp.ts'
 import { scanFile } from './scan.ts'
 import { scope } from './scope.ts'
@@ -17,11 +19,15 @@ Usage:
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
-  agntz-scan scan <file>      scan one file and print the decision
+  agntz-scan scan <file> [--out <path>]
+                              scan one file, print the decision, write what was released
+                              to <path>; exits 0 only when the scan allowed the file
   agntz-scan hook claude      Claude Code hook (reads the event on stdin)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
+  AGNTZ_API_TOKEN               API token for scan; when set, no sign-in is needed and
+                                every file given to scan is scanned
   AGNTZ_API_URL                 scan API base (default ${apiBase()})
   AGNTZ_SCAN_CREDENTIAL_STORE   keychain | secret-service | file
   AGNTZ_SCAN_TIMEOUT_SECONDS    how long a hook waits for one scan (default 150)
@@ -142,14 +148,34 @@ async function hook(agent: string | undefined): Promise<number> {
   return 0
 }
 
-async function scan(file: string | undefined): Promise<number> {
-  if (!file) {
-    console.error('usage: agntz-scan scan <file>')
+/** `scan` with `AGNTZ_API_TOKEN`: the library's rules, so every file is scanned and nothing cached. */
+async function scanWithToken(path: string, out: string | undefined): Promise<number> {
+  try {
+    const released = await scanReleased(path, { timeoutMs: scanDeadlineMs() })
+    if (out) writeFileSync(out, released.data)
+    const { scanId, decision, release, contentType, filename } = released
+    console.log(JSON.stringify({ scanId, decision, release, contentType, filename, out: out ? resolve(out) : null }, null, 2))
+    return 0
+  } catch (error) {
+    if (!(error instanceof NotAllowedError)) throw error
+    console.log(JSON.stringify({ scanId: error.scanId, decision: error.decision, release: error.release }, null, 2))
+    return 1
+  }
+}
+
+async function scan(args: string[]): Promise<number> {
+  const at = args.indexOf('--out')
+  const out = at === -1 ? undefined : args[at + 1]
+  const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1)
+  const file = rest[0]
+  if (!file || rest.length > 1 || (at !== -1 && !out)) {
+    console.error('usage: agntz-scan scan <file> [--out <path>]')
     return 2
   }
+  if (process.env.AGNTZ_API_TOKEN) return scanWithToken(resolve(file), out)
   const credential = load()
   if (!credential) {
-    console.error('Not signed in: run agntz-scan login')
+    console.error('Not signed in: run agntz-scan login, or set AGNTZ_API_TOKEN')
     return 1
   }
   const path = resolve(file)
@@ -161,7 +187,12 @@ async function scan(file: string | undefined): Promise<number> {
   }
   const verdict = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs())
   console.log(JSON.stringify(verdict, null, 2))
-  return verdict.decision.outcome === 'allow' ? 0 : 1
+  const artifact = verdict.release?.allowed ? verdict.release.artifact?.type : undefined
+  if (verdict.decision.outcome !== 'allow' || !artifact || artifact !== verdict.decision.recommended_artifact) return 1
+  if (artifact === 'sanitized' && !verdict.sanitizedPath) return 1
+  // The released bytes, never the file on disk, which may have changed since it was scanned.
+  if (out) writeFileSync(out, verdict.sanitizedPath ? readFileSync(verdict.sanitizedPath) : await downloadReleased(credential.token, verdict.scanId))
+  return 0
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -179,7 +210,7 @@ async function main(argv: string[]): Promise<number> {
     case 'doctor':
       return doctor()
     case 'scan':
-      return scan(args[0])
+      return scan(args)
     case 'hook':
       return hook(args[0])
     case 'mcp':

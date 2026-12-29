@@ -159,14 +159,14 @@ function recordEngine(credential: Credential, version: string): void {
 }
 
 /** A presign answer is a reference without a decision, even for a finished replay: read the scan. */
-async function finish(token: string, scanId: string, deadline: number): Promise<Scan> {
+export async function finish(token: string, scanId: string, deadline: number, base?: string): Promise<Scan> {
   let delay = 0
   for (;;) {
     if (delay) {
       if (Date.now() + delay > deadline) throw new ScanTimeout(scanId)
       await sleep(delay)
     }
-    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(scanId)}`, { token, deadline })
+    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(scanId)}`, { token, deadline, base })
     if (TERMINAL[scan.status]) return scan
     delay = delay ? Math.min(delay * 1.5, 2_000) : 500
   }

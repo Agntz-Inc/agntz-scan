@@ -11,7 +11,7 @@ export type Script = {
   outcome?: Outcome
   reasons?: string[]
   recommended?: 'sanitized' | 'original' | 'none'
-  status?: 'succeeded' | 'failed'
+  status?: 'succeeded' | 'failed' | 'canceled'
   errorCode?: string
   /** Polls that see `running` before the scan finishes. */
   polls?: number
@@ -21,12 +21,16 @@ export type Script = {
   released?: boolean
 }
 
-type FakeScan = { id: string; sha: string; key: string; status: string; filename: string; pollsLeft: number; script: Script }
+type FakeScan = { id: string; sha: string; key: string; status: string; filename: string; pollsLeft: number; script: Script; uploaded?: Uint8Array }
 
 export class FakeApi {
   readonly calls: string[] = []
   readonly scripts: Record<string, Script> = {}
+  /** Every presign body, in order. */
+  readonly presigned: Array<{ filename: string; content_type: string; size_bytes: number; sha256: string }> = []
   unauthorized = false
+  /** Every authenticated request is answered with this error. */
+  fail: { status: number; code: string } | null = null
   /** Every connection is dropped, as when the API cannot be reached. */
   down = false
   approveAfter = 1
@@ -57,6 +61,8 @@ export class FakeApi {
 
   reset(): void {
     this.calls.length = 0
+    this.presigned.length = 0
+    this.fail = null
     this.scans = []
     this.tokenPolls = 0
     this.minted = false
@@ -101,15 +107,15 @@ export class FakeApi {
     const done = scan.status !== 'awaiting_upload' && scan.status !== 'queued' && scan.status !== 'running'
     const outcome = scan.script.outcome ?? 'allow'
     const recommended = scan.script.recommended ?? (outcome === 'allow' ? 'original' : 'none')
-    const failed = scan.status === 'failed'
-    const released = scan.script.released ?? recommended !== 'none'
+    const failed = scan.status === 'failed' || scan.status === 'canceled'
+    const released = !failed && (scan.script.released ?? recommended !== 'none')
     return {
       ...this.ref(scan),
       upload: undefined,
-      error: failed ? { code: scan.script.errorCode ?? 'internal_error' } : null,
+      error: scan.status === 'failed' ? { code: scan.script.errorCode ?? 'internal_error' } : null,
       decision: done
         ? failed
-          ? { outcome: 'indeterminate', reasons: ['scan_failed'], recommended_artifact: 'none' }
+          ? { outcome: 'indeterminate', reasons: [scan.status === 'failed' ? 'scan_failed' : 'scan_canceled'], recommended_artifact: 'none' }
           : { outcome, reasons: scan.script.reasons ?? [], recommended_artifact: recommended }
         : null,
       release: done
@@ -161,21 +167,29 @@ export class FakeApi {
       })
     }
     if (path.startsWith('/s3')) {
-      const scan = this.scans.find((item) => raw.includes(Buffer.from(item.id)))
-      if (scan) scan.status = 'queued'
+      const form = await new Response(raw, { headers: { 'content-type': String(request.headers['content-type']) } }).formData()
+      const scan = this.scans.find((item) => item.id === form.get('key'))
+      const file = form.get('file')
+      if (scan) {
+        scan.status = 'queued'
+        if (file instanceof Blob) scan.uploaded = new Uint8Array(await file.arrayBuffer())
+      }
       return this.send(response, 204)
     }
     if (path.startsWith('/files/')) {
+      // The released file: the cleaned copy when the scan recommends it, else the upload itself.
       const scan = this.scans.find((item) => item.id === path.slice('/files/'.length))
       response.writeHead(200, { 'content-type': 'application/octet-stream' })
-      response.end(scan?.script.sanitized ?? 'sanitized bytes')
+      response.end(scan?.script.recommended === 'sanitized' || !scan?.uploaded ? (scan?.script.sanitized ?? 'sanitized bytes') : scan.uploaded)
       return
     }
     if (this.unauthorized || request.headers.authorization !== 'Bearer agntz_sk_test') return this.error(response, 401, 'unauthorized')
+    if (this.fail) return this.error(response, this.fail.status, this.fail.code)
 
     if (path === '/me') return this.send(response, 200, { token_name: 'Claude Code on test', scopes: ['scans:read', 'scans:write'] })
     if (path === '/scans/presign' && request.method === 'POST') {
-      const body = JSON.parse(raw.toString('utf8')) as { filename: string; sha256: string }
+      const body = JSON.parse(raw.toString('utf8')) as FakeApi['presigned'][number]
+      this.presigned.push(body)
       const key = String(request.headers['idempotency-key'] ?? '')
       const replay = this.scans.find((item) => item.key === key)
       if (replay) return this.send(response, 201, this.ref(replay))
@@ -195,7 +209,10 @@ export class FakeApi {
     const match = /^\/scans\/([^/]+)(\/result|\/download)?$/.exec(path)
     const scan = match && this.scans.find((item) => item.id === match[1])
     if (!match || !scan) return this.error(response, 404, 'not_found')
-    if (match[2] === '/download') return this.send(response, 302, undefined, { location: this.url.replace('/api/public/v1', `/files/${scan.id}`) })
+    if (match[2] === '/download') {
+      if (!this.view(scan).release?.allowed) return this.error(response, 403, 'file_blocked')
+      return this.send(response, 302, undefined, { location: this.url.replace('/api/public/v1', `/files/${scan.id}`) })
+    }
     if (match[2] === '/result') return this.send(response, 200, { versions: { engine_version: scan.script.engine ?? this.engine } })
     if (scan.status === 'queued' || scan.status === 'running') {
       if (scan.pollsLeft-- > 0) scan.status = 'running'

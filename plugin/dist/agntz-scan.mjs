@@ -3,6 +3,7 @@
 
 // src/cli.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
+import { readFileSync as readFileSync5, writeFileSync as writeFileSync4 } from "node:fs";
 import { resolve as resolve4 } from "node:path";
 import { setTimeout as sleep4 } from "node:timers/promises";
 
@@ -12,12 +13,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 // src/config.ts
 import { homedir } from "node:os";
 import { join } from "node:path";
-var VERSION = "0.1.0";
+var VERSION = "0.2.0";
 var PROD_API = "https://app.agntz.io/api/public/v1";
 var MARKETPLACE = "Agntz-Inc/agntz-scan";
 var SUPPORT = "support@agntz.io";
-function apiBase() {
-  return (process.env.AGNTZ_API_URL || PROD_API).replace(/\/+$/, "");
+function apiBase(override) {
+  return (override || process.env.AGNTZ_API_URL || PROD_API).replace(/\/+$/, "");
 }
 function account(base = apiBase()) {
   return new URL(base).host;
@@ -76,11 +77,12 @@ async function call(method, path, options = {}) {
     body = options.body;
   }
   const attempts = options.attempts ?? 3;
+  const base = apiBase(options.base);
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
     let response;
     try {
-      response = await fetch(apiBase() + path, {
+      response = await fetch(base + path, {
         method,
         headers,
         body,
@@ -104,7 +106,7 @@ async function call(method, path, options = {}) {
     if (response.status >= 400) throw await apiError(response);
     return response;
   }
-  throw new UnreachableError(`${apiBase()} could not be reached: ${describe(lastError)}`);
+  throw new UnreachableError(`${base} could not be reached: ${describe(lastError)}`);
 }
 async function apiError(response) {
   const requestId = response.headers.get("x-request-id") ?? void 0;
@@ -143,12 +145,12 @@ async function upload(form, data, filename, contentType, deadline) {
   }
   throw new UnreachableError(`the file could not be uploaded: ${describe(lastError)}`);
 }
-async function downloadReleased(token, scanId, deadline) {
-  const response = await call("GET", `/scans/${encodeURIComponent(scanId)}/download`, { token, deadline });
+async function downloadReleased(token, scanId, deadline, base) {
+  const response = await call("GET", `/scans/${encodeURIComponent(scanId)}/download`, { token, deadline, base });
   const location = response.headers.get("location");
   await response.body?.cancel();
   if (response.status !== 302 || !location) throw new ApiError(response.status, "unexpected_response", "download did not redirect");
-  const file = await fetch(new URL(location, apiBase()), { signal: timeout(6e4, deadline) });
+  const file = await fetch(new URL(location, apiBase(base)), { signal: timeout(6e4, deadline) });
   if (!file.ok) throw new UnreachableError(`the released file could not be downloaded: HTTP ${file.status}`);
   return new Uint8Array(await file.arrayBuffer());
 }
@@ -493,6 +495,9 @@ var ACCEPTED = {
   "image/svg+xml": true,
   "application/pdf": true
 };
+function typeForExtension(extension) {
+  return MEDIA[extension] ?? TEXT[extension];
+}
 var IN_SCOPE_EXTENSION = new RegExp(`\\.(${[...Object.keys(MEDIA), ...Object.keys(TEXT)].map((e) => e.slice(1)).join("|")})$`, "i");
 var MAX_BYTES = 25 * 1024 * 1024;
 function inside(path, root2) {
@@ -668,14 +673,14 @@ function recordEngine(credential, version) {
   mkdirSync3(enginesDir(credential), { recursive: true, mode: 448 });
   writeFileSync3(join5(enginesDir(credential), `v=${encodeURIComponent(version)}`), "", { mode: 384 });
 }
-async function finish(token, scanId, deadline) {
+async function finish(token, scanId, deadline, base) {
   let delay = 0;
   for (; ; ) {
     if (delay) {
       if (Date.now() + delay > deadline) throw new ScanTimeout(scanId);
       await sleep3(delay);
     }
-    const scan2 = await json("GET", `/scans/${encodeURIComponent(scanId)}`, { token, deadline });
+    const scan2 = await json("GET", `/scans/${encodeURIComponent(scanId)}`, { token, deadline, base });
     if (TERMINAL[scan2.status]) return scan2;
     delay = delay ? Math.min(delay * 1.5, 2e3) : 500;
   }
@@ -2038,6 +2043,212 @@ async function handle(event) {
   }
 }
 
+// src/index.ts
+import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
+import { readFileSync as readFileSync4, statSync as statSync5 } from "node:fs";
+import { basename as basename5, extname as extname3 } from "node:path";
+var DEFAULT_TIMEOUT_MS = 3e5;
+var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
+var AgntzScanError = class extends Error {
+  code;
+  scanId;
+  outcome;
+  reasons;
+  requestId;
+  constructor(code, message, details = {}) {
+    super(message, details.cause === void 0 ? void 0 : { cause: details.cause });
+    this.name = new.target.name;
+    this.code = code;
+    this.scanId = details.scanId;
+    this.outcome = details.outcome;
+    this.reasons = details.reasons ?? [];
+    this.requestId = details.requestId;
+  }
+};
+var MissingTokenError = class extends AgntzScanError {
+  constructor() {
+    super("missing_token", `No agntz API token: set AGNTZ_API_TOKEN (or pass options.token). ${TOKEN_FIX}`);
+  }
+};
+var NotAllowedError = class extends AgntzScanError {
+  decision;
+  release;
+  constructor(scan2, why) {
+    const decision = scan2.decision ?? null;
+    const reasons = decision?.reasons ?? [];
+    const outcome = decision?.outcome;
+    super(
+      outcome === "allow" ? "not_released" : outcome ?? "no_decision",
+      `agntz did not allow ${scan2.filename ?? "the file"} (scan ${scan2.id}: ${why ?? `${outcome}, ${reasons.length ? reasons.join(", ") : "no reasons given"}`}). Do not give it to the model.`,
+      { scanId: scan2.id, outcome, reasons }
+    );
+    this.decision = decision;
+    this.release = scan2.release ?? null;
+  }
+};
+var ScanFailedError = class extends AgntzScanError {
+  constructor(scan2) {
+    const code = scan2.status === "failed" ? scan2.error?.code ?? "internal_error" : scan2.status === "succeeded" ? "no_decision" : scan2.status;
+    super(code, `agntz scan ${scan2.id} ${scan2.status === "canceled" ? "was canceled" : `failed: ${code}`}; nothing was concluded about the file.`, {
+      scanId: scan2.id,
+      outcome: scan2.decision?.outcome ?? "indeterminate",
+      reasons: scan2.decision?.reasons ?? []
+    });
+  }
+};
+var ScanTimeoutError = class extends AgntzScanError {
+  constructor(scanId, cause) {
+    super("timeout", `agntz ${scanId ? `scan ${scanId}` : "scan"} did not finish in time; raise options.timeoutMs or try again.`, { scanId, cause });
+  }
+};
+var UnreachableApiError = class extends AgntzScanError {
+  constructor(message, scanId, cause) {
+    super("unreachable", `${message}${scanId ? ` (scan ${scanId})` : ""}`, { scanId, cause });
+  }
+};
+var UnauthorizedError = class extends AgntzScanError {
+  constructor(error, scanId) {
+    super(error.code, `agntz rejected the token (revoked, expired or unknown). ${TOKEN_FIX}`, { scanId, requestId: error.requestId, cause: error });
+  }
+};
+var ForbiddenError = class extends AgntzScanError {
+  constructor(error, scanId) {
+    super(error.code, `the agntz token is not allowed to do this (${error.message}). ${TOKEN_FIX}`, { scanId, requestId: error.requestId, cause: error });
+  }
+};
+var RateLimitedError = class extends AgntzScanError {
+  constructor(error, scanId) {
+    super(error.code, "the agntz token is over its per-minute request limit: retry in a minute, or spread the calls out (GET /me shows the limit).", {
+      scanId,
+      requestId: error.requestId,
+      cause: error
+    });
+  }
+};
+var TooLargeError = class extends AgntzScanError {
+  constructor(filename, requestId) {
+    super("payload_too_large", `${filename} is over the 25 MiB agntz scans; it was not scanned.`, { requestId });
+  }
+};
+var UnsupportedTypeError = class extends AgntzScanError {
+  constructor(filename, what, requestId) {
+    super("unsupported_media_type", `${filename}: ${what}; agntz scans PDF, PNG, JPEG, GIF, WebP, SVG, archives and text, and refuses anything else.`, { requestId });
+  }
+};
+var ApiRequestError = class extends AgntzScanError {
+  status;
+  constructor(error, scanId) {
+    super(error.code, `the agntz API answered HTTP ${error.status} ${error.code}: ${error.message}${scanId ? ` (scan ${scanId})` : ""}`, {
+      scanId,
+      requestId: error.requestId,
+      cause: error
+    });
+    this.status = error.status;
+  }
+};
+var startsWith = (data, bytes, at = 0) => bytes.every((byte, i) => data[at + i] === byte);
+var ascii = (text) => [...text].map((c) => c.charCodeAt(0));
+function sniff2(data) {
+  if (startsWith(data, ascii("%PDF-"))) return "application/pdf";
+  if (startsWith(data, [137, 80, 78, 71, 13, 10, 26, 10])) return "image/png";
+  if (startsWith(data, [255, 216, 255])) return "image/jpeg";
+  if (startsWith(data, ascii("GIF87a")) || startsWith(data, ascii("GIF89a"))) return "image/gif";
+  if (startsWith(data, ascii("RIFF")) && startsWith(data, ascii("WEBP"), 8)) return "image/webp";
+  const archive = startsWith(data, ascii("PK")) || startsWith(data, ascii("PK")) || startsWith(data, [31, 139]) || startsWith(data, ascii("BZh")) || startsWith(data, [253, 55, 122, 88, 90, 0]) || startsWith(data, [55, 122, 188, 175, 39, 28]) || startsWith(data, ascii("Rar!\x07")) || startsWith(data, ascii("ustar"), 257);
+  if (archive) return "application/octet-stream";
+  if (data.includes(0)) return null;
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(data);
+  } catch {
+    return null;
+  }
+  const svg = /^\uFEFF?\s*(?:<\?xml[\s\S]*?\?>\s*)?(?:(?:<!--[\s\S]*?-->|<\?[\s\S]*?\?>|<!DOCTYPE[^[>]*(?:\[[\s\S]*?\])?\s*>)\s*)*<svg[\s>/]/i;
+  return svg.test(text.slice(0, 64 * 1024)) ? "image/svg+xml" : "text/plain";
+}
+function typeOf2(data, filename, contentType) {
+  if (contentType !== void 0) {
+    const type2 = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+    if (!ACCEPTED[type2]) throw new UnsupportedTypeError(filename, `${contentType} is not a type the scan API accepts`);
+    return type2;
+  }
+  const type = typeForExtension(extname3(filename).toLowerCase()) ?? sniff2(data);
+  if (!type) throw new UnsupportedTypeError(filename, "neither its name nor its first bytes show a type agntz scans");
+  return type;
+}
+function read(input, options) {
+  if (typeof input === "string") {
+    const filename = options.filename || basename5(input);
+    if (statSync5(input).size > MAX_BYTES) throw new TooLargeError(filename);
+    return { data: readFileSync4(input), filename };
+  }
+  if (!(input instanceof Uint8Array)) throw new TypeError("scanned() takes a file path or a Uint8Array");
+  if (!options.filename && !options.contentType) throw new TypeError("scanned() needs options.filename or options.contentType for a Uint8Array");
+  return { data: input, filename: options.filename || "upload" };
+}
+function translate(error, scanId, filename, deadline) {
+  if (error instanceof AgntzScanError) return error;
+  if (error instanceof ScanTimeout) return new ScanTimeoutError(error.scanId, error);
+  if (error instanceof UnreachableError) {
+    return Date.now() >= deadline ? new ScanTimeoutError(scanId, error) : new UnreachableApiError(error.message, scanId, error);
+  }
+  if (error instanceof ApiError) {
+    if (error.status === 401) return new UnauthorizedError(error, scanId);
+    if (error.status === 403) return new ForbiddenError(error, scanId);
+    if (error.status === 429) return new RateLimitedError(error, scanId);
+    if (error.status === 413) return new TooLargeError(filename, error.requestId);
+    if (error.status === 415) return new UnsupportedTypeError(filename, error.message, error.requestId);
+    return new ApiRequestError(error, scanId);
+  }
+  return error;
+}
+async function scanFile2(input, options = {}) {
+  const token = options.token || process.env.AGNTZ_API_TOKEN;
+  if (!token) throw new MissingTokenError();
+  const base = apiBase(options.apiUrl);
+  const { data, filename } = read(input, options);
+  if (data.byteLength > MAX_BYTES) throw new TooLargeError(filename);
+  const contentType = typeOf2(data, filename, options.contentType);
+  const deadline = Date.now() + (options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  let scanId;
+  try {
+    const ref = await json("POST", "/scans/presign", {
+      token,
+      base,
+      deadline,
+      headers: { "Idempotency-Key": `agntz-scan-${randomUUID2()}` },
+      json: { filename, content_type: contentType, size_bytes: data.byteLength, sha256: createHash2("sha256").update(data).digest("hex") }
+    });
+    scanId = ref.id;
+    if (ref.status === "awaiting_upload" && ref.upload) await upload(ref.upload, data, filename, contentType, deadline);
+    const scan2 = await finish(token, ref.id, deadline, base);
+    if (scan2.status !== "succeeded" || !scan2.decision) throw new ScanFailedError(scan2);
+    if (scan2.decision.outcome !== "allow") throw new NotAllowedError(scan2);
+    const { decision, release } = scan2;
+    const artifact = release?.allowed ? release.artifact : null;
+    if (!release || !artifact || decision.recommended_artifact === "none" || artifact.type !== decision.recommended_artifact) {
+      throw new NotAllowedError(scan2, "allowed, but nothing was released");
+    }
+    let released;
+    try {
+      released = await downloadReleased(token, scan2.id, deadline, base);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "file_blocked") throw new NotAllowedError(scan2, error.message);
+      throw error;
+    }
+    return {
+      data: released,
+      scanId: scan2.id,
+      decision,
+      release,
+      contentType: artifact.content_type || (artifact.type === "original" ? contentType : "application/octet-stream"),
+      filename: artifact.filename || filename
+    };
+  } catch (error) {
+    throw translate(error, scanId, filename, deadline);
+  }
+}
+
 // src/mcp.ts
 import { resolve as resolve3 } from "node:path";
 import { createInterface } from "node:readline";
@@ -2136,11 +2347,15 @@ Usage:
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
-  agntz-scan scan <file>      scan one file and print the decision
+  agntz-scan scan <file> [--out <path>]
+                              scan one file, print the decision, write what was released
+                              to <path>; exits 0 only when the scan allowed the file
   agntz-scan hook claude      Claude Code hook (reads the event on stdin)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
+  AGNTZ_API_TOKEN               API token for scan; when set, no sign-in is needed and
+                                every file given to scan is scanned
   AGNTZ_API_URL                 scan API base (default ${apiBase()})
   AGNTZ_SCAN_CREDENTIAL_STORE   keychain | secret-service | file
   AGNTZ_SCAN_TIMEOUT_SECONDS    how long a hook waits for one scan (default 150)
@@ -2251,14 +2466,32 @@ async function hook(agent) {
   if (output) process.stdout.write(JSON.stringify(output));
   return 0;
 }
-async function scan(file) {
-  if (!file) {
-    console.error("usage: agntz-scan scan <file>");
+async function scanWithToken(path, out) {
+  try {
+    const released = await scanFile2(path, { timeoutMs: scanDeadlineMs() });
+    if (out) writeFileSync4(out, released.data);
+    const { scanId, decision, release, contentType, filename } = released;
+    console.log(JSON.stringify({ scanId, decision, release, contentType, filename, out: out ? resolve4(out) : null }, null, 2));
+    return 0;
+  } catch (error) {
+    if (!(error instanceof NotAllowedError)) throw error;
+    console.log(JSON.stringify({ scanId: error.scanId, decision: error.decision, release: error.release }, null, 2));
+    return 1;
+  }
+}
+async function scan(args) {
+  const at = args.indexOf("--out");
+  const out = at === -1 ? void 0 : args[at + 1];
+  const rest = at === -1 ? args : args.filter((_, i) => i !== at && i !== at + 1);
+  const file = rest[0];
+  if (!file || rest.length > 1 || at !== -1 && !out) {
+    console.error("usage: agntz-scan scan <file> [--out <path>]");
     return 2;
   }
+  if (process.env.AGNTZ_API_TOKEN) return scanWithToken(resolve4(file), out);
   const credential = load();
   if (!credential) {
-    console.error("Not signed in: run agntz-scan login");
+    console.error("Not signed in: run agntz-scan login, or set AGNTZ_API_TOKEN");
     return 1;
   }
   const path = resolve4(file);
@@ -2269,7 +2502,11 @@ async function scan(file) {
   }
   const verdict2 = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs());
   console.log(JSON.stringify(verdict2, null, 2));
-  return verdict2.decision.outcome === "allow" ? 0 : 1;
+  const artifact = verdict2.release?.allowed ? verdict2.release.artifact?.type : void 0;
+  if (verdict2.decision.outcome !== "allow" || !artifact || artifact !== verdict2.decision.recommended_artifact) return 1;
+  if (artifact === "sanitized" && !verdict2.sanitizedPath) return 1;
+  if (out) writeFileSync4(out, verdict2.sanitizedPath ? readFileSync5(verdict2.sanitizedPath) : await downloadReleased(credential.token, verdict2.scanId));
+  return 0;
 }
 async function main(argv) {
   runtime.script = process.argv[1];
@@ -2286,7 +2523,7 @@ async function main(argv) {
     case "doctor":
       return doctor();
     case "scan":
-      return scan(args[0]);
+      return scan(args);
     case "hook":
       return hook(args[0]);
     case "mcp":
