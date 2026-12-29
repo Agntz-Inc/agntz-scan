@@ -1926,8 +1926,14 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
 }
 function unparsedVerdict(host, code, cwd, root2, deadline) {
-  const words = new Set(code.split(/[\s"'`()[\]{},;|&<>=+]+/));
-  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'/g)) words.add(match[1] ?? match[2] ?? "");
+  const words = /* @__PURE__ */ new Set();
+  const rest = code.replace(/"([^"]*)"|'([^']*)'/g, (all, double, single) => {
+    const quoted = double ?? single ?? "";
+    if (!/^[^"'`()[\]{},;|&<>=+]+$/.test(quoted) || !IN_SCOPE_EXTENSION.test(quoted.replace(/[.\s]+$/, ""))) return all;
+    words.add(quoted);
+    return " ";
+  });
+  for (const word of rest.split(/[\s"'`()[\]{},;|&<>=+]+/)) words.add(word);
   const refused = /* @__PURE__ */ new Set();
   for (const word of words) {
     const name = word.replace(/\\/g, "/").replace(/[.\s]+$/, "");
@@ -2152,6 +2158,7 @@ async function handle(event) {
 import { basename as basename6 } from "node:path";
 var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
 var HOOK_TIMEOUT_MS = 18e4;
+var MARGIN_MS = 3e4;
 var READ_TOOLS = { view: true, Read: true };
 var EDITOR_TOOLS = { str_replace_editor: true, Edit: true };
 var SEARCH_TOOLS = { grep: true, rg: true, Grep: true };
@@ -2277,7 +2284,7 @@ async function handleInput(name, input) {
   return name === "userPromptTransformed" ? stop(why) : null;
 }
 async function handle2(name, event) {
-  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 1e4);
+  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - MARGIN_MS);
   switch (name) {
     case "preToolUse":
     case "PreToolUse":
