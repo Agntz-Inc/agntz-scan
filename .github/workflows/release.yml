@@ -89,7 +89,9 @@ jobs:
       - name: Stage the package
         env:
           TAG: ${{ github.ref_name }}
-          TARBALL: out/${{ needs.build.outputs.tarball }}
+          # The `./` matters: npm reads a bare `out/x.tgz` as a GitHub repo shorthand (user/repo)
+          # and tries to clone it.
+          TARBALL: ./out/${{ needs.build.outputs.tarball }}
         # A prerelease (v1.2.3-rc.1) goes to the `next` dist-tag so `npm install agntz-scan` keeps
         # installing the last release.
         run: |
