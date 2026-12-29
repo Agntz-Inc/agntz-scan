@@ -80,28 +80,37 @@ prompt) instead of letting it through. `/agntz-scan:doctor` shows what is wrong.
 ## For organizations
 
 Force-enable the plugin for everyone through Claude Code managed settings. Its hooks keep running
-under `allowManagedHooksOnly`:
+under `allowManagedHooksOnly`, and a developer cannot turn the plugin off in their own settings:
 
 ```json
 {
   "extraKnownMarketplaces": {
     "agntz": {
-      "source": { "source": "github", "repo": "Agntz-Inc/agntz-scan", "ref": "<release commit SHA>" },
-      "autoUpdate": true
+      "source": { "source": "github", "repo": "Agntz-Inc/agntz-scan", "ref": "<release commit, full 40-character SHA>" }
     }
   },
   "enabledPlugins": { "agntz-scan@agntz": true }
 }
 ```
 
-Pin `ref` to a release commit you reviewed. Each developer approves one sign-in on first use.
+Pin `ref` to the full SHA of a release commit you reviewed (Claude Code 2.1.324 or later reads a SHA
+there); the app's Coding agents page (Settings → Integrations) shows the snippet with the current
+release filled in. Each developer approves one sign-in on first use.
+
+Installed this way, the plugin runs from a copy in each developer's `~/.claude/plugins`, which a
+developer can edit. To make the hooks harder to change, deploy a checkout of this repository at the
+release commit to a directory only an administrator can write (parent directories included) and
+declare it instead: `"source": { "source": "directory", "path": "<that absolute path>" }`. The
+plugin is listed by relative path and needs no packages installed. See Claude Code's
+[Make force-enabled plugin hooks harder to edit](https://code.claude.com/docs/en/settings-reference#make-force-enabled-plugin-hooks-harder-to-edit).
 
 ## The token
 
 The sign-in mints a token with `scans:read` and `scans:write` only, named after the tool and the
 machine, valid 90 days. It is stored in the macOS Keychain, in the Secret Service on Linux
 (`secret-tool`), and otherwise in `~/.config/agntz-scan/credentials.json` readable only by you.
-Revoke it in the app under Settings → API tokens.
+Revoke it in the app under Settings → Integrations → Coding agents, which lists each connected
+machine.
 
 ## Commands
 
