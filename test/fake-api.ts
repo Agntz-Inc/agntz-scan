@@ -115,10 +115,19 @@ export class FakeApi {
     return this.calls.filter((call) => call.startsWith(prefix)).length
   }
 
-  /** Resolves once a request starting with `prefix` has arrived (at once if one already has). */
-  arrived(prefix: string): Promise<void> {
+  /**
+   * Resolves once a request starting with `prefix` has arrived (at once if one already has);
+   * rejects naming the prefix when none arrives within `timeoutMs`, so a test fails instead of hanging.
+   */
+  arrived(prefix: string, timeoutMs = 2_000): Promise<void> {
     if (this.count(prefix)) return Promise.resolve()
-    return new Promise((resolve) => this.waiters.push({ prefix, resolve }))
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no request starting with "${prefix}" within ${timeoutMs} ms`)), timeoutMs)
+      this.waiters.push({ prefix, resolve: () => {
+        clearTimeout(timer)
+        resolve()
+      } })
+    })
   }
 
   private send(response: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {

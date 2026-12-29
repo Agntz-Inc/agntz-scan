@@ -235,14 +235,17 @@ const MAX_TIMER_MS = 2 ** 31 - 1
  */
 async function readPath(path: string, filename: string, deadline: number): Promise<Uint8Array> {
   const notAFile = () => new InputError('not_a_file', `${path} is not a regular file (a pipe, socket or device); pass its bytes instead`)
-  const info = await stat(path).catch((error: unknown) => {
-    throw unreadable(path, error)
-  })
-  if (info.isDirectory()) throw new InputError('EISDIR', `${path} is a directory, not a file`)
-  if (!info.isFile()) throw notAFile()
-  if (info.size > MAX_BYTES) throw tooLarge(filename)
   let abandoned = false
+  // Everything from the first file-system call on runs under the deadline: a stat on a stalled
+  // mount must not outlast timeoutMs either.
   const reading = (async () => {
+    const info = await stat(path).catch((error: unknown) => {
+      throw unreadable(path, error)
+    })
+    if (info.isDirectory()) throw new InputError('EISDIR', `${path} is a directory, not a file`)
+    if (!info.isFile()) throw notAFile()
+    if (info.size > MAX_BYTES) throw tooLarge(filename)
+    if (abandoned) throw timedOut(undefined)
     // Non-blocking, so a path swapped for a pipe since the stat cannot hold the open.
     const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error: unknown) => {
       throw unreadable(path, error)

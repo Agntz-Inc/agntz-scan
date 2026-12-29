@@ -2230,14 +2230,15 @@ var unreadable = (path, error) => new InputError(error.code ?? "unreadable", `${
 var MAX_TIMER_MS = 2 ** 31 - 1;
 async function readPath(path, filename, deadline) {
   const notAFile = () => new InputError("not_a_file", `${path} is not a regular file (a pipe, socket or device); pass its bytes instead`);
-  const info = await stat(path).catch((error) => {
-    throw unreadable(path, error);
-  });
-  if (info.isDirectory()) throw new InputError("EISDIR", `${path} is a directory, not a file`);
-  if (!info.isFile()) throw notAFile();
-  if (info.size > MAX_BYTES) throw tooLarge(filename);
   let abandoned = false;
   const reading = (async () => {
+    const info = await stat(path).catch((error) => {
+      throw unreadable(path, error);
+    });
+    if (info.isDirectory()) throw new InputError("EISDIR", `${path} is a directory, not a file`);
+    if (!info.isFile()) throw notAFile();
+    if (info.size > MAX_BYTES) throw tooLarge(filename);
+    if (abandoned) throw timedOut(void 0);
     const handle2 = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error) => {
       throw unreadable(path, error);
     });
