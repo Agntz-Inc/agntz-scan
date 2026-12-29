@@ -1942,6 +1942,13 @@ function mentionProblem(host, name, result) {
       return result.reason;
   }
 }
+async function mentionProblems(host, prompt, cwd, root2, deadline) {
+  const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
+    const result = await gateFile(path, root2, host.client, deadline);
+    return result && mentionProblem(host, path, result);
+  });
+  return results.filter((text) => Boolean(text));
+}
 
 // src/hooks/claude.ts
 var HOST = { client: "Claude Code", agent: "Claude", readTool: "Read" };
@@ -2117,11 +2124,135 @@ async function handle(event) {
   }
 }
 
+// src/hooks/copilot.ts
+import { basename as basename6 } from "node:path";
+var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
+var HOOK_TIMEOUT_MS = 18e4;
+var READ_TOOLS = { view: true, Read: true };
+var SEARCH_TOOLS = { grep: true, rg: true, Grep: true };
+var SHELL_TOOLS = { bash: true, powershell: true, Bash: true };
+function field(event, camel, snake) {
+  return event[camel] ?? event[snake];
+}
+function toolArgs(event) {
+  let raw = field(event, "toolArgs", "tool_input");
+  if (typeof raw === "string") {
+    try {
+      raw = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+}
+function argument(args, keys) {
+  for (const key of keys) {
+    const value = args[key];
+    if (typeof value === "string" && value) return [key, value];
+  }
+  return null;
+}
+function deny(reason) {
+  return { permissionDecision: "deny", permissionDecisionReason: reason };
+}
+function decision(verdict2, args, key) {
+  if (!verdict2) return null;
+  const output = { permissionDecision: verdict2.decision, permissionDecisionReason: verdict2.reason };
+  if (verdict2.readFrom) output.modifiedArgs = { ...args, [key]: verdict2.readFrom };
+  return output;
+}
+function progress(message, temporary) {
+  process.stdout.write(`${JSON.stringify({ type: "progress", message, temporary })}
+`);
+}
+async function withProgress(message, work) {
+  const timer = setTimeout(() => progress(message, true), 700);
+  try {
+    return await work;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function onTool2(event, deadline) {
+  const tool = field(event, "toolName", "tool_name");
+  if (typeof tool !== "string") return null;
+  const isRead = Boolean(READ_TOOLS[tool]);
+  const isSearch = Boolean(SEARCH_TOOLS[tool]);
+  const isShell = Boolean(SHELL_TOOLS[tool]);
+  if (!isRead && !isSearch && !isShell) return null;
+  const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
+  const args = toolArgs(event);
+  if (!args) return deny(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`);
+  if (isRead) {
+    const found2 = argument(args, ["path", "file_path", "filePath"]);
+    if (!found2) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`);
+    const [key, path] = found2;
+    return decision(await withProgress(`agntz-scan: scanning ${basename6(path)}\u2026`, readVerdict(HOST2, path, cwd, cwd, deadline)), args, key);
+  }
+  if (isSearch) {
+    const found2 = argument(args, ["path", "file_path"]);
+    if (!found2) return null;
+    return decision(await withProgress(`agntz-scan: scanning ${basename6(found2[1])}\u2026`, searchVerdict(HOST2, found2[1], cwd, cwd, deadline)), args, found2[0]);
+  }
+  const found = argument(args, ["command"]);
+  if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
+  return decision(await withProgress("agntz-scan: scanning the files this command reads\u2026", shellVerdict(HOST2, found[1], cwd, cwd, deadline)), args, found[0]);
+}
+async function onPromptTransformed(event, deadline) {
+  const stop = (why) => ({
+    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`
+  });
+  try {
+    const prompt = field(event, "prompt", "prompt");
+    if (typeof prompt !== "string" || !prompt.includes("@")) return null;
+    const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
+    const problems = await mentionProblems(HOST2, prompt, cwd, cwd, deadline);
+    return problems.length ? stop(problems.join(" ")) : null;
+  } catch (error) {
+    return stop(`agntz could not check the files this prompt mentions (${describe(error)}).`);
+  }
+}
+async function onSessionStart2(deadline) {
+  const say = (message) => {
+    progress(message, false);
+    return { additionalContext: message };
+  };
+  const credential = load();
+  const now = Date.now();
+  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
+    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity;
+    return left < 7 * 24 * 3600 * 1e3 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: agntz-scan login`) : null;
+  }
+  try {
+    const pending2 = await ensureSignInStarted(HOST2.client, deadline);
+    return say(
+      `agntz-scan: approve code ${pending2.user_code} at ${pending2.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`
+    );
+  } catch (error) {
+    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: agntz-scan login`);
+  }
+}
+async function handle2(name, event) {
+  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 1e4);
+  switch (name) {
+    case "preToolUse":
+    case "PreToolUse":
+      return onTool2(event, deadline);
+    case "userPromptTransformed":
+      return onPromptTransformed(event, deadline);
+    case "sessionStart":
+    case "SessionStart":
+      return onSessionStart2(Date.now() + 15e3);
+    default:
+      return null;
+  }
+}
+
 // src/index.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import { basename as basename6, extname as extname3 } from "node:path";
+import { basename as basename7, extname as extname3 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
 var AgntzScanError = class extends Error {
@@ -2196,13 +2327,13 @@ var unsupported = (filename, what, requestId) => new UnsupportedTypeError(
 );
 var timedOut = (scanId, cause) => new ScanTimeoutError("timeout", `agntz ${scanId ? `scan ${scanId}` : "scan"} did not finish in time; raise options.timeoutMs or try again.`, { scanId, cause });
 function notAllowed(scan2, why) {
-  const decision = scan2.decision ?? null;
-  const reasons = decision?.reasons ?? [];
-  const outcome = decision?.outcome;
+  const decision2 = scan2.decision ?? null;
+  const reasons = decision2?.reasons ?? [];
+  const outcome = decision2?.outcome;
   return new NotAllowedError(
     outcome === "allow" ? "not_released" : outcome ?? "no_decision",
     `agntz did not allow ${scan2.filename ?? "the file"} (scan ${scan2.id}: ${why ?? `${outcome}, ${reasons.length ? reasons.join(", ") : "no reasons given"}`}). Do not give it to the model.`,
-    { scanId: scan2.id, outcome, reasons, decision, release: scan2.release ?? null }
+    { scanId: scan2.id, outcome, reasons, decision: decision2, release: scan2.release ?? null }
   );
 }
 function scanFailed(scan2) {
@@ -2256,14 +2387,14 @@ async function readPath(path, filename, deadline) {
     if (!info.isFile()) throw notAFile();
     if (info.size > MAX_BYTES) throw tooLarge(filename);
     if (abandoned) throw timedOut(void 0);
-    const handle2 = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error) => {
+    const handle3 = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error) => {
       throw unreadable(path, error);
     });
     try {
-      const opened = await handle2.stat();
+      const opened = await handle3.stat();
       if (!opened.isFile()) throw notAFile();
       if (opened.size > MAX_BYTES) throw tooLarge(filename);
-      const read = (buffer, offset, position) => handle2.read(buffer, offset, buffer.length - offset, position).catch((error) => {
+      const read = (buffer, offset, position) => handle3.read(buffer, offset, buffer.length - offset, position).catch((error) => {
         throw unreadable(path, error);
       });
       const data = new Uint8Array(opened.size);
@@ -2276,7 +2407,7 @@ async function readPath(path, filename, deadline) {
       if (!abandoned && (await read(new Uint8Array(1), 0, total)).bytesRead) throw new InputError("changed", `${path} grew while it was being read`);
       return data.subarray(0, total);
     } finally {
-      await handle2.close().catch(() => {
+      await handle3.close().catch(() => {
       });
     }
   })();
@@ -2324,7 +2455,7 @@ async function scanFile2(input, options = {}) {
   let data;
   let filename;
   if (typeof input === "string") {
-    filename = options.filename || basename6(input);
+    filename = options.filename || basename7(input);
     data = await readPath(input, filename, deadline);
   } else if (input instanceof Uint8Array) {
     filename = options.filename || "upload";
@@ -2348,9 +2479,9 @@ async function scanFile2(input, options = {}) {
     const scan2 = await finish(token, ref.id, deadline, base);
     if (scan2.status !== "succeeded" || !scan2.decision) throw scanFailed(scan2);
     if (scan2.decision.outcome !== "allow") throw notAllowed(scan2);
-    const { decision, release } = scan2;
+    const { decision: decision2, release } = scan2;
     const artifact = release?.allowed ? release.artifact : null;
-    if (!release || !artifact || decision.recommended_artifact === "none" || artifact.type !== decision.recommended_artifact) {
+    if (!release || !artifact || decision2.recommended_artifact === "none" || artifact.type !== decision2.recommended_artifact) {
       throw notAllowed(scan2, "allowed, but nothing was released");
     }
     let released;
@@ -2363,7 +2494,7 @@ async function scanFile2(input, options = {}) {
     return {
       data: released,
       scanId: scan2.id,
-      decision,
+      decision: decision2,
       release,
       contentType: artifact.content_type || (artifact.type === "original" ? contentType : "application/octet-stream"),
       filename: artifact.filename || filename
@@ -2472,7 +2603,7 @@ async function serve() {
 var HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
 
 Usage:
-  agntz-scan init             install the Claude Code plugin and sign in
+  agntz-scan init             install the plugin into Claude Code and Copilot CLI, sign in
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
@@ -2480,6 +2611,9 @@ Usage:
                               scan one file, print the decision, write what was released
                               to <path>; exits 0 only when the scan allowed the file
   agntz-scan hook claude      Claude Code hook (reads the event on stdin)
+  agntz-scan hook copilot <event>
+                              GitHub Copilot hook for <event> (preToolUse,
+                              userPromptTransformed, sessionStart)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
@@ -2532,6 +2666,11 @@ function claudeVersion() {
   const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null;
   return match ? match.slice(1, 4).map(Number) : null;
 }
+function copilotVersion() {
+  const result = spawnSync3("copilot", ["--version"], { encoding: "utf8", timeout: 15e3 });
+  const match = result.status === 0 ? /\d+\.\d+\.\d+/.exec(result.stdout) : null;
+  return match ? match[0] : null;
+}
 function atLeast(version, minimum) {
   for (let i = 0; i < minimum.length; i++) {
     const a = version[i] ?? 0;
@@ -2567,31 +2706,41 @@ async function doctor() {
   } else {
     console.log("--    Claude Code not found on PATH");
   }
+  const copilot = copilotVersion();
+  console.log(copilot ? `ok    Copilot CLI ${copilot}` : "--    Copilot CLI not found on PATH");
   return ok ? 0 : 1;
 }
 function init() {
   const version = claudeVersion();
-  if (!version) {
-    console.error("Claude Code is not on PATH. Install it first: https://code.claude.com/docs/en/setup");
+  const copilot = copilotVersion();
+  if (!version && !copilot) {
+    console.error("Neither Claude Code nor Copilot CLI is on PATH. Install one first: https://code.claude.com/docs/en/setup or https://docs.github.com/copilot/how-tos/copilot-cli");
     return 1;
   }
-  if (!atLeast(version, MIN_CLAUDE)) {
-    console.error(`Claude Code ${version.join(".")} is older than ${MIN_CLAUDE.join(".")}. Run: claude update`);
-    return 1;
+  if (version) {
+    if (!atLeast(version, MIN_CLAUDE)) {
+      console.error(`Claude Code ${version.join(".")} is older than ${MIN_CLAUDE.join(".")}. Run: claude update`);
+      return 1;
+    }
+    const install = spawnSync3("claude", ["plugin", "install", "agntz-scan", "--marketplace", MARKETPLACE], { stdio: "inherit" });
+    if (install.status !== 0) return install.status ?? 1;
   }
-  const install = spawnSync3("claude", ["plugin", "install", "agntz-scan", "--marketplace", MARKETPLACE], { stdio: "inherit" });
-  if (install.status !== 0) return install.status ?? 1;
+  if (copilot) {
+    spawnSync3("copilot", ["plugin", "marketplace", "add", MARKETPLACE], { stdio: "inherit" });
+    const install = spawnSync3("copilot", ["plugin", "install", "agntz-scan@agntz"], { stdio: "inherit" });
+    if (install.status !== 0) return install.status ?? 1;
+  }
   return load() ? doctor() : login([]).then(doctor);
 }
-async function hook(agent) {
-  if (agent !== "claude") {
-    console.error(`unknown agent ${agent ?? ""}: only "claude" is supported`);
+async function hook(agent, name) {
+  if (agent !== "claude" && !(agent === "copilot" && name)) {
+    console.error(`usage: agntz-scan hook claude | agntz-scan hook copilot <event>`);
     return 2;
   }
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const event = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const output = await handle(event);
+  const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const output = agent === "claude" ? await handle(input) : await handle2(name, input);
   if (output) process.stdout.write(JSON.stringify(output));
   return 0;
 }
@@ -2599,8 +2748,8 @@ async function scanWithToken(path, out) {
   try {
     const released = await scanFile2(path, { timeoutMs: scanDeadlineMs() });
     if (out) writeFileSync4(out, released.data);
-    const { scanId, decision, release, contentType, filename } = released;
-    console.log(JSON.stringify({ scanId, decision, release, contentType, filename, out: out ? resolve5(out) : null }, null, 2));
+    const { scanId, decision: decision2, release, contentType, filename } = released;
+    console.log(JSON.stringify({ scanId, decision: decision2, release, contentType, filename, out: out ? resolve5(out) : null }, null, 2));
     return 0;
   } catch (error) {
     if (!(error instanceof NotAllowedError)) throw error;
@@ -2657,7 +2806,7 @@ async function main(argv) {
     case "scan":
       return scan(args);
     case "hook":
-      return hook(args[0]);
+      return hook(args[0], args[1]);
     case "mcp":
       await serve();
       return 0;

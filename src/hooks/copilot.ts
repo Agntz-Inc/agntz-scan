@@ -1,0 +1,168 @@
+// GitHub Copilot (CLI, VS Code agent mode, app): one harness, one hook contract
+// (docs.github.com/en/copilot/reference/hooks-reference, read 2026-12-29). The event name comes on
+// the command line, since camelCase payloads do not carry it. What Copilot does on our failure:
+// a crash or a non-zero exit denies a preToolUse; a host timeout lets it through (accepted, D-14),
+// so our own deadline answers first. A crash in a prompt hook is skipped by Copilot, so the prompt
+// hook catches its own errors and stops the prompt instead.
+import { basename } from 'node:path'
+import { describe } from '../api.ts'
+import { ensureSignInStarted } from '../auth.ts'
+import { scanDeadlineMs } from '../config.ts'
+import { load } from '../credentials.ts'
+import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, type Verdict } from './verdicts.ts'
+
+const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
+
+/** `timeoutSec` of our hooks file; the scan deadline stays 10 s inside it whatever the setting. */
+export const HOOK_TIMEOUT_MS = 180_000
+
+/** A Copilot hook payload: camelCase (`toolName`, `toolArgs`) or VS Code style (`tool_name`, `tool_input`). */
+export type CopilotEvent = Record<string, unknown>
+
+type Output = Record<string, unknown> | null
+
+/** Runtime tool names and their Claude names, which PascalCase-configured hooks receive. */
+const READ_TOOLS: Record<string, true> = { view: true, Read: true }
+const SEARCH_TOOLS: Record<string, true> = { grep: true, rg: true, Grep: true }
+const SHELL_TOOLS: Record<string, true> = { bash: true, powershell: true, Bash: true }
+
+function field(event: CopilotEvent, camel: string, snake: string): unknown {
+  return event[camel] ?? event[snake]
+}
+
+/** The tool's arguments as an object; Copilot may hand them over as a JSON string. */
+function toolArgs(event: CopilotEvent): Record<string, unknown> | null {
+  let raw = field(event, 'toolArgs', 'tool_input')
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null
+}
+
+/** The first of `keys` holding a string, with its key, so a redirect rewrites the same argument. */
+function argument(args: Record<string, unknown>, keys: string[]): [string, string] | null {
+  for (const key of keys) {
+    const value = args[key]
+    if (typeof value === 'string' && value) return [key, value]
+  }
+  return null
+}
+
+function deny(reason: string): Output {
+  return { permissionDecision: 'deny', permissionDecisionReason: reason }
+}
+
+/** Copilot's preToolUse output for a verdict; a redirect rewrites `key` to the sanitized copy. */
+function decision(verdict: Verdict, args: Record<string, unknown>, key: string): Output {
+  if (!verdict) return null
+  const output: Record<string, unknown> = { permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason }
+  if (verdict.readFrom) output.modifiedArgs = { ...args, [key]: verdict.readFrom }
+  return output
+}
+
+/** A status line in Copilot's timeline; Copilot takes it out of the output before parsing it. */
+function progress(message: string, temporary: boolean): void {
+  process.stdout.write(`${JSON.stringify({ type: 'progress', message, temporary })}\n`)
+}
+
+/** Shows `message` if `work` takes longer than a moment, so a 3–9 s scan does not look like a hang. */
+async function withProgress<T>(message: string, work: Promise<T>): Promise<T> {
+  const timer = setTimeout(() => progress(message, true), 700)
+  try {
+    return await work
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
+  const tool = field(event, 'toolName', 'tool_name')
+  if (typeof tool !== 'string') return null
+  const isRead = Boolean(READ_TOOLS[tool])
+  const isSearch = Boolean(SEARCH_TOOLS[tool])
+  const isShell = Boolean(SHELL_TOOLS[tool])
+  if (!isRead && !isSearch && !isShell) return null
+  const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : process.cwd()
+  const args = toolArgs(event)
+  // A read or a command we cannot make out is refused: it may be the file we exist to stop.
+  if (!args) return deny(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`)
+  if (isRead) {
+    const found = argument(args, ['path', 'file_path', 'filePath'])
+    if (!found) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`)
+    const [key, path] = found
+    return decision(await withProgress(`agntz-scan: scanning ${basename(path)}…`, readVerdict(HOST, path, cwd, cwd, deadline)), args, key)
+  }
+  if (isSearch) {
+    // A search over a directory or the whole project names no single file; the shell net and the
+    // read hook cover the files it would open.
+    const found = argument(args, ['path', 'file_path'])
+    if (!found) return null
+    return decision(await withProgress(`agntz-scan: scanning ${basename(found[1])}…`, searchVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
+  }
+  const found = argument(args, ['command'])
+  if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`)
+  return decision(await withProgress('agntz-scan: scanning the files this command reads…', shellVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
+}
+
+/**
+ * Copilot discards the output of a submitted-prompt hook, so the gate sits on the transformed
+ * prompt: a refused `@` file replaces the whole model-facing content with the refusal.
+ */
+async function onPromptTransformed(event: CopilotEvent, deadline: number): Promise<Output> {
+  const stop = (why: string): Output => ({
+    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`,
+  })
+  try {
+    const prompt = field(event, 'prompt', 'prompt')
+    if (typeof prompt !== 'string' || !prompt.includes('@')) return null
+    const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : process.cwd()
+    const problems = await mentionProblems(HOST, prompt, cwd, cwd, deadline)
+    return problems.length ? stop(problems.join(' ')) : null
+  } catch (error) {
+    return stop(`agntz could not check the files this prompt mentions (${describe(error)}).`)
+  }
+}
+
+async function onSessionStart(deadline: number): Promise<Output> {
+  const say = (message: string): Output => {
+    progress(message, false)
+    return { additionalContext: message }
+  }
+  const credential = load()
+  const now = Date.now()
+  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
+    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
+    return left < 7 * 24 * 3600 * 1000 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: agntz-scan login`) : null
+  }
+  try {
+    const pending = await ensureSignInStarted(HOST.client, deadline)
+    return say(
+      `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`,
+    )
+  } catch (error) {
+    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: agntz-scan login`)
+  }
+}
+
+/** `name` is the event as configured in Copilot's hooks file, camelCase or PascalCase. */
+export async function handle(name: string, event: CopilotEvent): Promise<Output> {
+  // One deadline for the whole hook, inside the 180 s timeoutSec of our hooks file: Copilot lets a
+  // call through when it times a hook out, so the scan must end in our denial first.
+  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 10_000)
+  switch (name) {
+    case 'preToolUse':
+    case 'PreToolUse':
+      return onTool(event, deadline)
+    case 'userPromptTransformed':
+      return onPromptTransformed(event, deadline)
+    case 'sessionStart':
+    case 'SessionStart':
+      return onSessionStart(Date.now() + 15_000)
+    default:
+      return null
+  }
+}

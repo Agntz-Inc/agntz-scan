@@ -29,11 +29,32 @@ Start Claude Code. The first session shows a code and opens the agntz app: check
 click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
 `/agntz-scan:doctor`.
 
-From npm instead (installs the same plugin, then signs in):
+From npm instead (installs the same plugin into Claude Code and Copilot CLI, whichever is on
+`PATH`, then signs in):
 
 ```bash
 npx agntz-scan init
 ```
+
+### GitHub Copilot
+
+Copilot CLI, and VS Code agent mode and the Copilot app, which share its hook runtime. Node.js 20
+or later on `PATH`.
+
+```bash
+copilot plugin marketplace add Agntz-Inc/agntz-scan
+copilot plugin install agntz-scan@agntz
+```
+
+The plugin is the same one: Copilot reads its Copilot hooks (`com.github.copilot/hooks/hooks.json`)
+and Claude Code its own. What differs from Claude Code:
+
+- Files are scanned when Copilot reads them with `view` or `grep`, when a shell command names them
+  (the same check as for Claude Code, below), and when you mention them with `@`.
+- `review` and `indeterminate` ask you in an interactive session; in autopilot, `-p` and the cloud
+  agent, Copilot cannot ask and refuses the read.
+- Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
+  with the refusal instead.
 
 ## What is scanned, and what is never sent
 
@@ -106,6 +127,27 @@ release commit to a directory only an administrator can write (parent directorie
 declare it instead: `"source": { "source": "directory", "path": "<that absolute path>" }`. The
 plugin is listed by relative path and needs no packages installed. See Claude Code's
 [Make force-enabled plugin hooks harder to edit](https://code.claude.com/docs/en/settings-reference#make-force-enabled-plugin-hooks-harder-to-edit).
+
+For Copilot CLI, install the hooks as a policy hook, which a developer cannot disable
+(`disableAllHooks` does not apply to it) and which runs on the host even in a sandboxed session.
+Deploy a release of this repository to a directory only an administrator can write, then a
+root-owned file that is not group- or world-writable at `/etc/github-copilot/policy.d/agntz-scan.json`
+(Windows: `C:\ProgramData\GitHub\Copilot\policy.d\agntz-scan.json`):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "sessionStart"], "timeoutSec": 20 }],
+    "preToolUse": [{ "type": "command", "matcher": "view|grep|rg|bash|powershell", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"], "timeoutSec": 180 }],
+    "userPromptTransformed": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "userPromptTransformed"], "timeoutSec": 180 }]
+  }
+}
+```
+
+Alternatively, require the plugin through Copilot's managed settings (`extraKnownMarketplaces` and
+`enabledPlugins`, the same keys as Claude Code's); hooks of a required plugin keep running under
+`allowManagedHooksOnly`.
 
 ## For your own agent
 
@@ -233,6 +275,12 @@ scanned and nothing is cached.
 - A file replaced on disk between the scan and the read is read as replaced.
 - Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
   `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
+- Copilot lets a tool call through when it times a hook out, even a policy hook. The hook answers
+  within its own deadline (10 s inside Copilot's 180 s), so a slow or unreachable API is refused;
+  only a hook process that freezes is not.
+- Copilot does not list pasted files or images to a prompt hook, so they are not scanned; files
+  mentioned with `@` and files Copilot reads are. Copilot's cloud agent runs in GitHub's sandbox,
+  whose firewall does not reach agntz by default, and is not supported.
 - Codex, Cursor and other coding agents are not supported yet.
 
 ## Development

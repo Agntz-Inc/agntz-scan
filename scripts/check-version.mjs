@@ -10,6 +10,7 @@ const found = {
   'package-lock.json': lock.version,
   'package-lock.json packages[""]': lock.packages?.['']?.version,
   'plugin/.claude-plugin/plugin.json': json('plugin/.claude-plugin/plugin.json').version,
+  'plugin/plugin.json': json('plugin/plugin.json').version,
   'src/config.ts': readFileSync('src/config.ts', 'utf8').match(/^export const VERSION = '([^']+)'$/m)?.[1],
 }
 
