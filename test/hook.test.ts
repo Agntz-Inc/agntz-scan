@@ -171,6 +171,13 @@ describe('Read', () => {
     const before = api.count('POST /s3')
     for (let i = 0; i < 3; i++) assert.equal(await handle(read(one)), null)
     assert.ok(api.count('POST /s3') - before <= 1, `uploads during rollback: ${api.count('POST /s3') - before}`)
+    // The newer engine serves again: a fresh scan shows it, and the rollback result is scanned anew.
+    api.scripts[sha('three')] = { outcome: 'allow', recommended: 'original', engine: 'media-scan/2.0.0' }
+    await handle(read(file('three.pdf', 'three')))
+    api.scripts.default = { outcome: 'allow', recommended: 'original', engine: 'media-scan/2.0.0' }
+    const recovered = api.count('POST /s3')
+    await handle(read(one))
+    assert.equal(api.count('POST /s3') - recovered, 1)
   })
 
   test('a revoked token denies even a cached read and starts a new sign-in (AC-6)', async () => {
@@ -288,6 +295,13 @@ describe('UserPromptSubmit', () => {
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 
+  test('a pasted nameless project file (Makefile) is not uploaded', async () => {
+    const makefile = file('Makefile', 'all:\n\techo hi')
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: makefile }] })
+    assert.equal(out, null)
+    assert.equal(api.count('POST /scans/presign'), 0)
+  })
+
   test('a pasted source file is not uploaded', async () => {
     const source = file('paste.ts', 'export const key = 1')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: source }] })
@@ -384,6 +398,9 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths("python3 -c \"import fitz; print(fitz.open('docs/a.pdf')[0].get_text())\""), ['docs/a.pdf'])
   assert.deepEqual(paths("python3 - <<'EOF'\nopen('my report.pdf')\nEOF"), ['my report.pdf'])
   assert.deepEqual(paths('echo $(( $(wc -c < docs/a.pdf) / 1024 ))'), ['docs/a.pdf'])
+  assert.deepEqual(paths('cat -e "my report.pdf"; unzip -p "my report.pdf"'), ['my report.pdf'])
+  assert.deepEqual(paths('N=$((cat docs/a.pdf) | (wc -l))'), ['docs/a.pdf'])
+  assert.deepEqual(paths('cat docs/[^b].pdf'), ['docs/a.pdf'])
   assert.deepEqual(paths('cat */a.pdf'), ['docs/a.pdf'])
   assert.deepEqual(paths("python3 - <<'EOF'\nfrom pypdf import PdfReader\nprint(PdfReader('docs/a.pdf').pages[0])\nEOF"), ['docs/a.pdf'])
   assert.deepEqual(paths('cat <<EOF\n$(cat docs/b.pdf)\nEOF'), ['docs/b.pdf'])
@@ -403,6 +420,15 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "cat > build.sh <<'EOF'\ntar czf \"dist/app-$VERSION.tar.gz\" build/\nEOF",
     'grep -rn "\\[TODO" src',
     'VERSION=$(node version.js); cd "$BUILD_DIR"; npm test',
+    'cat CLAUDE.md 2>/dev/null || echo "no CLAUDE.md"',
+    '[ -f TODO.md ] && cat TODO.md',
+    'pytest -q 2>&1 | tee /tmp/agntz-out.txt; tail -30 /tmp/agntz-out.txt',
+    'pdftotext docs/a.pdf /tmp/agntz-a.txt && cat /tmp/agntz-a.txt',
+    'pdftotext docs/a.pdf && cat docs/a.txt',
+    'sort -o /tmp/agntz-s.txt notes.txt && cat /tmp/agntz-s.txt',
+    'tar -xOf bundle.tar guide.md',
+    'wget -q https://example.com/a.pdf && wget -q https://example.com/b.pdf',
+    'cd "$BUILD_DIR" && echo "$(git log -1 --format=[%h])"',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -426,7 +452,9 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'wget -q https://example.com/zq4.pdf && pdftotext zq4.pdf -',
     'unzip -o docs/a.pdf -d /tmp/agntz-out && cat /tmp/agntz-out/notes.md',
     '${SHELL:-bash} -c "cat $F"',
-    'N=$((cat docs/a.pdf) | wc -l); cat "$X"',
+    'cd "$D"; echo "$(cat "$F")"',
+    'curl -OL https://example.com/r.pdf && python3 -c "import fitz; print(fitz.open(\'r.pdf\')[0].get_text())"',
+    'curl -sL https://example.com/r.pdf -o /tmp/agntz-x/r.pdf && pdftotext /tmp/agntz-x/*.pdf -',
     'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)

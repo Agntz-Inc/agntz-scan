@@ -653,6 +653,17 @@ function newestEngine(credential) {
   const versions = names.filter((name) => name.startsWith("v=")).map((name) => decodeURIComponent(name.slice(2)));
   return versions.length ? versions.reduce((a, b) => compareVersions(a, b) >= 0 ? a : b) : null;
 }
+function servedEngine(credential) {
+  try {
+    return readFileSync3(join5(enginesDir(credential), "served"), "utf8") || null;
+  } catch {
+    return null;
+  }
+}
+function recordServed(credential, version) {
+  mkdirSync3(enginesDir(credential), { recursive: true, mode: 448 });
+  writeAtomic(join5(enginesDir(credential), "served"), version);
+}
 function recordEngine(credential, version) {
   mkdirSync3(enginesDir(credential), { recursive: true, mode: 448 });
   writeFileSync3(join5(enginesDir(credential), `v=${encodeURIComponent(version)}`), "", { mode: 384 });
@@ -705,7 +716,10 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error);
       gone = true;
     }
-    const stale = engine !== null && hit.accepted_under !== engine && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
+    const served = servedEngine(credential);
+    const rollbackOn = served !== null && engine !== null && compareVersions(served, engine) < 0;
+    const accepted = hit.accepted_under === engine && rollbackOn;
+    const stale = engine !== null && !accepted && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
     if (scan2 && scan2.status === "succeeded" && scan2.decision && scan2.sha256 === sha && !stale) {
       if (!wantsCopy(scan2)) {
         prune(dir);
@@ -755,6 +769,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       }
       const acceptedUnder = version && newest && compareVersions(version, newest) < 0 ? newest : null;
       if (version) recordEngine(credential, version);
+      if (version && uploaded) recordServed(credential, version);
       let sanitized = null;
       if (wantsCopy(scan2)) {
         try {
@@ -989,10 +1004,20 @@ var VALUE_OPTIONS = {
   python3: ["-m", "-W", "-X"]
 };
 var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
+var INTERPRETERS = { python: true, python3: true, node: true, ruby: true, perl: true, deno: true, bun: true };
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
 var WHOLE_EXPANSION = /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(…\)|\$[@*0-9#?])$/;
+function isArithmetic(inner) {
+  if (!inner.startsWith("(")) return false;
+  let depth = 0;
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === "(") depth++;
+    else if (inner[i] === ")" && --depth === 0) return i === inner.length - 1;
+  }
+  return false;
+}
 function substitution(command, open) {
   let depth = 1;
   let quote = null;
@@ -1078,7 +1103,7 @@ function commandWords(command) {
         bodies.push({ text: text.join("\n"), quoted });
         i += consumed;
       }
-    } else if (c === "$" && command.startsWith("((", i + 1) && /^\(.*\)$/s.test(substitution(command, i + 1)[0])) {
+    } else if (c === "$" && command.startsWith("((", i + 1) && isArithmetic(substitution(command, i + 1)[0])) {
       const [inner, next] = substitution(command, i + 1);
       substitutions.push(...substitutionsIn(inner));
       word += "0";
@@ -1090,6 +1115,10 @@ function commandWords(command) {
       word += "$(\u2026)";
       started = true;
       i = next - 1;
+    } else if (c === "&" && command[i + 1] === ">") {
+      endWord();
+      words.push(">");
+      i += command[i + 2] === ">" ? 2 : 1;
     } else if ("|;&()`".includes(c)) {
       endCommand();
     } else if (c === "<" && command.startsWith("<<<", i)) {
@@ -1138,11 +1167,17 @@ function commandWords(command) {
 var MAX_EXPANSION = 2e3;
 function globPattern(part) {
   try {
-    const source = part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\[!/g, "[^").replace(/\*+/g, "[^/]*").replace(/\?/g, "[^/]");
+    const source = part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\[(!|\\\^)/g, "[^").replace(/\*+/g, "[^/]*").replace(/\?/g, "[^/]");
     return new RegExp(`^${source}$`);
   } catch {
     return null;
   }
+}
+function matchesGlob(pattern, target) {
+  const parts = pattern.split(sep2);
+  const names = target.split(sep2);
+  if (parts.length !== names.length) return false;
+  return parts.every((part, i) => isGlob(part) ? globPattern(part)?.test(names[i]) ?? part === names[i] : part === names[i]);
 }
 function expand(cwd, word) {
   const path = resolve2(cwd, home(word));
@@ -1210,6 +1245,7 @@ function readPaths(command, startCwd) {
   const fetched = /* @__PURE__ */ new Set();
   const written = /* @__PURE__ */ new Set();
   let fetchedUnknown = false;
+  let writersSeen = 0;
   const operand = (word, strict, literal = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
@@ -1217,6 +1253,7 @@ function readPaths(command, startCwd) {
       if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word.includes("$(\u2026)") ? `${word} (a command substitution)` : word);
       return;
     }
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) return;
     const path = home(word);
     if (path.startsWith("/dev/")) return;
     const absolute = isAbsolute2(path);
@@ -1231,6 +1268,10 @@ function readPaths(command, startCwd) {
       return;
     }
     if (literal && isGlob(word)) return;
+    if (isGlob(word) && (fetchedUnknown || [...fetched].some((target) => candidates.some((pattern) => matchesGlob(pattern, target))))) {
+      unresolved.push(`${word} (may match a file downloaded earlier in the same command)`);
+      return;
+    }
     const expansions = (absolute ? [startCwd] : cwds).map((cwd) => expand(cwd, word));
     if (expansions.some((list) => list === null)) {
       unresolved.push(`${word} (matches too many files)`);
@@ -1238,17 +1279,35 @@ function readPaths(command, startCwd) {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists);
     paths.push(...found);
-    const missing = !found.length && inScope && !isGlob(word) && !candidates.some((candidate) => written.has(candidate));
+    const missing = !found.length && inScope && !isGlob(word) && writersSeen > 0 && !candidates.some((candidate) => written.has(candidate));
     if (missing && (strict || fetchedUnknown)) unresolved.push(`${word} (not there before the command runs)`);
   };
   const recordWrites = (words, index, name) => {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
+    if (name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
       for (const target of at(words[i + 1])) (fetcher ? fetched : written).add(target);
     }
-    if (!fetcher) return;
+    if (!fetcher) {
+      const local = (word) => {
+        if (word && !isDynamic(word)) for (const target of at(word)) written.add(target);
+      };
+      const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith("-") && all[i - 1] !== ">" && word !== ">");
+      if (name === "tee") positional.forEach(local);
+      for (let i = index + 1; i < words.length; i++) {
+        const word = words[i];
+        if ((OUTPUT_OPTIONS[name] ?? []).includes(word)) local(words[i + 1]);
+      }
+      if (INPUT_THEN_OUTPUT[name]) {
+        const input = positional.find((word) => IN_SCOPE_EXTENSION.test(word));
+        const output = input ? positional[positional.indexOf(input) + 1] : void 0;
+        if (output) local(output);
+        else if (input && name === "pdftotext") local(input.replace(/\.pdf$/i, ".txt"));
+      }
+      return;
+    }
     const outputs = OUTPUT_OPTIONS[name] ?? [];
     const plain = [];
     for (let i = index + 1; i < words.length; i++) {
@@ -1267,7 +1326,7 @@ function readPaths(command, startCwd) {
         for (const target of at(word.slice(word.indexOf("=") + 1))) fetched.add(target);
         continue;
       }
-      if (/^-[A-Za-z]*O$/.test(word) && name === "curl") fetchedUnknown = true;
+      if (name === "curl" && (/^-[A-Za-z]*O[A-Za-z]*$/.test(word) || word.startsWith("--remote-name"))) fetchedUnknown = true;
       if (!word.startsWith("-")) plain.push(word);
     }
     if (name === "wget" && !words.some((word) => /^-[A-Za-z]*O/.test(word) || word.startsWith("--output-document"))) fetchedUnknown = true;
@@ -1376,7 +1435,7 @@ function readPaths(command, startCwd) {
         }
       }
       const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
-      const strict = READERS[name] === true && !creates;
+      const strict = READERS[name] === true && !creates && name !== "tar" && name !== "bsdtar";
       const valueOptions = VALUE_OPTIONS[name] ?? [];
       const outputs = OUTPUT_OPTIONS[name] ?? [];
       let patternPending = PATTERN_FIRST[name] === true;
@@ -1414,12 +1473,12 @@ function readPaths(command, startCwd) {
             if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
             continue;
           }
-          const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+          const takesValue = valueOptions.includes(word) || INTERPRETERS[name] && CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
           if (takesValue && i + 1 < words.length) {
             const value = words[++i];
             if (outputs.includes(word)) continue;
             if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-            else if (CODE_OPTIONS[word] && !PATTERN_FIRST[name]) for (const file of namesIn(value)) operand(file, false, true);
+            else if (INTERPRETERS[name] && CODE_OPTIONS[word]) for (const file of namesIn(value)) operand(file, false, true);
             else if (!isDynamic(value)) operand(value, false, true);
           }
           continue;
@@ -1443,7 +1502,9 @@ function readPaths(command, startCwd) {
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text);
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      if (new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner) || isGlob(inner)) unresolved.push("a command substitution after a cd it cannot follow");
+      const nested = readPaths(inner, startCwd);
+      const refused = nested.unresolved.filter((reason) => !reason.includes("(not there before"));
+      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
       continue;
     }
     for (const cwd of cwds) {
@@ -1566,7 +1627,14 @@ async function attachmentGate(attachment, root2, deadline) {
     target = realpathSync2(path);
   } catch {
   }
-  const named = extname2(target) !== "" || extname2(path) !== "";
+  const named = [target, path].some((name) => extname2(name) !== "" || basename4(name).startsWith("."));
+  let realRoot = root2;
+  try {
+    realRoot = realpathSync2(root2);
+  } catch {
+  }
+  const inProject = inside2(target, realRoot);
+  if (inProject && !named && !claimed) return { kind: "pass" };
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }

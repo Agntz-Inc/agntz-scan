@@ -139,6 +139,20 @@ function newestEngine(credential: Credential): string | null {
   return versions.length ? versions.reduce((a, b) => (compareVersions(a, b) >= 0 ? a : b)) : null
 }
 
+/** The engine the server ran for the latest fresh scan: tells a rollback still on from one that ended. */
+function servedEngine(credential: Credential): string | null {
+  try {
+    return readFileSync(join(enginesDir(credential), 'served'), 'utf8') || null
+  } catch {
+    return null
+  }
+}
+
+function recordServed(credential: Credential, version: string): void {
+  mkdirSync(enginesDir(credential), { recursive: true, mode: 0o700 })
+  writeAtomic(join(enginesDir(credential), 'served'), version)
+}
+
 function recordEngine(credential: Credential, version: string): void {
   mkdirSync(enginesDir(credential), { recursive: true, mode: 0o700 })
   writeFileSync(join(enginesDir(credential), `v=${encodeURIComponent(version)}`), '', { mode: 0o600 })
@@ -212,8 +226,12 @@ export async function scanFile(credential: Credential, path: string, contentType
       gone = true
     }
     // A cached decision stands while the engine that made it is the newest one seen here (D-8).
-    const stale =
-      engine !== null && hit.accepted_under !== engine && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
+    // An older engine's result accepted during a rollback stands only while the server still runs
+    // an older engine than the newest seen.
+    const served = servedEngine(credential)
+    const rollbackOn = served !== null && engine !== null && compareVersions(served, engine) < 0
+    const accepted = hit.accepted_under === engine && rollbackOn
+    const stale = engine !== null && !accepted && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
     if (scan && scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
       if (!wantsCopy(scan)) {
         prune(dir)
@@ -272,6 +290,7 @@ export async function scanFile(credential: Credential, path: string, contentType
       }
       const acceptedUnder = version && newest && compareVersions(version, newest) < 0 ? newest : null
       if (version) recordEngine(credential, version)
+      if (version && uploaded) recordServed(credential, version)
       let sanitized: string | null = null
       if (wantsCopy(scan)) {
         try {

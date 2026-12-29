@@ -128,11 +128,25 @@ const VALUE_OPTIONS: Record<string, string[]> = {
 /** Options whose next word is code, not a file (`python -c '…'`, `node -e '…'`). */
 const CODE_OPTIONS: Record<string, true> = { '-c': true, '-e': true, '--eval': true, '-p': true, '--print': true }
 
+/** Interpreters: their `-c`/`-e` value is code, which may name files in strings. */
+const INTERPRETERS: Record<string, true> = { python: true, python3: true, node: true, ruby: true, perl: true, deno: true, bun: true }
+
 const commandName = (word: string | undefined) => (word ?? '').split('/').pop() ?? ''
 const isGlob = (word: string) => /[*?[]/.test(word)
 const isDynamic = (word: string) => /[$`{}]/.test(word)
 /** A word that is nothing but a variable or a command substitution: its value is unknown. */
 const WHOLE_EXPANSION = /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(…\)|\$[@*0-9#?])$/
+
+/** `$(( … ))` rather than `$( (…) … )`: the inner text is one parenthesised group. */
+function isArithmetic(inner: string): boolean {
+  if (!inner.startsWith('(')) return false
+  let depth = 0
+  for (let i = 0; i < inner.length; i++) {
+    if (inner[i] === '(') depth++
+    else if (inner[i] === ')' && --depth === 0) return i === inner.length - 1
+  }
+  return false
+}
 
 /** A heredoc body: data for the command it feeds, but an unquoted one still runs `$(…)`. */
 type Body = { text: string; quoted: boolean }
@@ -233,7 +247,7 @@ export function commandWords(command: string): Parsed {
         bodies.push({ text: text.join('\n'), quoted })
         i += consumed
       }
-    } else if (c === '$' && command.startsWith('((', i + 1) && /^\(.*\)$/s.test(substitution(command, i + 1)[0])) {
+    } else if (c === '$' && command.startsWith('((', i + 1) && isArithmetic(substitution(command, i + 1)[0])) {
       // Arithmetic `$(( … ))` is a number (its `<<` is a shift), but a `$(…)` inside it still runs.
       const [inner, next] = substitution(command, i + 1)
       substitutions.push(...substitutionsIn(inner))
@@ -247,6 +261,10 @@ export function commandWords(command: string): Parsed {
       word += '$(…)'
       started = true
       i = next - 1
+    } else if (c === '&' && command[i + 1] === '>') {
+      endWord()
+      words.push('>')
+      i += command[i + 2] === '>' ? 2 : 1
     } else if ('|;&()`'.includes(c)) {
       endCommand()
     } else if (c === '<' && command.startsWith('<<<', i)) {
@@ -305,13 +323,21 @@ function globPattern(part: string): RegExp | null {
   try {
     const source = part
       .replace(/[.+^${}()|\\]/g, '\\$&')
-      .replace(/\[!/g, '[^')
+      .replace(/\[(!|\\\^)/g, '[^')
       .replace(/\*+/g, '[^/]*')
       .replace(/\?/g, '[^/]')
     return new RegExp(`^${source}$`)
   } catch {
     return null // `items[` and the like: a literal name, as the shell treats it
   }
+}
+
+/** Whether `target` is a path the glob `pattern` (an absolute path) can match, component by component. */
+function matchesGlob(pattern: string, target: string): boolean {
+  const parts = pattern.split(sep)
+  const names = target.split(sep)
+  if (parts.length !== names.length) return false
+  return parts.every((part, i) => (isGlob(part) ? (globPattern(part)?.test(names[i] as string) ?? part === names[i]) : part === names[i]))
 }
 
 /** A word expanded the way the shell expands pathnames: a glob may stand in any component. */
@@ -411,6 +437,7 @@ export function readPaths(command: string, startCwd: string): Reads {
   const fetched = new Set<string>()
   const written = new Set<string>()
   let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
+  let writersSeen = 0 // earlier commands that may create files
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
   const operand = (word: string, strict: boolean, literal = false) => {
@@ -420,6 +447,7 @@ export function readPaths(command: string, startCwd: string): Reads {
       if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word.includes('$(…)') ? `${word} (a command substitution)` : word)
       return
     }
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) return // a URL, not a local file
     const path = home(word)
     if (path.startsWith('/dev/')) return // a device, not a file to scan
     const absolute = isAbsolute(path)
@@ -434,6 +462,10 @@ export function readPaths(command: string, startCwd: string): Reads {
       return
     }
     if (literal && isGlob(word)) return
+    if (isGlob(word) && (fetchedUnknown || [...fetched].some((target) => candidates.some((pattern) => matchesGlob(pattern, target))))) {
+      unresolved.push(`${word} (may match a file downloaded earlier in the same command)`)
+      return
+    }
     const expansions = (absolute ? [startCwd] : cwds).map((cwd) => expand(cwd, word))
     if (expansions.some((list) => list === null)) {
       unresolved.push(`${word} (matches too many files)`)
@@ -441,7 +473,8 @@ export function readPaths(command: string, startCwd: string): Reads {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists)
     paths.push(...found)
-    const missing = !found.length && inScope && !isGlob(word) && !candidates.some((candidate) => written.has(candidate))
+    // Missing now, and an earlier command (not a known non-writer) may create it before it is read.
+    const missing = !found.length && inScope && !isGlob(word) && writersSeen > 0 && !candidates.some((candidate) => written.has(candidate))
     if (missing && (strict || fetchedUnknown)) unresolved.push(`${word} (not there before the command runs)`)
   }
 
@@ -449,11 +482,30 @@ export function readPaths(command: string, startCwd: string): Reads {
   const recordWrites = (words: string[], index: number, name: string) => {
     const at = (word: string) => (isAbsolute(home(word)) ? [resolve(home(word))] : cwds.map((cwd) => resolve(cwd, home(word))))
     const fetcher = FETCHERS[name] === true
+    if (name && !NON_READERS[name] && name !== 'cd' && name !== 'pushd') writersSeen++
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== '>' || !words[i + 1] || isDynamic(words[i + 1] as string)) continue
       for (const target of at(words[i + 1] as string)) (fetcher ? fetched : written).add(target)
     }
-    if (!fetcher) return
+    if (!fetcher) {
+      // A local command's own outputs: `tee out.txt`, `sort -o s.txt`, `pdftotext a.pdf a.txt`.
+      const local = (word: string | undefined) => {
+        if (word && !isDynamic(word)) for (const target of at(word)) written.add(target)
+      }
+      const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith('-') && all[i - 1] !== '>' && word !== '>')
+      if (name === 'tee') positional.forEach(local)
+      for (let i = index + 1; i < words.length; i++) {
+        const word = words[i] as string
+        if ((OUTPUT_OPTIONS[name] ?? []).includes(word)) local(words[i + 1])
+      }
+      if (INPUT_THEN_OUTPUT[name]) {
+        const input = positional.find((word) => IN_SCOPE_EXTENSION.test(word))
+        const output = input ? positional[positional.indexOf(input) + 1] : undefined
+        if (output) local(output)
+        else if (input && name === 'pdftotext') local(input.replace(/\.pdf$/i, '.txt'))
+      }
+      return
+    }
     const outputs = OUTPUT_OPTIONS[name] ?? []
     const plain: string[] = []
     for (let i = index + 1; i < words.length; i++) {
@@ -473,7 +525,7 @@ export function readPaths(command: string, startCwd: string): Reads {
         for (const target of at(word.slice(word.indexOf('=') + 1))) fetched.add(target)
         continue
       }
-      if (/^-[A-Za-z]*O$/.test(word) && name === 'curl') fetchedUnknown = true // remote name
+      if (name === 'curl' && (/^-[A-Za-z]*O[A-Za-z]*$/.test(word) || word.startsWith('--remote-name'))) fetchedUnknown = true // remote name
       if (!word.startsWith('-')) plain.push(word)
     }
     if (name === 'wget' && !words.some((word) => /^-[A-Za-z]*O/.test(word) || word.startsWith('--output-document'))) fetchedUnknown = true
@@ -594,7 +646,8 @@ export function readPaths(command: string, startCwd: string): Reads {
     const creates =
       (name === 'tar' || name === 'bsdtar') &&
       words.slice(index + 1).some((word, i) => word === '--create' || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || (i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word)))
-    const strict = READERS[name] === true && !creates
+    // An archive's member names are not local files: tar is checked on the archive, not strictly.
+    const strict = READERS[name] === true && !creates && name !== 'tar' && name !== 'bsdtar'
     const valueOptions = VALUE_OPTIONS[name] ?? []
     const outputs = OUTPUT_OPTIONS[name] ?? []
     let patternPending = PATTERN_FIRST[name] === true
@@ -633,12 +686,12 @@ export function readPaths(command: string, startCwd: string): Reads {
           if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true)
           continue
         }
-        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word))
+        const takesValue = valueOptions.includes(word) || (INTERPRETERS[name] && CODE_OPTIONS[word]) || outputs.includes(word) || (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word))
         if (takesValue && i + 1 < words.length) {
           const value = words[++i] as string
           if (outputs.includes(word)) continue
           if (PATTERN_FIRST[name] && (word === '-f' || word === '--file')) operand(value, strict)
-          else if (CODE_OPTIONS[word] && !PATTERN_FIRST[name]) for (const file of namesIn(value)) operand(file, false, true)
+          else if (INTERPRETERS[name] && CODE_OPTIONS[word]) for (const file of namesIn(value)) operand(file, false, true)
           // Code and patterns are not files; one that names an existing file is scanned anyway.
           else if (!isDynamic(value)) operand(value, false, true)
         }
@@ -665,8 +718,10 @@ export function readPaths(command: string, startCwd: string): Reads {
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text)
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      // Where it runs is unknown: refused only if it can name an in-scope file or a glob.
-      if (new RegExp(IN_SCOPE_TOKEN.source, 'i').test(inner) || isGlob(inner)) unresolved.push('a command substitution after a cd it cannot follow')
+      // Where it runs is unknown: refused if it names an in-scope file, or if it would be refused anyway.
+      const nested = readPaths(inner, startCwd)
+      const refused = nested.unresolved.filter((reason) => !reason.includes('(not there before'))
+      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, 'i').test(inner)) unresolved.push('a command substitution after a cd it cannot follow')
       continue
     }
     for (const cwd of cwds) {
@@ -819,7 +874,16 @@ async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[
     // exists() said it is there; keep the given path
   }
   // Named as some other type, by the link or by its target: not ours to upload.
-  const named = extname(target) !== '' || extname(path) !== ''
+  const named = [target, path].some((name) => extname(name) !== '' || basename(name).startsWith('.'))
+  // A nameless file inside the project (`Makefile`, `LICENSE`) is project work, not a pasted image.
+  let realRoot = root
+  try {
+    realRoot = realpathSync(root)
+  } catch {
+    // keep the root as given
+  }
+  const inProject = inside(target, realRoot)
+  if (inProject && !named && !claimed) return { kind: 'pass' }
   if (work || named) {
     return claimed ? { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: 'pass' }
   }

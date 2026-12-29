@@ -50,9 +50,11 @@ command line is refused, with a pointer to the Read tool:
 
 - a variable, command substitution or brace expansion among the files a reader (`cat`, `pdftotext`,
   `grep`…) is given;
-- a PDF, image, archive or outside text file that an earlier part of the same command downloads,
-  copies or extracts (`curl -o`, `curl … >`, `wget`, `cp`, `unzip`), since its bytes cannot be
-  scanned before the command runs;
+- a PDF, image, archive or outside text file that an earlier part of the same command downloads
+  or copies (`curl -o`, `curl -O`, `curl … >`, `wget`, `cp`), or a reader's file that is missing
+  when an earlier part of the command may create it (`unzip … && cat out/notes.md`), since its
+  bytes cannot be scanned before the command runs; a file an earlier local command writes
+  (`> out.txt`, `tee`, `pdftotext a.pdf a.txt`) is its own output and is allowed;
 - file names fed through `xargs`, `parallel`, `find -exec` or `fd -x`;
 - commands piped or fed to a shell, built by `eval` or named by a variable;
 - a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob that
@@ -61,7 +63,9 @@ command line is refused, with a pointer to the Read tool:
 A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
 and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one
 small request, so a revoked token or an unreachable API stops it too, and the decision applied is
-the one the API holds. When the scanning engine is updated, files are scanned again by the new one.
+the one the API holds. When the scanning engine is updated, files are scanned again by the new one;
+while the service runs an older engine again (a rollback), a file is scanned once by it and that
+result is kept until the newer engine is back.
 
 What leaves your machine: the bytes of in-scope files, their names and sizes, to `app.agntz.io` and
 the storage it signs an upload for. Results are kept 30 days and are visible to you, and to your
@@ -122,6 +126,8 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
   `glob.glob('*.pdf')` or `os.path.join(…)`), and it does not model every shell form (arithmetic
   `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. The Read tool,
   `@` mentions and pasted files are always checked.
+- Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
+  becomes a file and is not scanned.
 - Some ordinary commands are refused: a reader given files through a command substitution
   (`wc -l $(git ls-files)`), or `xargs` running anything that may print a file.
 - Windows is not tested yet.
