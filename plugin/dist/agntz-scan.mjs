@@ -1899,29 +1899,7 @@ async function searchVerdict(host, path, cwd, root2, deadline) {
   }
   return { decision: result.kind === "ask" ? "ask" : "deny", reason: result.reason };
 }
-async function searchManyVerdict(host, paths, cwd, root2, deadline) {
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(resolve3(cwd, path), root2, host, deadline) }));
-  const denies = [];
-  const copies = [];
-  const asks = [];
-  for (const { path, result } of gates) {
-    if (!result || result.kind === "pass") continue;
-    if (result.kind === "deny" || result.kind === "sign-in") denies.push(result.reason);
-    else if (result.kind === "sanitized") copies.push(path);
-    else asks.push(result.reason);
-  }
-  if (copies.length) denies.push(`agntz releases only a sanitized copy of ${copies.join(", ")}. Read ${copies.length > 1 ? "them" : "it"} with the ${host.readTool} tool instead.`);
-  if (denies.length) return { decision: "deny", reason: denies.join(" ") };
-  return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
-}
-async function shellVerdict(host, command, cwd, root2, deadline) {
-  const { paths, unresolved } = readPaths(command, cwd);
-  if (unresolved.length) {
-    return {
-      decision: "deny",
-      reason: `agntz cannot tell which files this command reads (${unresolved.join(", ")}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`
-    };
-  }
+async function gateAll(paths, root2, host, deadline, copiesOnly) {
   const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root2, host, deadline) }));
   const denies = [];
   const copies = [];
@@ -1932,13 +1910,34 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
     else if (result.kind === "sanitized") copies.push(path);
     else asks.push(result.reason);
   }
-  if (copies.length) {
-    denies.push(
-      `agntz releases only a sanitized copy of ${copies.join(", ")}. Use the ${host.readTool} tool on ${copies.length > 1 ? "them" : "it"} instead of a shell command: the read is redirected to the copy.`
-    );
-  }
+  if (copies.length) denies.push(copiesOnly(copies));
   if (denies.length) return { decision: "deny", reason: [...denies, ...asks].join(" ") };
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
+}
+function searchManyVerdict(host, paths, cwd, root2, deadline) {
+  return gateAll(
+    paths.map((path) => resolve3(cwd, path)),
+    root2,
+    host,
+    deadline,
+    (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Read ${copies.length > 1 ? "them" : "it"} with the ${host.readTool} tool instead.`
+  );
+}
+async function shellVerdict(host, command, cwd, root2, deadline) {
+  const { paths, unresolved } = readPaths(command, cwd);
+  if (unresolved.length) {
+    return {
+      decision: "deny",
+      reason: `agntz cannot tell which files this command reads (${unresolved.join(", ")}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`
+    };
+  }
+  return gateAll(
+    paths,
+    root2,
+    host,
+    deadline,
+    (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Use the ${host.readTool} tool on ${copies.length > 1 ? "them" : "it"} instead of a shell command: the read is redirected to the copy.`
+  );
 }
 function unparsedVerdict(host, code, cwd, root2, deadline) {
   const words = /* @__PURE__ */ new Set();

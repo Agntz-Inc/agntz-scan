@@ -70,9 +70,12 @@ export async function searchVerdict(host: Host, path: string, cwd: string, root:
   return { decision: result.kind === 'ask' ? 'ask' : 'deny', reason: result.reason }
 }
 
-/** A search over several named paths: every file among them is gated, and the reason names each refusal. */
-export async function searchManyVerdict(host: Host, paths: string[], cwd: string, root: string, deadline: number): Promise<Verdict> {
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(resolve(cwd, path), root, host, deadline) }))
+/**
+ * Gates several files at once and decides for all of them, the reason naming every one refused or
+ * to review (D-12). `copiesOnly` says how to read files released only as a sanitized copy.
+ */
+async function gateAll(paths: string[], root: string, host: Host, deadline: number, copiesOnly: (copies: string[]) => string): Promise<Verdict> {
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root, host, deadline) }))
   const denies: string[] = []
   const copies: string[] = []
   const asks: string[] = []
@@ -82,9 +85,20 @@ export async function searchManyVerdict(host: Host, paths: string[], cwd: string
     else if (result.kind === 'sanitized') copies.push(path)
     else asks.push(result.reason)
   }
-  if (copies.length) denies.push(`agntz releases only a sanitized copy of ${copies.join(', ')}. Read ${copies.length > 1 ? 'them' : 'it'} with the ${host.readTool} tool instead.`)
-  if (denies.length) return { decision: 'deny', reason: denies.join(' ') }
+  if (copies.length) denies.push(copiesOnly(copies))
+  if (denies.length) return { decision: 'deny', reason: [...denies, ...asks].join(' ') }
   return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
+}
+
+/** A search over several named paths: every file among them is gated like a single search target. */
+export function searchManyVerdict(host: Host, paths: string[], cwd: string, root: string, deadline: number): Promise<Verdict> {
+  return gateAll(
+    paths.map((path) => resolve(cwd, path)),
+    root,
+    host,
+    deadline,
+    (copies) => `agntz releases only a sanitized copy of ${copies.join(', ')}. Read ${copies.length > 1 ? 'them' : 'it'} with the ${host.readTool} tool instead.`,
+  )
 }
 
 /** A shell command: every file it reads is decided, so the reason names all of them (D-12). */
@@ -96,23 +110,14 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
       reason: `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`,
     }
   }
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root, host, deadline) }))
-  const denies: string[] = []
-  const copies: string[] = []
-  const asks: string[] = []
-  for (const { path, result } of gates) {
-    if (!result || result.kind === 'pass') continue
-    if (result.kind === 'deny' || result.kind === 'sign-in') denies.push(result.reason)
-    else if (result.kind === 'sanitized') copies.push(path)
-    else asks.push(result.reason)
-  }
-  if (copies.length) {
-    denies.push(
+  return gateAll(
+    paths,
+    root,
+    host,
+    deadline,
+    (copies) =>
       `agntz releases only a sanitized copy of ${copies.join(', ')}. Use the ${host.readTool} tool on ${copies.length > 1 ? 'them' : 'it'} instead of a shell command: the read is redirected to the copy.`,
-    )
-  }
-  if (denies.length) return { decision: 'deny', reason: [...denies, ...asks].join(' ') }
-  return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
+  )
 }
 
 /**

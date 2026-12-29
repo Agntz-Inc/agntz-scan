@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -111,11 +112,15 @@ describe('Copilot preToolUse', () => {
   })
 
   test('a search over an array of paths gates every file in it; an entry it cannot read is refused', async () => {
-    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const blocked = '%PDF-1.7 blocked'
+    api.scripts.default = { outcome: 'allow' }
+    api.scripts[createHash('sha256').update(blocked).digest('hex')] = { outcome: 'block', reasons: ['finding:x'] }
     const rg = (paths: unknown): CopilotEvent => ({ cwd: project, toolName: 'rg', toolArgs: { pattern: 'alpha', paths } })
-    const out = decision(await handle('preToolUse', rg([project, file('report.pdf')])))
+    // The blocked file is not the last entry: every entry is gated, not one.
+    const out = decision(await handle('preToolUse', rg([file('blocked.pdf', blocked), project, file('clean.pdf', '%PDF-1.7 clean')])))
     assert.equal(out.permissionDecision, 'deny')
     assert.match(out.permissionDecisionReason ?? '', /finding:x/)
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     assert.equal(decision(await handle('preToolUse', rg([project, 7]))).permissionDecision, 'deny')
     assert.equal(await handle('preToolUse', rg([project])), null)
   })
