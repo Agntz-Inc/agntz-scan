@@ -25,6 +25,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: node scripts/check-version.mjs
       - run: npm run typecheck
       - run: npm run check:bundle
       - run: npm test

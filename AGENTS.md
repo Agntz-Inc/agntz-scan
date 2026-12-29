@@ -12,4 +12,6 @@ in the private `agntz2.0` repository (`docs/public-api.md`).
 - No runtime dependencies. Node 20 is the floor (`engines`); tests run on Node 22.
 - Fail closed: a hook that cannot decide denies the read. Do not add a path that lets a read
   through on an error.
-- Checks: `npm run typecheck && npm test && npm run check:bundle`.
+- Checks: `npm run typecheck && npm test && npm run check:bundle && node scripts/check-version.mjs`.
+- A release is a `v<version>` tag on `main`, staged on npm by `.github/workflows/release.yml` and
+  approved by a maintainer on npmjs.com (README, "Releasing"). Never publish from a laptop.

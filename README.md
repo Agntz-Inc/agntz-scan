@@ -244,7 +244,48 @@ npm test
 npm run build     # rebuilds plugin/dist/agntz-scan.mjs, which is committed: the plugin runs it as is
                   # and dist/ (the library and its types), which is not: npm pack builds it
 npm run check:bundle
+node scripts/check-version.mjs
 ```
+
+### Releasing
+
+A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer approves it there.
+
+1. On a branch, set the new version in `package.json` and `package-lock.json`
+   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json` and
+   `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
+2. Tag the merge commit on `main` and push the tag:
+   `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
+3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
+   the checks and packs the tarball in a job with no npm credential, then stages that tarball with
+   `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
+   npm token is stored here) and npm attaches provenance. A version with a prerelease suffix
+   (`v0.3.0-rc.1`) is staged under the `next` dist-tag; a stable version lower than the highest one
+   already published (a backport) is refused, since it would need an explicit dist-tag.
+4. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
+   opens **Staged Packages** on npmjs.com and checks:
+   - the version and the dist-tag (`latest`, or `next` for a prerelease);
+   - the file list and the SHASUM printed by the workflow's "Pack" step;
+   - the publisher: GitHub Actions, this repository, the tag's ref.
+
+   Then they approve with 2FA. Nothing is installable before that. After a stable release, move
+   `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).
+
+#### One-time setup
+
+The workflow's checks run inside the workflow, so they hold only if nobody else can push a
+release tag or use its environment:
+
+- GitHub, repository settings:
+  - a tag ruleset on `v*` that restricts creating, updating and deleting those tags to
+    maintainers;
+  - the `npm` environment, with deployment limited to tags matching `v*`.
+- npm, package settings → Trusted publishing: GitHub Actions with organization `Agntz-Inc`,
+  repository `agntz-scan`, workflow `release.yml`, environment `npm`, and `npm stage publish` as
+  its only allowed action. npm drops a trusted publisher that has not published within 2 days, so
+  add it just before tagging the first release.
+- npm, package settings → Publishing access, once a release has gone through this workflow:
+  **Require two-factor authentication and disallow tokens**. Trusted publishing keeps working.
 
 ## License
 
