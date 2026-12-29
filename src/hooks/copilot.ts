@@ -13,7 +13,7 @@ import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, u
 
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
-/** `timeoutSec` of our hooks file; the scan deadline stays 10 s inside it whatever the setting. */
+/** `timeoutSec` of our hooks file; the scan deadline stays at least 10 s inside it whatever the setting. */
 export const HOOK_TIMEOUT_MS = 180_000
 
 /** A Copilot hook payload: camelCase (`toolName`, `toolArgs`) or VS Code style (`tool_name`, `tool_input`). */
@@ -139,7 +139,7 @@ async function onPromptTransformed(event: CopilotEvent, deadline: number): Promi
     if (typeof prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
     if (!prompt.includes('@')) return null
     const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : process.cwd()
-    const problems = await mentionProblems(HOST, prompt, cwd, cwd, deadline)
+    const problems = await mentionProblems(HOST, prompt, cwd, cwd, deadline, true)
     return problems.length ? stop(problems.join(' ')) : null
   } catch (error) {
     return stop(`agntz could not check the files this prompt mentions (${describe(error)}).`)

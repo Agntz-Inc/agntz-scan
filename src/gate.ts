@@ -28,7 +28,7 @@ function failure(name: string, cause: string, scanId?: string, requestId?: strin
 
 async function signIn(client: string, why: string, deadline: number): Promise<Gate> {
   const failed = takeSignInError()
-  if (failed) return { kind: 'sign-in', reason: `${why} The last sign-in failed on this machine: ${failed}. Run: agntz-scan doctor` }
+  if (failed) return { kind: 'sign-in', reason: `${why} The last sign-in failed on this machine: ${failed}. Run: npx agntz-scan doctor` }
   try {
     const pending = await ensureSignInStarted(client, deadline)
     return {
@@ -36,7 +36,7 @@ async function signIn(client: string, why: string, deadline: number): Promise<Ga
       reason: `${why} Approve code ${pending.user_code} at ${pending.verification_uri_complete} (opened in the browser), then try again.`,
     }
   } catch (error) {
-    return { kind: 'sign-in', reason: `${why} Starting the sign-in failed: ${describe(error)}. Run: agntz-scan login` }
+    return { kind: 'sign-in', reason: `${why} Starting the sign-in failed: ${describe(error)}. Run: npx agntz-scan login` }
   }
 }
 

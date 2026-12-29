@@ -117,6 +117,17 @@ describe('Copilot preToolUse', () => {
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 
+  test('PowerShell: a quoted name with spaces is one name, and a trailing dot does not hide the type', async () => {
+    const outside = mkdtempSync(join(tmpdir(), 'agntz-scan-outside-'))
+    mkdirSync(join(outside, 'out dir'))
+    writeFileSync(join(outside, 'out dir', 'n.md'), '# outside')
+    const run = (command: string) => handle('preToolUse', { cwd: project, toolName: 'powershell', toolArgs: { command } })
+    assert.equal(decision(await run(`Get-Content "${join(outside, 'out dir', 'n.md')}"`)).permissionDecision, 'deny')
+    assert.equal(decision(await run('gc report.pdf.')).permissionDecision, 'deny')
+    // A text file that is not there yet cannot be shown to be out of scope.
+    assert.equal(decision(await run('Get-Content later.md')).permissionDecision, 'deny')
+  })
+
   test('an event that names no tool, or stdin that is not an event, is refused', async () => {
     assert.equal(decision(await handle('preToolUse', { cwd: project, toolArgs: { path: 'x.pdf' } })).permissionDecision, 'deny')
     assert.equal(decision(await handleInput('preToolUse', 'garbage')).permissionDecision, 'deny')
@@ -157,6 +168,11 @@ describe('Copilot userPromptTransformed', () => {
   test('a prompt event we cannot read is stopped, since Copilot skips a hook that fails', async () => {
     assert.match(String((await handleInput('userPromptTransformed', '{not json'))?.modifiedTransformedPrompt), /agntz stopped this prompt/)
     assert.match(String((await handle('userPromptTransformed', { cwd: project, transformedPrompt: 'x' }))?.modifiedTransformedPrompt), /agntz stopped this prompt/)
+  })
+
+  test('a mention of a file we scan that cannot be found stops the prompt: Copilot may have inlined it', async () => {
+    const out = await handle('userPromptTransformed', { cwd: project, prompt: 'summarise @gone.pdf', transformedPrompt: 'x' })
+    assert.match(String(out?.modifiedTransformedPrompt), /could not be found/)
   })
 
   test('mentions wrapped in angle brackets or backticks are found', () => {

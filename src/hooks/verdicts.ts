@@ -3,7 +3,7 @@
 import { extname, isAbsolute, relative, resolve } from 'node:path'
 import { type Gate, gateFile } from '../gate.ts'
 import { IN_SCOPE_EXTENSION, scope, typeForExtension } from '../scope.ts'
-import { home, readPaths } from '../shell.ts'
+import { exists, home, readPaths } from '../shell.ts'
 
 /** The agent an adapter serves: its name for sign-in and messages, and the name of its read tool. */
 export type Host = { client: string; agent: string; readTool: string }
@@ -17,6 +17,15 @@ export type Verdict = { decision: 'allow' | 'ask' | 'deny'; reason: string; read
 export function inside(path: string, root: string): boolean {
   const rel = relative(root, path)
   return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+/**
+ * The gate for one of several files: past the deadline no new work starts (a git lookup alone may
+ * take seconds), and the file is refused, so a long list cannot outrun the agent's own timeout.
+ */
+function gateInTime(path: string, root: string, host: Host, deadline: number): Promise<Gate | null> {
+  if (Date.now() >= deadline) return Promise.resolve({ kind: 'deny', reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` })
+  return gateFile(path, root, host.client, deadline)
 }
 
 /** Runs `work` over `items`, at most `limit` at a time (one token runs two scans at once). */
@@ -70,7 +79,7 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
       reason: `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`,
     }
   }
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateFile(path, root, host.client, deadline) }))
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root, host, deadline) }))
   const denies: string[] = []
   const copies: string[] = []
   const asks: string[] = []
@@ -92,17 +101,20 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
 /**
  * Code the shell net does not parse: PowerShell, and input typed into a running shell or REPL.
  * Every file of a type we scan that it names is refused, not scanned, and the agent is sent to its
- * read tool. Backslashes count as separators. A document, image or archive is refused whether or
- * not it exists yet (the code may create it); Markdown and text only where a read would scan them,
- * or when the name is built from a variable.
+ * read tool. A quoted string is one name; backslashes count as separators; trailing dots and
+ * spaces, which Windows drops, are ignored. A document, image or archive is refused whether or not
+ * it exists yet (the code may create it). Markdown and text pass only when the file exists and a
+ * read would not scan it (tracked project work).
  */
 export function unparsedVerdict(host: Host, code: string, cwd: string, root: string): Verdict {
   const refused = new Set<string>()
-  for (const word of code.split(/[\s"'`()[\]{},;|&<>=+]+/)) {
-    const name = word.replace(/\\/g, '/')
+  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'|[^\s"'`()[\]{},;|&<>=+]+/g)) {
+    const word = match[1] ?? match[2] ?? match[0]
+    const name = word.replace(/\\/g, '/').replace(/[.\s]+$/, '')
     if (!IN_SCOPE_EXTENSION.test(name)) continue
     const text = typeForExtension(extname(name).toLowerCase())?.startsWith('text/')
-    if (!text || name.includes('$') || scope(resolve(cwd, home(name)), root)) refused.add(word)
+    const path = resolve(cwd, home(name))
+    if (!text || name.includes('$') || !exists(path) || scope(path, root)) refused.add(word)
   }
   if (!refused.size) return null
   return {
@@ -137,10 +149,15 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
   }
 }
 
-/** The problems of every file a prompt mentions with `@`, two scans at a time. */
-export async function mentionProblems(host: Host, prompt: string, cwd: string, root: string, deadline: number): Promise<string[]> {
+/**
+ * The problems of every file a prompt mentions with `@`, two scans at a time. `strict`: a mention
+ * of a type we scan that cannot be looked up is a problem too, for an agent that has already
+ * inlined the file by the time the hook runs.
+ */
+export async function mentionProblems(host: Host, prompt: string, cwd: string, root: string, deadline: number, strict = false): Promise<string[]> {
   const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    const result = await gateFile(path, root, host.client, deadline)
+    if (strict && IN_SCOPE_EXTENSION.test(path) && !exists(path)) return `agntz could not check ${path}: it could not be found or opened.`
+    const result = await gateInTime(path, root, host, deadline)
     return result && mentionProblem(host, path, result)
   })
   return results.filter((text): text is string => Boolean(text))

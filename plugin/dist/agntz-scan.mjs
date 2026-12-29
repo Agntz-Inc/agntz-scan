@@ -866,7 +866,7 @@ function failure(name, cause, scanId, requestId) {
 }
 async function signIn(client, why, deadline) {
   const failed = takeSignInError();
-  if (failed) return { kind: "sign-in", reason: `${why} The last sign-in failed on this machine: ${failed}. Run: agntz-scan doctor` };
+  if (failed) return { kind: "sign-in", reason: `${why} The last sign-in failed on this machine: ${failed}. Run: npx agntz-scan doctor` };
   try {
     const pending2 = await ensureSignInStarted(client, deadline);
     return {
@@ -874,7 +874,7 @@ async function signIn(client, why, deadline) {
       reason: `${why} Approve code ${pending2.user_code} at ${pending2.verification_uri_complete} (opened in the browser), then try again.`
     };
   } catch (error) {
-    return { kind: "sign-in", reason: `${why} Starting the sign-in failed: ${describe(error)}. Run: agntz-scan login` };
+    return { kind: "sign-in", reason: `${why} Starting the sign-in failed: ${describe(error)}. Run: npx agntz-scan login` };
   }
 }
 function decide(name, verdict2) {
@@ -1861,6 +1861,10 @@ function inside2(path, root2) {
   const rel = relative3(root2, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
 }
+function gateInTime(path, root2, host, deadline) {
+  if (Date.now() >= deadline) return Promise.resolve({ kind: "deny", reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` });
+  return gateFile(path, root2, host.client, deadline);
+}
 async function bounded(items, limit, work) {
   const results = new Array(items.length);
   let next = 0;
@@ -1903,7 +1907,7 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
       reason: `agntz cannot tell which files this command reads (${unresolved.join(", ")}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`
     };
   }
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateFile(path, root2, host.client, deadline) }));
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root2, host, deadline) }));
   const denies = [];
   const copies = [];
   const asks = [];
@@ -1923,11 +1927,13 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
 }
 function unparsedVerdict(host, code, cwd, root2) {
   const refused = /* @__PURE__ */ new Set();
-  for (const word of code.split(/[\s"'`()[\]{},;|&<>=+]+/)) {
-    const name = word.replace(/\\/g, "/");
+  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'|[^\s"'`()[\]{},;|&<>=+]+/g)) {
+    const word = match[1] ?? match[2] ?? match[0];
+    const name = word.replace(/\\/g, "/").replace(/[.\s]+$/, "");
     if (!IN_SCOPE_EXTENSION.test(name)) continue;
     const text = typeForExtension(extname2(name).toLowerCase())?.startsWith("text/");
-    if (!text || name.includes("$") || scope(resolve3(cwd, home(name)), root2)) refused.add(word);
+    const path = resolve3(cwd, home(name));
+    if (!text || name.includes("$") || !exists(path) || scope(path, root2)) refused.add(word);
   }
   if (!refused.size) return null;
   return {
@@ -1956,9 +1962,10 @@ function mentionProblem(host, name, result) {
       return result.reason;
   }
 }
-async function mentionProblems(host, prompt, cwd, root2, deadline) {
+async function mentionProblems(host, prompt, cwd, root2, deadline, strict = false) {
   const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    const result = await gateFile(path, root2, host.client, deadline);
+    if (strict && IN_SCOPE_EXTENSION.test(path) && !exists(path)) return `agntz could not check ${path}: it could not be found or opened.`;
+    const result = await gateInTime(path, root2, host, deadline);
     return result && mentionProblem(host, path, result);
   });
   return results.filter((text) => Boolean(text));
@@ -2229,7 +2236,7 @@ async function onPromptTransformed(event, deadline) {
     if (typeof prompt !== "string") return stop("agntz could not read this prompt to check the files it mentions.");
     if (!prompt.includes("@")) return null;
     const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
-    const problems = await mentionProblems(HOST2, prompt, cwd, cwd, deadline);
+    const problems = await mentionProblems(HOST2, prompt, cwd, cwd, deadline, true);
     return problems.length ? stop(problems.join(" ")) : null;
   } catch (error) {
     return stop(`agntz could not check the files this prompt mentions (${describe(error)}).`);
@@ -2566,7 +2573,7 @@ var TOOLS = [
 ];
 function signedIn() {
   const credential = load();
-  if (!credential) throw new Error("This machine is not signed in to agntz. Run: agntz-scan login");
+  if (!credential) throw new Error("This machine is not signed in to agntz. Run: npx agntz-scan login");
   return credential;
 }
 async function callTool(name, args) {
@@ -2758,12 +2765,14 @@ async function init() {
   }
   let installed = 0;
   let failed = 0;
+  let claudeInstalled = false;
   if (claude && !atLeast(claude, MIN_CLAUDE)) {
     console.error(`Claude Code ${claude.join(".")} is older than ${MIN_CLAUDE.join(".")}: skipped. Run claude update, then agntz-scan init again.`);
     failed++;
   } else if (claude) {
     const install = spawnSync3("claude", ["plugin", "install", "agntz-scan", "--marketplace", MARKETPLACE], { stdio: "inherit" });
-    install.status === 0 ? installed++ : failed++;
+    claudeInstalled = install.status === 0;
+    claudeInstalled ? installed++ : failed++;
   }
   if (copilot && !atLeast(copilot, MIN_COPILOT)) {
     console.error(`Copilot CLI ${copilot.join(".")} is older than ${MIN_COPILOT.join(".")}: skipped. Update it, then agntz-scan init again.`);
@@ -2775,7 +2784,7 @@ async function init() {
   }
   if (!installed) return 1;
   if (!load()) {
-    if (!process.env.AGNTZ_SCAN_CLIENT && !claude) process.env.AGNTZ_SCAN_CLIENT = "GitHub Copilot";
+    if (!process.env.AGNTZ_SCAN_CLIENT && !claudeInstalled) process.env.AGNTZ_SCAN_CLIENT = "GitHub Copilot";
     await login([]);
   }
   const health = await doctor();

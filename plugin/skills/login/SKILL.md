@@ -1,6 +1,6 @@
 ---
 name: login
-description: Sign this machine in to agntz so files are scanned before Claude reads them. Use when agntz-scan says the machine is not signed in or its token was revoked or expired.
+description: Sign this machine in to agntz so files are scanned before the coding agent reads them. Use when agntz-scan says the machine is not signed in or its token was revoked or expired.
 disable-model-invocation: true
 ---
 
@@ -8,7 +8,7 @@ Run this command and show the user its output. It prints a code and a link, open
 waits until the user approves the code in the agntz app (up to 10 minutes):
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/dist/agntz-scan.mjs" login
+B="${CLAUDE_PLUGIN_ROOT:-$PLUGIN_ROOT}/dist/agntz-scan.mjs"; if [ -f "$B" ]; then node "$B" login; else npx -y agntz-scan login; fi
 ```
 
 Tell the user to check that the code in the browser matches the one printed, then click Approve.

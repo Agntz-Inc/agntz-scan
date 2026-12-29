@@ -86,8 +86,9 @@ function claudeVersion(): number[] | null {
 }
 
 /**
- * The Copilot CLI release the hooks were tested on: older ones may not read the Agent Plugins
- * layout (and would load the Claude hooks) or may let a crashed hook through.
+ * The newest Copilot CLI release on 2026-12-29, which the hooks are built and checked against:
+ * older ones may not read the Agent Plugins layout (and would load the Claude hooks), and before
+ * 1.0.57 a crashed preToolUse hook let the call through.
  */
 const MIN_COPILOT = [1, 0, 129]
 
@@ -156,12 +157,14 @@ async function init(): Promise<number> {
   }
   let installed = 0
   let failed = 0
+  let claudeInstalled = false
   if (claude && !atLeast(claude, MIN_CLAUDE)) {
     console.error(`Claude Code ${claude.join('.')} is older than ${MIN_CLAUDE.join('.')}: skipped. Run claude update, then agntz-scan init again.`)
     failed++
   } else if (claude) {
     const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
-    install.status === 0 ? installed++ : failed++
+    claudeInstalled = install.status === 0
+    claudeInstalled ? installed++ : failed++
   }
   if (copilot && !atLeast(copilot, MIN_COPILOT)) {
     console.error(`Copilot CLI ${copilot.join('.')} is older than ${MIN_COPILOT.join('.')}: skipped. Update it, then agntz-scan init again.`)
@@ -174,7 +177,8 @@ async function init(): Promise<number> {
   }
   if (!installed) return 1
   if (!load()) {
-    if (!process.env.AGNTZ_SCAN_CLIENT && !claude) process.env.AGNTZ_SCAN_CLIENT = 'GitHub Copilot'
+    // The token is named after the agent it serves; with both installed, Claude Code's name stays.
+    if (!process.env.AGNTZ_SCAN_CLIENT && !claudeInstalled) process.env.AGNTZ_SCAN_CLIENT = 'GitHub Copilot'
     await login([])
   }
   const health = await doctor()
