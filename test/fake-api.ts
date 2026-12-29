@@ -43,8 +43,13 @@ export class FakeApi {
   unauthorized = false
   /** Every authenticated request is answered with this error. */
   fail: { status: number; code: string } | null = null
-  /** Requests starting with `match` (`GET /scans/msr_1`) get a 200 whose body stalls or is not JSON. */
-  garble: { match: string; mode: 'stall' | 'invalid' } | null = null
+  /** Requests starting with `match` (`GET /scans/msr_1`) get an answer (200 unless `status`) whose body stalls or is not JSON. */
+  garble: { match: string; mode: 'stall' | 'invalid'; status?: number } | null = null
+  /** Milliseconds `cancel` waits before it answers. */
+  cancelDelayMs = 0
+  /** The released file's storage GET answers with this status. */
+  fileStatus: number | null = null
+  private waiters: Array<{ prefix: string; resolve: () => void }> = []
   /** Where `download` sends the client for the released file; default this server's `/files/`. */
   storage: string | null = null
   /** The presigned upload is refused with this status. */
@@ -88,6 +93,9 @@ export class FakeApi {
     this.storage = null
     this.uploadStatus = null
     this.cancelStatus = null
+    this.cancelDelayMs = 0
+    this.fileStatus = null
+    this.waiters = []
     this.scans = []
     this.tokenPolls = 0
     this.minted = false
@@ -105,6 +113,12 @@ export class FakeApi {
 
   count(prefix: string): number {
     return this.calls.filter((call) => call.startsWith(prefix)).length
+  }
+
+  /** Resolves once a request starting with `prefix` has arrived (at once if one already has). */
+  arrived(prefix: string): Promise<void> {
+    if (this.count(prefix)) return Promise.resolve()
+    return new Promise((resolve) => this.waiters.push({ prefix, resolve }))
   }
 
   private send(response: ServerResponse, status: number, body?: unknown, headers: Record<string, string> = {}): void {
@@ -173,7 +187,9 @@ export class FakeApi {
     const raw = Buffer.concat(chunks)
     const url = new URL(request.url ?? '/', 'http://x')
     const path = url.pathname.replace('/api/public/v1', '')
-    this.calls.push(`${request.method} ${path}`)
+    const call = `${request.method} ${path}`
+    this.calls.push(call)
+    for (const waiter of this.waiters.filter((item) => call.startsWith(item.prefix))) waiter.resolve()
 
     if (path === '/cli-auth' && request.method === 'POST') {
       return this.send(response, 201, {
@@ -212,6 +228,11 @@ export class FakeApi {
       }
       return this.send(response, 204)
     }
+    if (path.startsWith('/files/') && this.fileStatus) {
+      response.writeHead(this.fileStatus)
+      response.end()
+      return
+    }
     if (path.startsWith('/files/')) {
       // The released file: the cleaned copy when the scan recommends it, else the upload itself.
       const scan = this.scans.find((item) => item.id === path.slice('/files/'.length))
@@ -222,13 +243,14 @@ export class FakeApi {
     if (this.unauthorized || request.headers.authorization !== 'Bearer agntz_sk_test') return this.error(response, 401, 'unauthorized')
     if (this.fail) return this.error(response, this.fail.status, this.fail.code)
     if (this.garble && `${request.method} ${path}`.startsWith(this.garble.match)) {
+      const status = this.garble.status ?? 200
       if (this.garble.mode === 'invalid') {
-        response.writeHead(200, { 'content-type': 'application/json' })
+        response.writeHead(status, { 'content-type': 'application/json' })
         response.end('{"id": "msr_1", "status": <html>')
         return
       }
       // Headers and the start of the body, then nothing: the client is left reading.
-      response.writeHead(200, { 'content-type': 'application/json', 'content-length': '1000' })
+      response.writeHead(status, { 'content-type': 'application/json', 'content-length': '1000' })
       response.write('{"id": "msr_1",')
       return
     }
@@ -264,6 +286,7 @@ export class FakeApi {
       return this.send(response, 302, undefined, { location })
     }
     if (match[2] === '/cancel') {
+      if (this.cancelDelayMs) await new Promise((resolve) => setTimeout(resolve, this.cancelDelayMs))
       if (this.cancelStatus) return this.error(response, this.cancelStatus, 'internal_error')
       if (scan.status === 'awaiting_upload' || scan.status === 'queued' || scan.status === 'running') scan.status = 'canceled'
       return this.send(response, 200, this.view(scan))

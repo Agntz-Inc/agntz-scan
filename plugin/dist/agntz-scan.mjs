@@ -60,10 +60,10 @@ var UnreachableError = class extends Error {
 var DeadlineExceeded = class extends UnreachableError {
 };
 var TERMINAL = { succeeded: true, failed: true, canceled: true, expired: true };
-function timeout(cap, deadline) {
+function requestTimer(cap, deadline) {
   const left = deadline === void 0 ? cap : deadline - Date.now();
   if (left <= 0) throw new DeadlineExceeded("ran out of time before the scan API answered");
-  return { signal: AbortSignal.timeout(Math.min(cap, left)), byDeadline: left <= cap };
+  return { signal: AbortSignal.timeout(Math.min(cap, left)), byDeadline: deadline !== void 0 && left <= cap };
 }
 async function backoff(ms, deadline) {
   if (deadline !== void 0 && Date.now() + ms >= deadline) return false;
@@ -84,7 +84,7 @@ async function request(method, path, options) {
   const base = apiBase(options.base);
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const timer = timeout(2e4, options.deadline);
+    const timer = requestTimer(2e4, options.deadline);
     let response;
     try {
       response = await fetch(base + path, { method, headers, body, redirect: "manual", signal: timer.signal });
@@ -97,12 +97,12 @@ async function request(method, path, options) {
     if ((response.status === 429 || response.status >= 500) && attempt < attempts) {
       const retryAfter = Number(response.headers.get("retry-after"));
       const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1e3 : 500 * 2 ** (attempt - 1);
-      if (options.deadline !== void 0 && Date.now() + wait >= options.deadline) throw await apiError(response);
+      if (options.deadline !== void 0 && Date.now() + wait >= options.deadline) throw await apiError(response, timer);
       await response.body?.cancel();
       await sleep(wait);
       continue;
     }
-    if (response.status >= 400) throw await apiError(response);
+    if (response.status >= 400) throw await apiError(response, timer);
     return { response, timer };
   }
   throw new UnreachableError(`${base} could not be reached: ${describe(lastError)}`);
@@ -110,14 +110,17 @@ async function request(method, path, options) {
 async function call(method, path, options = {}) {
   return (await request(method, path, options)).response;
 }
-async function apiError(response) {
+async function apiError(response, timer) {
   const requestId = response.headers.get("x-request-id") ?? void 0;
+  let body;
   try {
-    const { error } = await response.json();
-    return new ApiError(response.status, error?.code ?? "http_error", error?.message ?? response.statusText, error?.request_id ?? requestId);
-  } catch {
+    body = await readBody(response, timer, async (r) => await r.json(), `the scan API's HTTP ${response.status} answer`);
+  } catch (error2) {
+    if (error2 instanceof DeadlineExceeded || error2 instanceof ApiError) throw error2;
     return new ApiError(response.status, "http_error", `HTTP ${response.status}`, requestId);
   }
+  const error = body?.error;
+  return new ApiError(response.status, error?.code ?? "http_error", error?.message ?? response.statusText, error?.request_id ?? requestId);
 }
 function describe(error) {
   if (error instanceof Error) {
@@ -146,7 +149,7 @@ async function upload(form, data, filename, contentType, deadline) {
   body.append("file", new Blob([data], { type: contentType }), filename);
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const timer = timeout(6e4, deadline);
+    const timer = requestTimer(6e4, deadline);
     try {
       const response = await fetch(form.url, { method: "POST", body, signal: timer.signal });
       await response.body?.cancel();
@@ -165,7 +168,7 @@ async function upload(form, data, filename, contentType, deadline) {
 async function fetchStored(url, deadline) {
   let lastError;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const timer = timeout(6e4, deadline);
+    const timer = requestTimer(6e4, deadline);
     try {
       const response = await fetch(url, { signal: timer.signal });
       if (response.ok) return new Uint8Array(await response.arrayBuffer());
@@ -724,6 +727,7 @@ async function engineOf(token, scanId, deadline) {
   return result.versions?.engine_version ?? null;
 }
 var wantsCopy = (scan2) => scan2.decision?.outcome === "allow" && scan2.decision.recommended_artifact === "sanitized";
+var tokenRejected = (error) => error instanceof ApiError && !(error instanceof StorageError) && error.status === 401;
 var releasesRecommended = (scan2) => scan2.decision?.outcome === "allow" && scan2.release?.allowed === true && scan2.decision.recommended_artifact !== "none" && scan2.release.artifact?.type === scan2.decision.recommended_artifact;
 async function fetchSanitized(token, dir, scan2, deadline, downloaded) {
   const name = basename2(scan2.release?.artifact?.filename || scan2.filename || "released");
@@ -766,7 +770,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         try {
           released = await downloadReleased(token, scan2.id, deadline);
         } catch (error) {
-          if (error instanceof ApiError && error.status === 401) throw error;
+          if (tokenRejected(error)) throw error;
           if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
           gone = true;
         }
@@ -778,6 +782,12 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       if (!gone && hit.sanitized_path && existsSync(hit.sanitized_path)) {
         prune(dir);
         return verdict(scan2, hit.sanitized_path, true, released);
+      }
+      if (!gone && released && wantsCopy(scan2)) {
+        const restored = await fetchSanitized(token, dir, scan2, deadline, released);
+        writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored }));
+        prune(dir);
+        return verdict(scan2, restored, true, released);
       }
     }
   }
@@ -839,7 +849,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       prune(dir);
       return verdict(scan2, sanitized, false, released);
     } catch (error) {
-      if (error instanceof ScanFailed || error instanceof ScanTimeout || error instanceof ApiError && error.status === 401) throw error;
+      if (error instanceof ScanFailed || error instanceof ScanTimeout || tokenRejected(error)) throw error;
       throw new ScanRequestFailed(ref.id, error);
     }
   }
@@ -2092,7 +2102,8 @@ async function handle(event) {
 
 // src/index.ts
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import { open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import { basename as basename5, extname as extname3 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
@@ -2156,6 +2167,9 @@ var UnsupportedTypeError = class extends AgntzScanError {
 };
 var ApiRequestError = class extends AgntzScanError {
   name = "ApiRequestError";
+  constructor(code, message, details) {
+    super(code, message, details);
+  }
 };
 var tooLarge = (filename, requestId) => new TooLargeError("payload_too_large", `${filename} is over the 25 MiB agntz scans; it was not scanned.`, { requestId, status: requestId ? 413 : void 0 });
 var unsupported = (filename, what, requestId) => new UnsupportedTypeError(
@@ -2213,29 +2227,36 @@ function typeOf2(data, filename, contentType) {
   return type;
 }
 var unreadable = (path, error) => new InputError(error.code ?? "unreadable", `${path} could not be read: ${error.message}`, { cause: error });
+var MAX_TIMER_MS = 2 ** 31 - 1;
 async function readPath(path, filename, deadline) {
+  const notAFile = () => new InputError("not_a_file", `${path} is not a regular file (a pipe, socket or device); pass its bytes instead`);
+  const info = await stat(path).catch((error) => {
+    throw unreadable(path, error);
+  });
+  if (info.isDirectory()) throw new InputError("EISDIR", `${path} is a directory, not a file`);
+  if (!info.isFile()) throw notAFile();
+  if (info.size > MAX_BYTES) throw tooLarge(filename);
   let abandoned = false;
   const reading = (async () => {
-    const handle2 = await open(path, "r").catch((error) => {
+    const handle2 = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error) => {
       throw unreadable(path, error);
     });
     try {
-      const info = await handle2.stat();
-      if (info.isDirectory()) throw new InputError("EISDIR", `${path} is a directory, not a file`);
-      if (info.isFile() && info.size > MAX_BYTES) throw tooLarge(filename);
-      const chunks = [];
+      const opened = await handle2.stat();
+      if (!opened.isFile()) throw notAFile();
+      if (opened.size > MAX_BYTES) throw tooLarge(filename);
+      const read = (buffer, offset, position) => handle2.read(buffer, offset, buffer.length - offset, position).catch((error) => {
+        throw unreadable(path, error);
+      });
+      const data = new Uint8Array(opened.size);
       let total = 0;
-      while (!abandoned) {
-        const chunk = new Uint8Array(info.isFile() ? Math.min(info.size + 1, MAX_BYTES + 1) : 64 * 1024);
-        const { bytesRead } = await handle2.read(chunk, 0, chunk.length, null).catch((error) => {
-          throw unreadable(path, error);
-        });
-        if (!bytesRead) return Buffer.concat(chunks, total);
+      while (total < data.length && !abandoned) {
+        const { bytesRead } = await read(data, total, total);
+        if (!bytesRead) break;
         total += bytesRead;
-        if (total > MAX_BYTES) throw tooLarge(filename);
-        chunks.push(chunk.subarray(0, bytesRead));
       }
-      return new Uint8Array();
+      if (!abandoned && (await read(new Uint8Array(1), 0, total)).bytesRead) throw new InputError("changed", `${path} grew while it was being read`);
+      return data.subarray(0, total);
     } finally {
       await handle2.close().catch(() => {
       });
@@ -2243,9 +2264,11 @@ async function readPath(path, filename, deadline) {
   })();
   reading.catch(() => {
   });
+  const left = deadline - Date.now();
+  if (left > MAX_TIMER_MS) return reading;
   let timer;
   const expired = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(timedOut(void 0)), Math.max(0, deadline - Date.now()));
+    timer = setTimeout(() => reject(timedOut(void 0)), Math.max(0, left));
   });
   try {
     return await Promise.race([reading, expired]);
@@ -2330,11 +2353,8 @@ async function scanFile2(input, options = {}) {
   } catch (error) {
     const failure2 = translate(error, scanId, filename);
     if (failure2 instanceof ScanTimeoutError && scanId) {
-      await call("POST", `/scans/${encodeURIComponent(scanId)}/cancel`, { token, base, attempts: 1, deadline: Date.now() + 5e3 }).then(
-        (response) => response.body?.cancel(),
-        () => {
-        }
-      );
+      void call("POST", `/scans/${encodeURIComponent(scanId)}/cancel`, { token, base, attempts: 1, deadline: Date.now() + 5e3 }).then((response) => response.body?.cancel()).catch(() => {
+      });
     }
     throw failure2;
   }

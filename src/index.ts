@@ -1,7 +1,8 @@
 // The library entry point (`import { scanned } from 'agntz-scan'`), for teams that build their own
 // agent: every file it is given is scanned, and only what the scan released comes back.
 import { createHash, randomUUID } from 'node:crypto'
-import { open } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, stat } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import { ApiError, call, DeadlineExceeded, downloadReleased, json, type Scan, StorageError, UnreachableError, upload } from './api.ts'
 import { apiBase } from './config.ts'
@@ -137,6 +138,11 @@ export class UnsupportedTypeError extends AgntzScanError {
 /** Any other error answer from the API or its storage; `code` and `status` are theirs. */
 export class ApiRequestError extends AgntzScanError {
   override name = 'ApiRequestError'
+  declare readonly status: number
+
+  constructor(code: string, message: string, details: ErrorDetails & { status: number }) {
+    super(code, message, details)
+  }
 }
 
 const tooLarge = (filename: string, requestId?: string) =>
@@ -219,42 +225,57 @@ function typeOf(data: Uint8Array, filename: string, contentType: string | undefi
 const unreadable = (path: string, error: unknown) =>
   new InputError((error as NodeJS.ErrnoException).code ?? 'unreadable', `${path} could not be read: ${(error as Error).message}`, { cause: error })
 
+/** The longest delay `setTimeout` honours; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1
+
 /**
- * Reads a path without blocking the event loop, stopping at 25 MiB and at the deadline: a pipe or a
- * slow disk cannot hold the call past `timeoutMs`.
+ * Reads a regular file into one buffer without blocking the event loop, under the deadline. Anything
+ * else (a pipe, socket, device or directory) is refused before it is opened, so no read can be left
+ * pending past the call.
  */
 async function readPath(path: string, filename: string, deadline: number): Promise<Uint8Array> {
+  const notAFile = () => new InputError('not_a_file', `${path} is not a regular file (a pipe, socket or device); pass its bytes instead`)
+  const info = await stat(path).catch((error: unknown) => {
+    throw unreadable(path, error)
+  })
+  if (info.isDirectory()) throw new InputError('EISDIR', `${path} is a directory, not a file`)
+  if (!info.isFile()) throw notAFile()
+  if (info.size > MAX_BYTES) throw tooLarge(filename)
   let abandoned = false
   const reading = (async () => {
-    const handle = await open(path, 'r').catch((error: unknown) => {
+    // Non-blocking, so a path swapped for a pipe since the stat cannot hold the open.
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error: unknown) => {
       throw unreadable(path, error)
     })
     try {
-      const info = await handle.stat()
-      if (info.isDirectory()) throw new InputError('EISDIR', `${path} is a directory, not a file`)
-      if (info.isFile() && info.size > MAX_BYTES) throw tooLarge(filename)
-      const chunks: Uint8Array[] = []
-      let total = 0
-      while (!abandoned) {
-        const chunk = new Uint8Array(info.isFile() ? Math.min(info.size + 1, MAX_BYTES + 1) : 64 * 1024)
-        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null).catch((error: unknown) => {
+      const opened = await handle.stat()
+      if (!opened.isFile()) throw notAFile()
+      if (opened.size > MAX_BYTES) throw tooLarge(filename)
+      const read = (buffer: Uint8Array, offset: number, position: number) =>
+        handle.read(buffer, offset, buffer.length - offset, position).catch((error: unknown) => {
           throw unreadable(path, error)
         })
-        if (!bytesRead) return Buffer.concat(chunks, total)
+      const data = new Uint8Array(opened.size)
+      let total = 0
+      while (total < data.length && !abandoned) {
+        const { bytesRead } = await read(data, total, total)
+        if (!bytesRead) break
         total += bytesRead
-        if (total > MAX_BYTES) throw tooLarge(filename)
-        chunks.push(chunk.subarray(0, bytesRead))
       }
-      return new Uint8Array()
+      // One byte past what the stat promised means the file grew while it was read.
+      if (!abandoned && (await read(new Uint8Array(1), 0, total)).bytesRead) throw new InputError('changed', `${path} grew while it was being read`)
+      return data.subarray(0, total)
     } finally {
       await handle.close().catch(() => {})
     }
   })()
   // Abandoned at the deadline; its own failure later must not surface as an unhandled rejection.
   reading.catch(() => {})
+  const left = deadline - Date.now()
+  if (left > MAX_TIMER_MS) return reading
   let timer: NodeJS.Timeout | undefined
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(timedOut(undefined)), Math.max(0, deadline - Date.now()))
+    timer = setTimeout(() => reject(timedOut(undefined)), Math.max(0, left))
   })
   try {
     return await Promise.race([reading, expired])
@@ -347,13 +368,12 @@ export async function scanFile(input: string | Uint8Array, options: ScanOptions 
     }
   } catch (error) {
     const failure = translate(error, scanId, filename)
-    // A scan given up on is canceled, so it is not finished (and charged) for nobody. Best effort:
-    // the timeout is what the caller hears, whatever the cancel answers.
+    // A scan given up on is asked to cancel, so it is not finished (and charged) for nobody. Best
+    // effort and not waited for: the caller hears the timeout now, whatever the cancel answers.
     if (failure instanceof ScanTimeoutError && scanId) {
-      await call('POST', `/scans/${encodeURIComponent(scanId)}/cancel`, { token, base, attempts: 1, deadline: Date.now() + 5_000 }).then(
-        (response) => response.body?.cancel(),
-        () => {},
-      )
+      void call('POST', `/scans/${encodeURIComponent(scanId)}/cancel`, { token, base, attempts: 1, deadline: Date.now() + 5_000 })
+        .then((response) => response.body?.cancel())
+        .catch(() => {})
     }
     throw failure
   }

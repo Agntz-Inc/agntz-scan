@@ -138,7 +138,8 @@ and also returns the decision, the release and the released file's type and name
 comes back as a PNG). Every file given to either is scanned; the coding-agent rules above (source
 code and tracked project files are never sent) do not apply. Nothing is cached on disk.
 `timeoutMs` (default 5 minutes) bounds the whole call, from reading the file to downloading what
-was released; a scan given up on before it finishes is canceled, so it is not charged.
+was released. When it runs out, the call rejects at once and asks the API to cancel the scan, best
+effort and without waiting for the answer; a scan that finishes anyway is charged like any other.
 
 Everything else rejects with an `AgntzScanError`, one subclass per case:
 
@@ -147,7 +148,7 @@ Everything else rejects with an `AgntzScanError`, one subclass per case:
 | `NotAllowedError` | the decision is `review`, `block` or `indeterminate` (`outcome`, `reasons`), or nothing was released |
 | `ScanFailedError` | the scan failed or was canceled; `code` names the cause |
 | `ScanTimeoutError` | the call took longer than `timeoutMs`, reading the input included |
-| `InputError` | the path cannot be read: missing, a directory, no permission (`code` is Node's, such as `ENOENT`) |
+| `InputError` | the path cannot be read: missing, a directory, no permission (`code` is Node's, such as `ENOENT`), or not a regular file (a pipe, socket or device: `not_a_file`; pass its bytes instead) |
 | `UnreachableApiError` | the API or its storage could not be reached after retries |
 | `MissingTokenError`, `UnauthorizedError`, `ForbiddenError` | no token, or a token that is revoked, expired or lacks `scans:read`/`scans:write` |
 | `RateLimitedError` | the token is over its per-minute limit |

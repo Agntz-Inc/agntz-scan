@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { ApiError, downloadReleased, json, type Scan, TERMINAL, upload } from './api.ts'
+import { ApiError, downloadReleased, json, type Scan, StorageError, TERMINAL, upload } from './api.ts'
 import { account, cacheDir, configDir } from './config.ts'
 import type { Credential } from './credentials.ts'
 import { MAX_BYTES } from './scope.ts'
@@ -182,6 +182,9 @@ async function engineOf(token: string, scanId: string, deadline: number): Promis
 
 const wantsCopy = (scan: Scan) => scan.decision?.outcome === 'allow' && scan.decision.recommended_artifact === 'sanitized'
 
+/** The API refused the token; a storage 401 is about a signed link, not the token, and keeps the scan id. */
+const tokenRejected = (error: unknown) => error instanceof ApiError && !(error instanceof StorageError) && error.status === 401
+
 /** The scan allowed the file and released what its decision recommends: the only bytes to hand on. */
 const releasesRecommended = (scan: Scan) =>
   scan.decision?.outcome === 'allow' &&
@@ -250,7 +253,7 @@ export async function scanFile(credential: Credential, path: string, contentType
         try {
           released = await downloadReleased(token, scan.id, deadline)
         } catch (error) {
-          if (error instanceof ApiError && error.status === 401) throw error
+          if (tokenRejected(error)) throw error
           // The release is kept 24 h: an older cached decision is scanned anew, under a fresh key.
           if (!(error instanceof ApiError && error.code === 'file_expired')) throw new ScanRequestFailed(scan.id, error)
           gone = true
@@ -263,6 +266,13 @@ export async function scanFile(credential: Credential, path: string, contentType
       if (!gone && hit.sanitized_path && existsSync(hit.sanitized_path)) {
         prune(dir)
         return verdict(scan, hit.sanitized_path, true, released)
+      }
+      // The local copy is gone but its bytes were just downloaded: put it back from them.
+      if (!gone && released && wantsCopy(scan)) {
+        const restored = await fetchSanitized(token, dir, scan, deadline, released)
+        writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored }))
+        prune(dir)
+        return verdict(scan, restored, true, released)
       }
     }
   }
@@ -334,7 +344,7 @@ export async function scanFile(credential: Credential, path: string, contentType
       prune(dir)
       return verdict(scan, sanitized, false, released)
     } catch (error) {
-      if (error instanceof ScanFailed || error instanceof ScanTimeout || (error instanceof ApiError && error.status === 401)) throw error
+      if (error instanceof ScanFailed || error instanceof ScanTimeout || tokenRejected(error)) throw error
       throw new ScanRequestFailed(ref.id, error)
     }
   }

@@ -56,11 +56,14 @@ type Options = {
 /** A request's abort signal, and whether it is the deadline (not the request's own cap) that ends it. */
 type Timer = { signal: AbortSignal; byDeadline: boolean }
 
-/** How long a request may take: its own cap, or what is left before the deadline. */
-function timeout(cap: number, deadline: number | undefined): Timer {
+/**
+ * How long a request may take: its own cap, or what is left before the deadline. Without a deadline
+ * only the cap ends it, and a request the cap ends is retried.
+ */
+export function requestTimer(cap: number, deadline: number | undefined): Timer {
   const left = deadline === undefined ? cap : deadline - Date.now()
   if (left <= 0) throw new DeadlineExceeded('ran out of time before the scan API answered')
-  return { signal: AbortSignal.timeout(Math.min(cap, left)), byDeadline: left <= cap }
+  return { signal: AbortSignal.timeout(Math.min(cap, left)), byDeadline: deadline !== undefined && left <= cap }
 }
 
 /** Waits before a retry, or reports false when the deadline would pass first. */
@@ -85,7 +88,7 @@ async function request(method: string, path: string, options: Options): Promise<
   const base = apiBase(options.base)
   let lastError: unknown
   for (let attempt = 1; attempt <= attempts; attempt++) {
-    const timer = timeout(20_000, options.deadline)
+    const timer = requestTimer(20_000, options.deadline)
     let response: Response
     try {
       response = await fetch(base + path, { method, headers, body, redirect: 'manual', signal: timer.signal })
@@ -99,12 +102,12 @@ async function request(method: string, path: string, options: Options): Promise<
       const retryAfter = Number(response.headers.get('retry-after'))
       const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** (attempt - 1)
       // A wait the deadline cannot cover ends here, with the server's own answer.
-      if (options.deadline !== undefined && Date.now() + wait >= options.deadline) throw await apiError(response)
+      if (options.deadline !== undefined && Date.now() + wait >= options.deadline) throw await apiError(response, timer)
       await response.body?.cancel()
       await sleep(wait)
       continue
     }
-    if (response.status >= 400) throw await apiError(response)
+    if (response.status >= 400) throw await apiError(response, timer)
     return { response, timer }
   }
   throw new UnreachableError(`${base} could not be reached: ${describe(lastError)}`)
@@ -114,14 +117,23 @@ export async function call(method: string, path: string, options: Options = {}):
   return (await request(method, path, options)).response
 }
 
-async function apiError(response: Response): Promise<ApiError> {
+/**
+ * The error an error answer carries, read under the request's timer like any other body: a stall
+ * past the deadline is DeadlineExceeded and a body that is not JSON is `invalid_response`, both
+ * thrown; a body cut off midway still yields the status.
+ */
+async function apiError(response: Response, timer: Timer): Promise<ApiError> {
   const requestId = response.headers.get('x-request-id') ?? undefined
+  type Envelope = { error?: { code?: string; message?: string; request_id?: string } } | null
+  let body: Envelope
   try {
-    const { error } = (await response.json()) as { error?: { code?: string; message?: string; request_id?: string } }
-    return new ApiError(response.status, error?.code ?? 'http_error', error?.message ?? response.statusText, error?.request_id ?? requestId)
-  } catch {
+    body = await readBody(response, timer, async (r) => (await r.json()) as Envelope, `the scan API's HTTP ${response.status} answer`)
+  } catch (error) {
+    if (error instanceof DeadlineExceeded || error instanceof ApiError) throw error
     return new ApiError(response.status, 'http_error', `HTTP ${response.status}`, requestId)
   }
+  const error = body?.error
+  return new ApiError(response.status, error?.code ?? 'http_error', error?.message ?? response.statusText, error?.request_id ?? requestId)
 }
 
 export function describe(error: unknown): string {
@@ -156,7 +168,7 @@ export async function upload(form: Upload, data: Uint8Array, filename: string, c
   body.append('file', new Blob([data], { type: contentType }), filename)
   let lastError: unknown
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const timer = timeout(60_000, deadline)
+    const timer = requestTimer(60_000, deadline)
     try {
       const response = await fetch(form.url, { method: 'POST', body, signal: timer.signal })
       await response.body?.cancel()
@@ -178,7 +190,7 @@ export async function upload(form: Upload, data: Uint8Array, filename: string, c
 async function fetchStored(url: URL, deadline: number | undefined): Promise<Uint8Array> {
   let lastError: unknown
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const timer = timeout(60_000, deadline)
+    const timer = requestTimer(60_000, deadline)
     try {
       const response = await fetch(url, { signal: timer.signal })
       if (response.ok) return new Uint8Array(await response.arrayBuffer())

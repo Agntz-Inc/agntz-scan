@@ -22,6 +22,7 @@ import {
   UnreachableApiError,
   UnsupportedTypeError,
 } from '../src/index.ts'
+import { requestTimer } from '../src/api.ts'
 import { FakeApi, isolate, sha256 } from './fake-api.ts'
 
 let api: FakeApi
@@ -125,14 +126,14 @@ describe('scanned()', () => {
       return true
     })
     // Given up on, the scan is canceled so nobody is charged for it.
-    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+    await api.arrived('POST /scans/msr_1/cancel')
   })
 
   test('a failed cancel does not replace the timeout', async () => {
     api.scripts.default = { polls: 1000 }
     api.cancelStatus = 500
     await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 1_000 }), ScanTimeoutError)
-    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+    await api.arrived('POST /scans/msr_1/cancel')
   })
 
   test('a poll answer that is not JSON rejects as an API error naming the scan', async () => {
@@ -149,7 +150,7 @@ describe('scanned()', () => {
     const started = Date.now()
     await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 1_000 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === 'msr_1')
     assert.ok(Date.now() - started < 4_000)
-    assert.equal(api.count('POST /scans/msr_1/cancel'), 1)
+    await api.arrived('POST /scans/msr_1/cancel')
   })
 
   test('an upload the storage refuses rejects with its status, without retrying', async () => {
@@ -220,24 +221,56 @@ describe('scanned()', () => {
     assert.deepEqual(api.calls, [])
   })
 
-  test('a pipe is read without blocking, and one that stalls is given up at the deadline', async () => {
+  test('a pipe or a device is refused before it is opened, so no read is left pending', async () => {
     const fifo = join(dir, 'pipe')
     execFileSync('mkfifo', [fifo])
-    const writer = spawn('sh', ['-c', 'printf "piped text" > "$0"', fifo])
-    const written = new Promise((done) => writer.on('close', done))
-    assert.equal(text(await scanned(fifo, { filename: 'piped.txt' })), 'piped text')
-    await written
+    // No writer: opening the pipe would block, so only refusing it first returns at all.
+    await assert.rejects(scanned(fifo, { filename: 'piped.txt' }), (error: unknown) => error instanceof InputError && error.code === 'not_a_file')
+    await assert.rejects(scanned('/dev/null', { filename: 'null.txt' }), (error: unknown) => error instanceof InputError && error.code === 'not_a_file')
+    assert.deepEqual(api.calls, [])
+  })
 
-    // A writer that opens the pipe, writes a little and then holds it open.
-    const stalled = spawn('sh', ['-c', 'exec 3>"$0"; printf x >&3; exec sleep 30', fifo])
-    try {
-      const started = Date.now()
-      await assert.rejects(scanned(fifo, { filename: 'slow.txt', timeoutMs: 500 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === undefined)
-      assert.ok(Date.now() - started < 2_000)
-      assert.equal(api.count('POST /scans/presign'), 1)
-    } finally {
-      stalled.kill()
-    }
+  test('a timeout too long for a timer (Infinity, 30 days) does not end the call at once', async () => {
+    assert.equal(text(await scanned(file('a.txt', 'x'), { timeoutMs: Number.POSITIVE_INFINITY })), 'x')
+    assert.equal(text(await scanned(file('b.txt', 'y'), { timeoutMs: 30 * 24 * 3600 * 1000 })), 'y')
+  })
+
+  test('a request without a deadline is never ended "by the deadline", so a stalled attempt is retried', () => {
+    assert.equal(requestTimer(20_000, undefined).byDeadline, false)
+    assert.equal(requestTimer(20_000, Date.now() + 60_000).byDeadline, false)
+    assert.equal(requestTimer(20_000, Date.now() + 5_000).byDeadline, true)
+  })
+
+  test('the timeout is reported without waiting for the cancel, which still arrives', async () => {
+    api.scripts.default = { polls: 1000 }
+    api.cancelDelayMs = 400
+    const started = Date.now()
+    await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 220 }), ScanTimeoutError)
+    assert.ok(Date.now() - started < 220 + 150, `took ${Date.now() - started} ms`)
+    await api.arrived('POST /scans/msr_1/cancel')
+  })
+
+  test('an error answer whose body stalls rejects at the deadline as a timeout naming the scan, and cancels it', async () => {
+    api.garble = { match: 'GET /scans/msr_1', mode: 'stall', status: 400 }
+    await assert.rejects(scanned(file('a.txt', 'x'), { timeoutMs: 800 }), (error: unknown) => error instanceof ScanTimeoutError && error.scanId === 'msr_1')
+    await api.arrived('POST /scans/msr_1/cancel')
+  })
+
+  test('an error answer that is not JSON is invalid_response; a proper envelope keeps its code and message', async () => {
+    api.garble = { match: 'GET /scans/msr_1', mode: 'invalid', status: 400 }
+    await assert.rejects(scanned(file('a.txt', 'x')), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError)
+      assert.deepEqual([error.code, error.status, error.scanId], ['invalid_response', 400, 'msr_1'])
+      return true
+    })
+    api.garble = null
+    api.fail = { status: 422, code: 'invalid_request' }
+    await assert.rejects(scanned(file('a.txt', 'x')), (error: unknown) => {
+      assert.ok(error instanceof ApiRequestError)
+      assert.deepEqual([error.code, error.status], ['invalid_request', 422])
+      assert.match(error.message, /invalid_request/)
+      return true
+    })
   })
 
   test('an unreachable API rejects as unreachable', async () => {
@@ -377,6 +410,25 @@ describe('agntz-scan scan with AGNTZ_API_TOKEN', () => {
     assert.equal(JSON.parse(second.stdout).cached, true)
     assert.equal(readFileSync(out, 'utf8'), 'SERVED NOW')
     assert.equal(api.count('GET /scans/msr_1/download'), 2)
+    assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
+  test('signed in, a cached copy deleted since is put back from the downloaded bytes, without a rescan', async () => {
+    signIn()
+    api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+    const input = file('in.pdf', '%PDF-1.7')
+    const out = join(dir, 'out.pdf')
+    assert.equal((await run([input, '--out', out])).code, 0)
+    const copies = (readdirSync(join(home, 'cache'), { recursive: true }) as string[]).filter((path) => path.endsWith(join('released', 'msr_1')))
+    assert.equal(copies.length, 1)
+    rmSync(join(home, 'cache', copies[0] ?? ''), { recursive: true })
+    const second = await run([input, '--out', out])
+    assert.equal(second.code, 0)
+    assert.equal(readFileSync(out, 'utf8'), 'CLEAN COPY')
+    assert.equal(readFileSync(JSON.parse(second.stdout).sanitizedPath, 'utf8'), 'CLEAN COPY')
+    // One /download and one storage GET per run; the second run neither rescans nor fetches twice.
+    assert.equal(api.count('GET /scans/msr_1/download'), 2)
+    assert.equal(api.count('GET /files/msr_1'), 2)
     assert.equal(api.count('POST /scans/presign'), 1)
   })
 
