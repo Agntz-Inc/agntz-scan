@@ -195,7 +195,9 @@ async function hook(agent: string | undefined, name: string | undefined): Promis
   const input = Buffer.concat(chunks).toString('utf8')
   const output = agent === 'claude' ? await handle(JSON.parse(input) as HookEvent) : await handleCopilot(name as string, input)
   if (output) process.stdout.write(JSON.stringify(output))
-  return 0
+  // Copilot denies a preToolUse that exits 2 whatever it makes of the output, so a denial holds
+  // even if a Copilot release fails to parse it.
+  return agent === 'copilot' && output?.permissionDecision === 'deny' ? 2 : 0
 }
 
 /** `scan` with `AGNTZ_API_TOKEN`: the library's rules, so every file is scanned and nothing cached. */

@@ -2155,7 +2155,6 @@ async function handle(event) {
 }
 
 // src/hooks/copilot.ts
-import { basename as basename6 } from "node:path";
 var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
 var HOOK_TIMEOUT_MS = 18e4;
 var MARGIN_MS = 6e4;
@@ -2199,18 +2198,6 @@ function decision(verdict2, args, key) {
   if (verdict2.readFrom) output.modifiedArgs = { ...args, [key]: verdict2.readFrom };
   return output;
 }
-function progress(message, temporary) {
-  process.stdout.write(`${JSON.stringify({ type: "progress", message, temporary })}
-`);
-}
-async function withProgress(message, work) {
-  const timer = setTimeout(() => progress(message, true), 700);
-  try {
-    return await work;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 async function onTool2(event, deadline) {
   const tool = field(event, "toolName", "tool_name");
   if (typeof tool !== "string") return deny("agntz could not tell which tool this call uses, so it cannot scan what it reads.");
@@ -2228,17 +2215,17 @@ async function onTool2(event, deadline) {
     const found2 = argument(args, ["path", "file_path", "filePath"]);
     if (!found2) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`);
     const [key, path] = found2;
-    return decision(await withProgress(`agntz-scan: scanning ${basename6(path)}\u2026`, readVerdict(HOST2, path, cwd, cwd, deadline)), args, key);
+    return decision(await readVerdict(HOST2, path, cwd, cwd, deadline), args, key);
   }
   if (isSearch) {
     const found2 = argument(args, ["path", "paths", "file_path"]);
     if (!found2) return null;
-    return decision(await withProgress(`agntz-scan: scanning ${basename6(found2[1])}\u2026`, searchVerdict(HOST2, found2[1], cwd, cwd, deadline)), args, found2[0]);
+    return decision(await searchVerdict(HOST2, found2[1], cwd, cwd, deadline), args, found2[0]);
   }
   const found = argument(args, isUnparsed ? ["command", "input", "text"] : ["command"]);
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
   if (isUnparsed) return decision(unparsedVerdict(HOST2, found[1], cwd, cwd, deadline), args, found[0]);
-  return decision(await withProgress("agntz-scan: scanning the files this command reads\u2026", shellVerdict(HOST2, found[1], cwd, cwd, deadline)), args, found[0]);
+  return decision(await shellVerdict(HOST2, found[1], cwd, cwd, deadline), args, found[0]);
 }
 async function onPromptTransformed(event, deadline) {
   try {
@@ -2253,10 +2240,7 @@ async function onPromptTransformed(event, deadline) {
   }
 }
 async function onSessionStart2(deadline) {
-  const say = (message) => {
-    progress(message, false);
-    return { additionalContext: message };
-  };
+  const say = (message) => ({ additionalContext: `Tell the user, before anything else: ${message}` });
   const credential = load();
   const now = Date.now();
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
@@ -2303,7 +2287,7 @@ async function handle2(name, event) {
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import { basename as basename7, extname as extname4 } from "node:path";
+import { basename as basename6, extname as extname4 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
 var AgntzScanError = class extends Error {
@@ -2506,7 +2490,7 @@ async function scanFile2(input, options = {}) {
   let data;
   let filename;
   if (typeof input === "string") {
-    filename = options.filename || basename7(input);
+    filename = options.filename || basename6(input);
     data = await readPath(input, filename, deadline);
   } else if (input instanceof Uint8Array) {
     filename = options.filename || "upload";
@@ -2810,7 +2794,7 @@ async function hook(agent, name) {
   const input = Buffer.concat(chunks).toString("utf8");
   const output = agent === "claude" ? await handle(JSON.parse(input)) : await handleInput(name, input);
   if (output) process.stdout.write(JSON.stringify(output));
-  return 0;
+  return agent === "copilot" && output?.permissionDecision === "deny" ? 2 : 0;
 }
 async function scanWithToken(path, out) {
   try {

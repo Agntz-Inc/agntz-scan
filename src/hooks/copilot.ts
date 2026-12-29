@@ -4,7 +4,11 @@
 // a crash or a non-zero exit denies a preToolUse; a host timeout lets it through (accepted, D-14),
 // so our own deadline answers first. A crash in a prompt hook is skipped by Copilot, so the prompt
 // hook catches its own errors and stops the prompt instead.
-import { basename } from 'node:path'
+//
+// No progress lines. The docs say `{"type":"progress",…}` lines are stripped before the decision is
+// parsed, but Copilot CLI 1.0.129 drops the whole output when one is present and goes on as if the
+// hook said nothing: a deny or a redirect after a progress line let the original file through
+// (observed live, 2026-12-30). The hook writes exactly one JSON object.
 import { describe } from '../api.ts'
 import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
@@ -83,21 +87,6 @@ function decision(verdict: Verdict, args: Record<string, unknown>, key: string):
   return output
 }
 
-/** A status line in Copilot's timeline; Copilot takes it out of the output before parsing it. */
-function progress(message: string, temporary: boolean): void {
-  process.stdout.write(`${JSON.stringify({ type: 'progress', message, temporary })}\n`)
-}
-
-/** Shows `message` if `work` takes longer than a moment, so a 3–9 s scan does not look like a hang. */
-async function withProgress<T>(message: string, work: Promise<T>): Promise<T> {
-  const timer = setTimeout(() => progress(message, true), 700)
-  try {
-    return await work
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
   const tool = field(event, 'toolName', 'tool_name')
   // Our hooks file sends only the tools we gate: an event that does not say which tool is malformed.
@@ -118,7 +107,7 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
     const found = argument(args, ['path', 'file_path', 'filePath'])
     if (!found) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`)
     const [key, path] = found
-    return decision(await withProgress(`agntz-scan: scanning ${basename(path)}…`, readVerdict(HOST, path, cwd, cwd, deadline)), args, key)
+    return decision(await readVerdict(HOST, path, cwd, cwd, deadline), args, key)
   }
   if (isSearch) {
     // A search over a directory or the whole project names no single file; the shell net and the
@@ -126,12 +115,12 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
     // Copilot CLI's `rg` names its target `paths` (one string), observed live on 1.0.129.
     const found = argument(args, ['path', 'paths', 'file_path'])
     if (!found) return null
-    return decision(await withProgress(`agntz-scan: scanning ${basename(found[1])}…`, searchVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
+    return decision(await searchVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0])
   }
   const found = argument(args, isUnparsed ? ['command', 'input', 'text'] : ['command'])
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`)
   if (isUnparsed) return decision(unparsedVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0])
-  return decision(await withProgress('agntz-scan: scanning the files this command reads…', shellVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
+  return decision(await shellVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0])
 }
 
 /**
@@ -153,10 +142,9 @@ async function onPromptTransformed(event: CopilotEvent, deadline: number): Promi
 }
 
 async function onSessionStart(deadline: number): Promise<Output> {
-  const say = (message: string): Output => {
-    progress(message, false)
-    return { additionalContext: message }
-  }
+  // Copilot reads only `additionalContext` from sessionStart, and it reaches the model, not the
+  // screen: the model is asked to pass it on.
+  const say = (message: string): Output => ({ additionalContext: `Tell the user, before anything else: ${message}` })
   const credential = load()
   const now = Date.now()
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {

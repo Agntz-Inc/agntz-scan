@@ -55,7 +55,13 @@ and Claude Code its own. What differs from Claude Code:
 - PowerShell commands, and input typed into a shell Copilot keeps running, are not parsed: any
   PDF, image, archive or outside text file they name is refused, and Copilot is told to read it
   with `view`, which scans first.
-- To sign in again, run `npx agntz-scan login`; `npx agntz-scan doctor` checks the setup.
+- To sign in again, run `npx agntz-scan login`; `npx agntz-scan doctor` checks the setup. At the
+  start of a session that is not signed in, the sign-in code goes to Copilot with a request to
+  pass it on, since Copilot shows nothing a session hook prints; a read it refuses names the fix.
+- A scan shows no status line: Copilot drops a hook's answer when one is printed, so the read
+  waits the few seconds of the scan without a message.
+- Copilot reads a PDF as raw bytes. A cleaned PDF is rebuilt from its page images, so its copy
+  carries no text, and Copilot reports it as too large to read at once.
 - `review` and `indeterminate` ask you in an interactive session; in autopilot, `-p` and the cloud
   agent, Copilot cannot ask and refuses the read.
 - Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
