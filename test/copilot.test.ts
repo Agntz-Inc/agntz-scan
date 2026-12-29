@@ -124,6 +124,11 @@ describe('Copilot preToolUse', () => {
     const run = (command: string) => handle('preToolUse', { cwd: project, toolName: 'powershell', toolArgs: { command } })
     assert.equal(decision(await run(`Get-Content "${join(outside, 'out dir', 'n.md')}"`)).permissionDecision, 'deny')
     assert.equal(decision(await run('gc report.pdf.')).permissionDecision, 'deny')
+    // A quoted string that holds code is still searched word by word.
+    assert.equal(decision(await run('Write-Output "$(Get-Content .\\a.pdf)"')).permissionDecision, 'deny')
+    assert.equal(decision(await run('pwsh -c "gc a.pdf; echo hi"')).permissionDecision, 'deny')
+    const typed = await handle('preToolUse', { cwd: project, toolName: 'write_bash', toolArgs: { input: `exec("print(open('a.pdf','rb').read())")` } })
+    assert.equal(decision(typed).permissionDecision, 'deny')
     // A text file that is not there yet cannot be shown to be out of scope.
     assert.equal(decision(await run('Get-Content later.md')).permissionDecision, 'deny')
   })

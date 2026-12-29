@@ -124,7 +124,7 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
   }
   const found = argument(args, isUnparsed ? ['command', 'input', 'text'] : ['command'])
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`)
-  if (isUnparsed) return decision(unparsedVerdict(HOST, found[1], cwd, cwd), args, found[0])
+  if (isUnparsed) return decision(unparsedVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0])
   return decision(await withProgress('agntz-scan: scanning the files this command reads…', shellVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
 }
 

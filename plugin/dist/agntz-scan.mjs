@@ -1925,15 +1925,16 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
   if (denies.length) return { decision: "deny", reason: [...denies, ...asks].join(" ") };
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
 }
-function unparsedVerdict(host, code, cwd, root2) {
+function unparsedVerdict(host, code, cwd, root2, deadline) {
+  const words = new Set(code.split(/[\s"'`()[\]{},;|&<>=+]+/));
+  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'/g)) words.add(match[1] ?? match[2] ?? "");
   const refused = /* @__PURE__ */ new Set();
-  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'|[^\s"'`()[\]{},;|&<>=+]+/g)) {
-    const word = match[1] ?? match[2] ?? match[0];
+  for (const word of words) {
     const name = word.replace(/\\/g, "/").replace(/[.\s]+$/, "");
     if (!IN_SCOPE_EXTENSION.test(name)) continue;
     const text = typeForExtension(extname2(name).toLowerCase())?.startsWith("text/");
     const path = resolve3(cwd, home(name));
-    if (!text || name.includes("$") || !exists(path) || scope(path, root2)) refused.add(word);
+    if (!text || name.includes("$") || Date.now() >= deadline || !exists(path) || scope(path, root2)) refused.add(word);
   }
   if (!refused.size) return null;
   return {
@@ -1964,9 +1965,11 @@ function mentionProblem(host, name, result) {
 }
 async function mentionProblems(host, prompt, cwd, root2, deadline, strict = false) {
   const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    if (strict && IN_SCOPE_EXTENSION.test(path) && !exists(path)) return `agntz could not check ${path}: it could not be found or opened.`;
     const result = await gateInTime(path, root2, host, deadline);
-    return result && mentionProblem(host, path, result);
+    if (result) return mentionProblem(host, path, result);
+    const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
+    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`;
+    return null;
   });
   return results.filter((text) => Boolean(text));
 }
@@ -2227,7 +2230,7 @@ async function onTool2(event, deadline) {
   }
   const found = argument(args, isUnparsed ? ["command", "input", "text"] : ["command"]);
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
-  if (isUnparsed) return decision(unparsedVerdict(HOST2, found[1], cwd, cwd), args, found[0]);
+  if (isUnparsed) return decision(unparsedVerdict(HOST2, found[1], cwd, cwd, deadline), args, found[0]);
   return decision(await withProgress("agntz-scan: scanning the files this command reads\u2026", shellVerdict(HOST2, found[1], cwd, cwd, deadline)), args, found[0]);
 }
 async function onPromptTransformed(event, deadline) {

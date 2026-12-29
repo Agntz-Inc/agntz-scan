@@ -101,20 +101,23 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
 /**
  * Code the shell net does not parse: PowerShell, and input typed into a running shell or REPL.
  * Every file of a type we scan that it names is refused, not scanned, and the agent is sent to its
- * read tool. A quoted string is one name; backslashes count as separators; trailing dots and
- * spaces, which Windows drops, are ignored. A document, image or archive is refused whether or not
- * it exists yet (the code may create it). Markdown and text pass only when the file exists and a
- * read would not scan it (tracked project work).
+ * read tool. Names are the words between separators, quotes included, and also each quoted string
+ * whole (a path with spaces); a quoted string that holds code is still searched word by word.
+ * Backslashes count as separators; trailing dots and spaces, which Windows drops, are ignored. A
+ * document, image or archive is refused whether or not it exists yet (the code may create it).
+ * Markdown and text pass only when the file exists and a read would not scan it (tracked project
+ * work). Past the deadline every remaining text name is refused without a lookup.
  */
-export function unparsedVerdict(host: Host, code: string, cwd: string, root: string): Verdict {
+export function unparsedVerdict(host: Host, code: string, cwd: string, root: string, deadline: number): Verdict {
+  const words = new Set(code.split(/[\s"'`()[\]{},;|&<>=+]+/))
+  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'/g)) words.add(match[1] ?? match[2] ?? '')
   const refused = new Set<string>()
-  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'|[^\s"'`()[\]{},;|&<>=+]+/g)) {
-    const word = match[1] ?? match[2] ?? match[0]
+  for (const word of words) {
     const name = word.replace(/\\/g, '/').replace(/[.\s]+$/, '')
     if (!IN_SCOPE_EXTENSION.test(name)) continue
     const text = typeForExtension(extname(name).toLowerCase())?.startsWith('text/')
     const path = resolve(cwd, home(name))
-    if (!text || name.includes('$') || !exists(path) || scope(path, root)) refused.add(word)
+    if (!text || name.includes('$') || Date.now() >= deadline || !exists(path) || scope(path, root)) refused.add(word)
   }
   if (!refused.size) return null
   return {
@@ -156,9 +159,13 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
  */
 export async function mentionProblems(host: Host, prompt: string, cwd: string, root: string, deadline: number, strict = false): Promise<string[]> {
   const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    if (strict && IN_SCOPE_EXTENSION.test(path) && !exists(path)) return `agntz could not check ${path}: it could not be found or opened.`
     const result = await gateInTime(path, root, host, deadline)
-    return result && mentionProblem(host, path, result)
+    if (result) return mentionProblem(host, path, result)
+    // Nothing to scan. A document, image or archive always is in scope when it can be opened, so
+    // here it could not be; text is out of scope when tracked, so it must at least still exist.
+    const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname(path).toLowerCase())?.startsWith('text/')
+    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`
+    return null
   })
   return results.filter((text): text is string => Boolean(text))
 }
