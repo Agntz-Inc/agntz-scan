@@ -469,8 +469,18 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths("fish -lc 'cat docs/a.pdf'; pwsh -command 'Get-Content docs/b.pdf'"), ['docs/a.pdf', 'docs/b.pdf'])
   // pandoc's --css is a link it writes, not a file it reads.
   assert.deepEqual(paths('pandoc -s -c docs/*.pdf --css=docs/*.pdf notes.txt'), ['notes.txt'])
-  // A heredoc piped into an interpreter is a script: the names in it are scanned.
+  // A heredoc piped into an interpreter is a script: the names in it are scanned. Data for anything
+  // else (a commit message, release notes) is not read as file names.
   assert.deepEqual(paths("cat <<'E' | python3 -\nopen('docs/a.pdf')\nE"), ['docs/a.pdf'])
+  assert.deepEqual(paths(`git commit -m "$(cat <<'EOF'\nAdd docs/a.pdf\nEOF\n)"; cat > notes.md <<'EOF'\nSee docs/b.pdf\nEOF`), [])
+  // A name inside a quoted shell command in code is still found.
+  assert.deepEqual(paths(`python3 -c "import os; os.system('cat docs/a.pdf')"`), ['docs/a.pdf'])
+  // pwsh: what follows -Command is more of the command; fish: what follows the code is $argv.
+  assert.deepEqual(paths('pwsh -Command Get-Content docs/a.pdf; fish -c "cat $argv[1]" docs/b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  // A long unbroken line in a script heredoc is searched in linear time.
+  const started = Date.now()
+  readPaths(`python3 - <<'EOF'\n# ${'QUJD'.repeat(50000)}\nEOF`, dir)
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
   // A quoted name in code is taken whole, not also by its tail.
   const spaced = mkdtempSync(join(tmpdir(), 'agntz-spaced-'))
   for (const name of ['Annual Report.pdf', 'Report.pdf']) writeFileSync(join(spaced, name), 'x')
@@ -522,7 +532,9 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cp /dev/null /dev/stdout; printf done > status.txt; cat status.txt',
     'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
     'rsync docs/a.pdf /tmp/agntz-o/ > /dev/stdout; printf done > status.txt; cat status.txt',
-    'fish --version; pwsh -Version',
+    'fish --version; pwsh -Version; fish --no-config --version',
+    "pwsh -NoProfile -Command '$PSVersionTable'",
+    "pwsh -NoProfile -File ./read-input.ps1 <<< 'sample'",
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -576,6 +588,7 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "printf 'Get-Content docs/a.pdf' | pwsh -",
     'pwsh -EncodedCommand ZwBjACAAYQAuAHAAZABmAA==',
     'cp -r "$SRC" docs && cat docs/a.pdf',
+    'cd "$D" && tar -cf - -C . *.pdf | strings',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }
