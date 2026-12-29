@@ -7,6 +7,8 @@ in the private `agntz2.0` repository (`docs/public-api.md`).
 - Never merge a pull request and never push to `main`; the merge is the maintainer's.
 - No backend code, detection rules, fixtures from customers, secrets or internal hostnames here.
 - `plugin/dist/agntz-scan.mjs` is generated: change `src/`, run `npm run build`, commit both.
+  `dist/` (the library, `src/index.ts`, and its types) is generated too but not committed: `npm pack`
+  builds it.
 - No runtime dependencies. Node 20 is the floor (`engines`); tests run on Node 22.
 - Fail closed: a hook that cannot decide denies the read. Do not add a path that lets a read
   through on an error.

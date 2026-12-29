@@ -63,6 +63,16 @@ describe('Read', () => {
     assert.equal(readFileSync(out.updatedInput?.file_path ?? '', 'utf8'), 'CLEAN COPY')
   })
 
+  test('storage refusing the sanitized copy with 401 denies with the scan id and keeps the sign-in', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+    api.fileStatus = 401
+    const out = decision(await handle(read(file('report.pdf'))))
+    assert.equal(out.permissionDecision, 'deny')
+    assert.match(out.permissionDecisionReason ?? '', /scan msr_1/)
+    assert.doesNotMatch(out.permissionDecisionReason ?? '', /Approve code|no longer accepts/)
+    assert.equal(api.count('POST /cli-auth'), 0)
+  })
+
   test('a clean file released as uploaded passes untouched', async () => {
     api.scripts.default = { outcome: 'allow', recommended: 'original' }
     assert.equal(await handle(read(file('report.pdf'))), null)

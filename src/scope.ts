@@ -45,6 +45,11 @@ export const ACCEPTED: Record<string, true> = {
   'application/pdf': true,
 }
 
+/** The type a listed extension (`.pdf`, lower case) is sent as, wherever the file is. */
+export function typeForExtension(extension: string): string | undefined {
+  return MEDIA[extension] ?? TEXT[extension]
+}
+
 export const IN_SCOPE_EXTENSION = new RegExp(`\\.(${[...Object.keys(MEDIA), ...Object.keys(TEXT)].map((e) => e.slice(1)).join('|')})$`, 'i')
 
 export const MAX_BYTES = 25 * 1024 * 1024

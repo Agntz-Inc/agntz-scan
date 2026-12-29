@@ -1,14 +1,17 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const VERSION = '0.1.0'
+export const VERSION = '0.2.0'
 export const PROD_API = 'https://app.agntz.io/api/public/v1'
 export const MARKETPLACE = 'Agntz-Inc/agntz-scan'
 export const SUPPORT = 'support@agntz.io'
 
-/** The public scan API this process talks to. `AGNTZ_API_URL` points it at DEV or a test server. */
-export function apiBase(): string {
-  return (process.env.AGNTZ_API_URL || PROD_API).replace(/\/+$/, '')
+/**
+ * The public scan API this process talks to: `override` (a library caller's `apiUrl`), else
+ * `AGNTZ_API_URL` (DEV or a test server), else PROD.
+ */
+export function apiBase(override?: string): string {
+  return (override || process.env.AGNTZ_API_URL || PROD_API).replace(/\/+$/, '')
 }
 
 /** Credentials and pending sign-ins are kept per API host, so DEV and PROD never share a token. */
