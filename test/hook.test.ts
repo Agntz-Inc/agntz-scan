@@ -316,10 +316,18 @@ describe('UserPromptSubmit', () => {
   test('a pasted dot-named SVG declared as one is scanned', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const vector = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.vector')
-    writeFileSync(vector, '<?xml version="1.0"?>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    writeFileSync(vector, '<?xml version="1.0"?>\n<?xml-stylesheet href="a.css"?>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/svg+xml', file_path: vector }] })
     assert.equal(out?.decision, 'block')
     assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
+  test('a pasted nameless file opening with many comments is classified at once', async () => {
+    const page = file('page', `${'<!---->'.repeat(70)}<html></html>`)
+    const started = Date.now()
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: page }] })
+    assert.equal(out, null)
+    assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
   })
 
   test('a pasted nameless project file (Makefile) is not uploaded', async () => {
@@ -444,8 +452,19 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths(`npx tsx -e "require('fs').readFileSync('docs/a.pdf')"; fish -c "cat docs/b.pdf"`), ['docs/a.pdf', 'docs/b.pdf'])
   // A search pattern that mentions an interpreter does not make the next pattern code.
   assert.deepEqual(paths('grep -e python -e "see notes.txt" docs/a.pdf'), ['docs/a.pdf'])
-  // Tar member names select inside the archive: a local file of that name is not read.
+  // Tar member names select inside the archive: a local file of that name is not read. A file list
+  // (-T) is read, and in any other mode (append, create) the operands are local files.
   assert.deepEqual(paths('tar -tf - notes.txt'), [])
+  assert.deepEqual(paths('tar -tf docs/a.pdf -T notes.txt'), ['docs/a.pdf', 'notes.txt'])
+  assert.deepEqual(paths('tar -rf docs/a.pdf notes.txt'), ['docs/a.pdf', 'notes.txt'])
+  // A file-valued pandoc option is resolved like an operand.
+  assert.deepEqual(paths('pandoc notes.txt -s -H docs/*.pdf'), ['notes.txt', 'docs/a.pdf', 'docs/b.pdf'])
+  // After the script, -p/-c belong to the script: the glob is the script's input.
+  assert.deepEqual(paths('python3 extract.py -p docs/*.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths(`npm exec -- node -e "require('fs').readFileSync('docs/a.pdf')"`), ['docs/a.pdf'])
+  assert.deepEqual(paths('jq -n --rawfile x notes.txt "$x"'), ['notes.txt'])
+  // A search's -e and a container's -e are not code: names in them are not files to scan.
+  assert.deepEqual(paths('git grep -n -e TODO -e "see notes.txt" -- src; docker run --rm -e INPUT=notes.txt img'), [])
   // After a cd it cannot follow, an absolute glob in a substitution is still scanned.
   assert.deepEqual(paths(`cd "$D" && T="$(pdftotext ${dir}/docs/a* -)"`), ['docs/a.pdf'])
   for (const ordinary of [
@@ -482,6 +501,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "cd \"$BUILD_DIR\" && count=$(grep -c '[a-z]' src/a.ts) && echo \"$count\"",
     'MEMBER=README; tar -cf - notes.txt | tar -tf - "$MEMBER.md"',
     'cd "$(git rev-parse --show-toplevel)" && NAME=$(echo "$X" | tr "[:upper:]" "[:lower:]")',
+    'cp /dev/null /dev/stdout; printf done > status.txt; cat status.txt',
+    'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -525,6 +546,10 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'pandoc "https://example.com/download?id=5" -t plain',
     'cp -r /tmp/agntz-src/. docs && cat docs/a.pdf',
     'scp host:/r.pdf /dev/stdout | tee /tmp/agntz-dl/r2.pdf; pdftotext /tmp/agntz-dl/r2.pdf -',
+    'rsync host:/r.pdf /dev/stdout | tee /tmp/agntz-dl/r3.pdf; pdftotext /tmp/agntz-dl/r3.pdf -',
+    'rm -rf docs && cp -r /tmp/agntz-pack docs && cat docs/a.pdf',
+    'rsync -d host:/tmp/agntz-trees/ docs && cat docs/a.pdf',
+    'cp -R --parents deep/trees docs/ && cat docs/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }

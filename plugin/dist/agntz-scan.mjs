@@ -983,7 +983,7 @@ var WRAPPERS = Object.fromEntries(
 var KEYWORDS = Object.fromEntries(
   ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}"].map((name) => [name, true])
 );
-var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true };
+var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, fish: true, pwsh: true, powershell: true };
 var RUNNERS = { xargs: true, parallel: true };
 var PATTERN_FIRST = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true };
 var PATTERN_OPTION = /^(-e|-f|--regexp|--expression|--file|--from-file)(=.*)?$|^-[ef].+/;
@@ -997,15 +997,15 @@ var VALUE_OPTIONS = {
   tail: ["-n", "-c"],
   cut: ["-d", "-f", "-c", "-b"],
   sort: ["-k", "-t", "-o"],
+  pandoc: ["-f", "--from", "-r", "--read", "-t", "--to", "-w", "--write", "--resource-path", "-M", "--metadata", "-V", "--variable", "--data-dir"],
+  pdftotext: ["-f", "-l", "-r", "-x", "-y", "-W", "-H", "-enc", "-opw", "-upw"],
+  pdftoppm: ["-f", "-l", "-r", "-scale-to"],
+  tesseract: ["-l", "--psm", "--oem", "-c"],
+  python: ["-m", "-W", "-X"],
+  python3: ["-m", "-W", "-X"]
+};
+var FILE_OPTIONS = {
   pandoc: [
-    "-f",
-    "--from",
-    "-r",
-    "--read",
-    "-t",
-    "--to",
-    "-w",
-    "--write",
     "-c",
     "--css",
     "--csl",
@@ -1017,30 +1017,22 @@ var VALUE_OPTIONS = {
     "--include-after-body",
     "--template",
     "--reference-doc",
-    "--resource-path",
     "-L",
     "--lua-filter",
     "-F",
     "--filter",
     "--bibliography",
     "--metadata-file",
-    "-M",
-    "--metadata",
-    "-V",
-    "--variable",
-    "--data-dir",
     "--highlight-style",
     "--syntax-definition",
     "--abbreviations"
   ],
-  pdftotext: ["-f", "-l", "-r", "-x", "-y", "-W", "-H", "-enc", "-opw", "-upw"],
-  pdftoppm: ["-f", "-l", "-r", "-scale-to"],
-  tesseract: ["-l", "--psm", "--oem", "-c"],
-  python: ["-m", "-W", "-X"],
-  python3: ["-m", "-W", "-X"]
+  tar: ["-T", "--files-from", "-X", "--exclude-from"],
+  bsdtar: ["-T", "--files-from", "-X", "--exclude-from"]
 };
 var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
-var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift|pwsh|powershell|fish)$/;
+var NOT_CODE = { git: true, docker: true, podman: true, kubectl: true, gh: true, make: true, ag: true, ack: true, ssh: true };
+var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift)$/;
 var RUNNER_SUBCOMMAND = {
   uv: "run",
   poetry: "run",
@@ -1060,16 +1052,16 @@ var RUNNER_SUBCOMMAND = {
 var RUNNER_OPTION_VALUES = { "--with": true, "--from": true, "-p": true, "--python": true, "--project": true, "--directory": true, "-n": true, "--name": true, "-e": true, "--env": true, "--package": true };
 function interpreterAt(words, index) {
   const name = commandName(words[index]);
-  if (INTERPRETER.test(name)) return true;
-  if (!(name in RUNNER_SUBCOMMAND)) return false;
+  if (INTERPRETER.test(name)) return index;
+  if (!(name in RUNNER_SUBCOMMAND)) return -1;
   let j = index + 1;
   const sub = RUNNER_SUBCOMMAND[name];
   if (sub) {
-    if (words[j] !== sub) return false;
+    if (words[j] !== sub) return -1;
     j++;
   }
   while (j < words.length && words[j].startsWith("-")) j += RUNNER_OPTION_VALUES[words[j]] ? 2 : 1;
-  return INTERPRETER.test(commandName(words[j]));
+  return INTERPRETER.test(commandName(words[j])) ? j : -1;
 }
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
@@ -1164,7 +1156,7 @@ function commandWords(command) {
       endWord();
     } else if (c === "\n") {
       endCommand();
-      for (const { delimiter, quoted, tabs } of heredocs.splice(0)) {
+      for (const { delimiter, quoted, tabs, at } of heredocs.splice(0)) {
         const lines = command.slice(i + 1).split("\n");
         let consumed = 0;
         const text = [];
@@ -1173,7 +1165,7 @@ function commandWords(command) {
           if ((tabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
           text.push(line);
         }
-        bodies.push({ text: text.join("\n"), quoted, at: Math.max(commands.length - 1, 0) });
+        bodies.push({ text: text.join("\n"), quoted, at });
         i += consumed;
       }
     } else if (c === "$" && command.startsWith("((", i + 1) && isArithmetic(substitution(command, i + 1)[0])) {
@@ -1221,7 +1213,7 @@ function commandWords(command) {
         j++;
       }
       if (delimiter) {
-        heredocs.push({ delimiter, quoted, tabs });
+        heredocs.push({ delimiter, quoted, tabs, at: commands.length });
         words.push(delimiter);
       }
       i = j - 1;
@@ -1379,7 +1371,7 @@ function readPaths(command, startCwd, startKnown = true) {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
     if (fetcher || name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
-    if (STREAMERS[name] || fetcher && words.slice(index + 1).some((word) => STDOUT.test(word))) streamerSeen = true;
+    if (STREAMERS[name] || (name === "scp" || name === "rsync") && words.slice(index + 1).some((word) => STDOUT.test(word))) streamerSeen = true;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
       for (const target of at(words[i + 1])) (fetcher || streamerSeen ? fetched : written).add(target);
@@ -1433,15 +1425,11 @@ function readPaths(command, startCwd, startKnown = true) {
     }
     const sources = plain.slice(0, -1);
     const recursive = words.slice(index + 1).some((word) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(word) || word === "--recursive" || word === "--archive");
+    const tree = recursive || sources.some((source) => isGlob(source) || /\/\.?$/.test(source) || at(source).some(isDirectory));
     for (const target of at(destination)) {
       fetched.add(target);
-      const intoDirectory = isDirectory(target);
-      for (const source of sources) {
-        const copy = join6(target, basename4(source));
-        fetched.add(copy);
-        const tree = isGlob(source) || /\/\.?$/.test(source) || !intoDirectory ? target : copy;
-        if (recursive || isGlob(source) || at(source).some(isDirectory)) copiedTrees.add(tree);
-      }
+      for (const source of sources) fetched.add(join6(target, basename4(source)));
+      if (tree) copiedTrees.add(target);
     }
   };
   for (const [position, original] of commands.entries()) {
@@ -1546,7 +1534,10 @@ function readPaths(command, startCwd, startKnown = true) {
       const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
       const isTar = name === "tar" || name === "bsdtar";
       const strict = READERS[name] === true && !creates;
-      const interpreted = interpreterAt(words, index);
+      const members = isTar && words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get)$/.test(word) || i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word));
+      const interpreter = interpreterAt(words, index);
+      let scriptSeen = false;
+      const fileOptions = FILE_OPTIONS[name] ?? [];
       let archiveNext = false;
       const valueOptions = VALUE_OPTIONS[name] ?? [];
       const outputs = OUTPUT_OPTIONS[name] ?? [];
@@ -1569,6 +1560,7 @@ function readPaths(command, startCwd, startKnown = true) {
           continue;
         }
         if (options && word === "--") {
+          if (interpreter > i) continue;
           options = false;
           continue;
         }
@@ -1583,7 +1575,12 @@ function readPaths(command, startCwd, startKnown = true) {
           }
           if (equals > 0) {
             if (isTar && option === "--file") operand(word.slice(equals + 1), strict);
+            else if (fileOptions.includes(option)) operand(word.slice(equals + 1), false);
             else if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
+            continue;
+          }
+          if (fileOptions.includes(word)) {
+            if (i + 1 < words.length) operand(words[++i], false);
             continue;
           }
           if (isTar && (word === "--file" || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
@@ -1600,8 +1597,10 @@ function readPaths(command, startCwd, startKnown = true) {
             continue;
           }
           const codeFlag = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name] && !valueOptions.includes(word);
-          const code = codeFlag && interpreted;
-          if (codeFlag && !code && i + 1 < words.length) for (const file of namesIn(words[i + 1])) operand(file, false, true);
+          const code = codeFlag && interpreter >= 0 && interpreter < i && !scriptSeen;
+          if (codeFlag && !code && !READERS[name] && !NOT_CODE[name] && i + 1 < words.length) {
+            for (const file of namesIn(words[i + 1])) operand(file, false, true);
+          }
           const takesValue = valueOptions.includes(word) || code || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
           if (takesValue && i + 1 < words.length) {
             const value = words[++i];
@@ -1627,12 +1626,13 @@ function readPaths(command, startCwd, startKnown = true) {
         }
         if (isTar) {
           if (archiveNext) operand(word, strict);
-          else if (creates) operand(word, false);
+          else if (!members) operand(word, false);
           archiveNext = false;
           continue;
         }
         operand(word, strict);
         inputSeen = true;
+        if (interpreter >= 0 && i > interpreter) scriptSeen = true;
       }
     } finally {
       recordWrites(words, writer, commandName(words[writer]));
@@ -1656,7 +1656,11 @@ function readPaths(command, startCwd, startKnown = true) {
       unresolved.push(...nested.unresolved);
     }
   }
-  for (const body of bodies) for (const name of namesIn(body.text)) operand(name, false, true);
+  for (const body of bodies) {
+    cwds = cwdsAt[body.at] ?? cwds;
+    cwdKnown = knownAt[body.at] ?? cwdKnown;
+    for (const name of namesIn(body.text)) operand(name, false, true);
+  }
   return { paths: [...new Set(paths)], unresolved };
 }
 var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
@@ -1769,10 +1773,21 @@ function sniff(path) {
   if (text.startsWith("GIF87a") || text.startsWith("GIF89a")) return "image/gif";
   if (text.startsWith("RIFF") && text.slice(8, 12) === "WEBP") return "image/webp";
   if (/^(504b0304|1f8b08|425a683[1-9]314159265359|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
-  if (SVG_ROOT.test(head.subarray(0, length).toString("utf8").replace(/^\uFEFF/, ""))) return "image/svg+xml";
+  if (svgRoot(head.subarray(0, length).toString("utf8"))) return "image/svg+xml";
   return null;
 }
-var SVG_ROOT = /^\s*(<\?xml[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*(<!DOCTYPE\s+svg[^>]*>\s*)?(<!--[\s\S]*?-->\s*)*<svg[\s>]/i;
+function svgRoot(text) {
+  let at = text.charCodeAt(0) === 65279 ? 1 : 0;
+  for (; ; ) {
+    while (at < text.length && /\s/.test(text[at])) at++;
+    const ends = [["<?", "?>"], ["<!--", "-->"], ["<!DOCTYPE", ">"]];
+    const item = ends.find(([open]) => text.startsWith(open, at) || open === "<!DOCTYPE" && text.slice(at, at + 9).toUpperCase() === open);
+    if (!item) return /^<svg[\s>]/i.test(text.slice(at, at + 5));
+    const end = text.indexOf(item[1], at + item[0].length);
+    if (end < 0) return false;
+    at = end + item[1].length;
+  }
+}
 async function attachmentGate(attachment, root2, deadline) {
   const kind = attachment.type ?? "file";
   const label = `the pasted ${kind}`;

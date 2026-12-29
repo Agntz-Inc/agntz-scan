@@ -124,8 +124,10 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
   by itself (a script with the names inside it, `rg pattern ~/Downloads` over a directory, a
   variable passed to a program that is not a known reader, a name built in code such as
   `glob.glob('*.pdf')` or `os.path.join(…)`), and it does not model every shell form (arithmetic
-  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. The Read tool,
-  `@` mentions and pasted files are always checked.
+  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. Loops and
+  functions are read once, in order: a substitution in a loop body is checked with the directory
+  the loop starts in, even when a later `cd` in the body changes it. Shell code given to
+  `npm exec -c` is not parsed. The Read tool, `@` mentions and pasted files are always checked.
 - Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
   becomes a file and is not scanned.
 - Some ordinary commands are refused: a reader given files through a command substitution
