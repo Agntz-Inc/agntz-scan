@@ -7,7 +7,7 @@ import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runt
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
-import { type CopilotEvent, handle as handleCopilot } from './hooks/copilot.ts'
+import { handleInput as handleCopilot } from './hooks/copilot.ts'
 import { NotAllowedError, scanFile as scanReleased } from './index.ts'
 import { serve } from './mcp.ts'
 import { scanFile } from './scan.ts'
@@ -85,11 +85,17 @@ function claudeVersion(): number[] | null {
   return match ? match.slice(1, 4).map(Number) : null
 }
 
+/**
+ * The Copilot CLI release the hooks were tested on: older ones may not read the Agent Plugins
+ * layout (and would load the Claude hooks) or may let a crashed hook through.
+ */
+const MIN_COPILOT = [1, 0, 129]
+
 /** Copilot CLI's version, or null when it is not on PATH. */
-function copilotVersion(): string | null {
+function copilotVersion(): number[] | null {
   const result = spawnSync('copilot', ['--version'], { encoding: 'utf8', timeout: 15_000 })
-  const match = result.status === 0 ? /\d+\.\d+\.\d+/.exec(result.stdout) : null
-  return match ? match[0] : null
+  const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null
+  return match ? match.slice(1, 4).map(Number) : null
 }
 
 function atLeast(version: number[], minimum: number[]): boolean {
@@ -129,33 +135,50 @@ async function doctor(): Promise<number> {
     console.log('--    Claude Code not found on PATH')
   }
   const copilot = copilotVersion()
-  console.log(copilot ? `ok    Copilot CLI ${copilot}` : '--    Copilot CLI not found on PATH')
+  if (copilot) {
+    line(atLeast(copilot, MIN_COPILOT), `Copilot CLI ${copilot.join('.')} (${MIN_COPILOT.join('.')} or later)`)
+  } else {
+    console.log('--    Copilot CLI not found on PATH')
+  }
   return ok ? 0 : 1
 }
 
-/** Installs the plugin into every supported agent on PATH, then signs in once for all of them. */
-function init(): Promise<number> | number {
-  const version = claudeVersion()
+/**
+ * Installs the plugin into every supported agent on PATH, then signs in once for all of them. An
+ * agent that is too old or whose install fails is reported and skipped; the others still get it.
+ */
+async function init(): Promise<number> {
+  const claude = claudeVersion()
   const copilot = copilotVersion()
-  if (!version && !copilot) {
+  if (!claude && !copilot) {
     console.error('Neither Claude Code nor Copilot CLI is on PATH. Install one first: https://code.claude.com/docs/en/setup or https://docs.github.com/copilot/how-tos/copilot-cli')
     return 1
   }
-  if (version) {
-    if (!atLeast(version, MIN_CLAUDE)) {
-      console.error(`Claude Code ${version.join('.')} is older than ${MIN_CLAUDE.join('.')}. Run: claude update`)
-      return 1
-    }
+  let installed = 0
+  let failed = 0
+  if (claude && !atLeast(claude, MIN_CLAUDE)) {
+    console.error(`Claude Code ${claude.join('.')} is older than ${MIN_CLAUDE.join('.')}: skipped. Run claude update, then agntz-scan init again.`)
+    failed++
+  } else if (claude) {
     const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
-    if (install.status !== 0) return install.status ?? 1
+    install.status === 0 ? installed++ : failed++
   }
-  if (copilot) {
+  if (copilot && !atLeast(copilot, MIN_COPILOT)) {
+    console.error(`Copilot CLI ${copilot.join('.')} is older than ${MIN_COPILOT.join('.')}: skipped. Update it, then agntz-scan init again.`)
+    failed++
+  } else if (copilot) {
     // Adding a marketplace that is already there fails; the install below says whether it is usable.
     spawnSync('copilot', ['plugin', 'marketplace', 'add', MARKETPLACE], { stdio: 'inherit' })
     const install = spawnSync('copilot', ['plugin', 'install', 'agntz-scan@agntz'], { stdio: 'inherit' })
-    if (install.status !== 0) return install.status ?? 1
+    install.status === 0 ? installed++ : failed++
   }
-  return load() ? doctor() : login([]).then(doctor)
+  if (!installed) return 1
+  if (!load()) {
+    if (!process.env.AGNTZ_SCAN_CLIENT && !claude) process.env.AGNTZ_SCAN_CLIENT = 'GitHub Copilot'
+    await login([])
+  }
+  const health = await doctor()
+  return failed ? 1 : health
 }
 
 async function hook(agent: string | undefined, name: string | undefined): Promise<number> {
@@ -165,8 +188,8 @@ async function hook(agent: string | undefined, name: string | undefined): Promis
   }
   const chunks: Buffer[] = []
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
-  const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown
-  const output = agent === 'claude' ? await handle(input as HookEvent) : await handleCopilot(name as string, input as CopilotEvent)
+  const input = Buffer.concat(chunks).toString('utf8')
+  const output = agent === 'claude' ? await handle(JSON.parse(input) as HookEvent) : await handleCopilot(name as string, input)
   if (output) process.stdout.write(JSON.stringify(output))
   return 0
 }

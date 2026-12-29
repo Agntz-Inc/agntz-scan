@@ -12,7 +12,7 @@
     "preToolUse": [
       {
         "type": "command",
-        "matcher": "view|grep|rg|bash|powershell",
+        "matcher": "view|str_replace_editor|grep|rg|bash|powershell|write_bash|write_powershell",
         "exec": "node",
         "args": ["${PLUGIN_ROOT}/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"],
         "timeoutSec": 180

@@ -49,8 +49,13 @@ copilot plugin install agntz-scan@agntz
 The plugin is the same one: Copilot reads its Copilot hooks (`com.github.copilot/hooks/hooks.json`)
 and Claude Code its own. What differs from Claude Code:
 
-- Files are scanned when Copilot reads them with `view` or `grep`, when a shell command names them
-  (the same check as for Claude Code, below), and when you mention them with `@`.
+- Files are scanned when Copilot reads them with `view`, the editor's `view` or `grep`, when a
+  `bash` command names them (the same check as for Claude Code, below), and when you mention them
+  with `@`.
+- PowerShell commands, and input typed into a shell Copilot keeps running, are not parsed: any
+  PDF, image, archive or outside text file they name is refused, and Copilot is told to read it
+  with `view`, which scans first.
+- To sign in again, run `npx agntz-scan login`; `npx agntz-scan doctor` checks the setup.
 - `review` and `indeterminate` ask you in an interactive session; in autopilot, `-p` and the cloud
   agent, Copilot cannot ask and refuses the read.
 - Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
@@ -139,11 +144,14 @@ root-owned file that is not group- or world-writable at `/etc/github-copilot/pol
   "version": 1,
   "hooks": {
     "sessionStart": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "sessionStart"], "timeoutSec": 20 }],
-    "preToolUse": [{ "type": "command", "matcher": "view|grep|rg|bash|powershell", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"], "timeoutSec": 180 }],
+    "preToolUse": [{ "type": "command", "matcher": "view|str_replace_editor|grep|rg|bash|powershell|write_bash|write_powershell", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"], "timeoutSec": 180 }],
     "userPromptTransformed": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "userPromptTransformed"], "timeoutSec": 180 }]
   }
 }
 ```
+
+Keep `timeoutSec` at 180: Copilot lets a call through when a hook times out, and without the field
+it waits only 30 s, less than a slow scan.
 
 Alternatively, require the plugin through Copilot's managed settings (`extraKnownMarketplaces` and
 `enabledPlugins`, the same keys as Claude Code's); hooks of a required plugin keep running under
@@ -280,7 +288,10 @@ scanned and nothing is cached.
   only a hook process that freezes is not.
 - Copilot does not list pasted files or images to a prompt hook, so they are not scanned; files
   mentioned with `@` and files Copilot reads are. Copilot's cloud agent runs in GitHub's sandbox,
-  whose firewall does not reach agntz by default, and is not supported.
+  whose firewall does not reach agntz by default, and is not supported. Copilot CLI older than
+  1.0.129 is not supported: `doctor` says so and `init` skips it.
+- Under Copilot, give the MCP tool `scan_file` an absolute path: its server may start in the plugin's
+  directory, where a relative path does not point into the project.
 - Codex, Cursor and other coding agents are not supported yet.
 
 ## Development
@@ -300,8 +311,8 @@ node scripts/check-version.mjs
 A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer approves it there.
 
 1. On a branch, set the new version in `package.json` and `package-lock.json`
-   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json` and
-   `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
+   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json`,
+   `plugin/plugin.json` and `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
 2. Tag the merge commit on `main` and push the tag:
    `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
 3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs

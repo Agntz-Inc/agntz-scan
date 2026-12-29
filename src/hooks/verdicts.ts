@@ -1,7 +1,8 @@
 // What a coding agent should do with a read, a search, a shell command or an `@` mention, whatever
 // the agent. Each adapter (claude.ts, copilot.ts) turns a verdict into its agent's hook output.
-import { isAbsolute, relative, resolve } from 'node:path'
+import { extname, isAbsolute, relative, resolve } from 'node:path'
 import { type Gate, gateFile } from '../gate.ts'
+import { IN_SCOPE_EXTENSION, scope, typeForExtension } from '../scope.ts'
 import { home, readPaths } from '../shell.ts'
 
 /** The agent an adapter serves: its name for sign-in and messages, and the name of its read tool. */
@@ -88,10 +89,33 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
   return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
 }
 
+/**
+ * Code the shell net does not parse: PowerShell, and input typed into a running shell or REPL.
+ * Every file of a type we scan that it names is refused, not scanned, and the agent is sent to its
+ * read tool. Backslashes count as separators. A document, image or archive is refused whether or
+ * not it exists yet (the code may create it); Markdown and text only where a read would scan them,
+ * or when the name is built from a variable.
+ */
+export function unparsedVerdict(host: Host, code: string, cwd: string, root: string): Verdict {
+  const refused = new Set<string>()
+  for (const word of code.split(/[\s"'`()[\]{},;|&<>=+]+/)) {
+    const name = word.replace(/\\/g, '/')
+    if (!IN_SCOPE_EXTENSION.test(name)) continue
+    const text = typeForExtension(extname(name).toLowerCase())?.startsWith('text/')
+    if (!text || name.includes('$') || scope(resolve(cwd, home(name)), root)) refused.add(word)
+  }
+  if (!refused.size) return null
+  return {
+    decision: 'deny',
+    reason: `agntz cannot check files named in this code (${[...refused].join(', ')}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? 'them' : 'it'} with the ${host.readTool} tool, which scans first.`,
+  }
+}
+
 /** `@path` mentions in a prompt; agents inline those files without a read call. */
 export function mentionedPaths(prompt: string, cwd: string): string[] {
   const paths: string[] = []
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"']+))/g)) {
+  // Plain, in brackets or quotes, or wrapped in `<…>` or backticks, which Copilot also expands.
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
     const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
     if (raw) paths.push(resolve(cwd, home(raw)))
   }

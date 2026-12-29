@@ -9,7 +9,7 @@ import { describe } from '../api.ts'
 import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { load } from '../credentials.ts'
-import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, type Verdict } from './verdicts.ts'
+import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, unparsedVerdict, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
@@ -21,10 +21,17 @@ export type CopilotEvent = Record<string, unknown>
 
 type Output = Record<string, unknown> | null
 
-/** Runtime tool names and their Claude names, which PascalCase-configured hooks receive. */
+/**
+ * Runtime tool names and their Claude names, which PascalCase-configured hooks receive. Our hooks
+ * file matches exactly these runtime names. `str_replace_editor` (Claude name `Edit`) reads a file
+ * with its `view` command. PowerShell, and input typed into a running shell, is code the shell net
+ * does not parse (`unparsedVerdict`).
+ */
 const READ_TOOLS: Record<string, true> = { view: true, Read: true }
+const EDITOR_TOOLS: Record<string, true> = { str_replace_editor: true, Edit: true }
 const SEARCH_TOOLS: Record<string, true> = { grep: true, rg: true, Grep: true }
-const SHELL_TOOLS: Record<string, true> = { bash: true, powershell: true, Bash: true }
+const SHELL_TOOLS: Record<string, true> = { bash: true, Bash: true }
+const UNPARSED_TOOLS: Record<string, true> = { powershell: true, write_bash: true, write_powershell: true }
 
 function field(event: CopilotEvent, camel: string, snake: string): unknown {
   return event[camel] ?? event[snake]
@@ -56,6 +63,13 @@ function deny(reason: string): Output {
   return { permissionDecision: 'deny', permissionDecisionReason: reason }
 }
 
+/** What reaches the model in place of a prompt that may not go through. */
+function stop(why: string): Output {
+  return {
+    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`,
+  }
+}
+
 /** Copilot's preToolUse output for a verdict; a redirect rewrites `key` to the sanitized copy. */
 function decision(verdict: Verdict, args: Record<string, unknown>, key: string): Output {
   if (!verdict) return null
@@ -81,16 +95,21 @@ async function withProgress<T>(message: string, work: Promise<T>): Promise<T> {
 
 async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
   const tool = field(event, 'toolName', 'tool_name')
-  if (typeof tool !== 'string') return null
+  // Our hooks file sends only the tools we gate: an event that does not say which tool is malformed.
+  if (typeof tool !== 'string') return deny('agntz could not tell which tool this call uses, so it cannot scan what it reads.')
+  const isEditor = Boolean(EDITOR_TOOLS[tool])
   const isRead = Boolean(READ_TOOLS[tool])
   const isSearch = Boolean(SEARCH_TOOLS[tool])
   const isShell = Boolean(SHELL_TOOLS[tool])
-  if (!isRead && !isSearch && !isShell) return null
+  const isUnparsed = Boolean(UNPARSED_TOOLS[tool])
+  if (!isRead && !isEditor && !isSearch && !isShell && !isUnparsed) return null
   const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : process.cwd()
   const args = toolArgs(event)
   // A read or a command we cannot make out is refused: it may be the file we exist to stop.
   if (!args) return deny(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`)
-  if (isRead) {
+  // The editor's other commands write; only `view` reads (a missing command is taken as a read).
+  if (isEditor && args.command !== undefined && args.command !== 'view') return null
+  if (isRead || isEditor) {
     const found = argument(args, ['path', 'file_path', 'filePath'])
     if (!found) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`)
     const [key, path] = found
@@ -103,8 +122,9 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
     if (!found) return null
     return decision(await withProgress(`agntz-scan: scanning ${basename(found[1])}…`, searchVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
   }
-  const found = argument(args, ['command'])
+  const found = argument(args, isUnparsed ? ['command', 'input', 'text'] : ['command'])
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`)
+  if (isUnparsed) return decision(unparsedVerdict(HOST, found[1], cwd, cwd), args, found[0])
   return decision(await withProgress('agntz-scan: scanning the files this command reads…', shellVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
 }
 
@@ -113,12 +133,11 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
  * prompt: a refused `@` file replaces the whole model-facing content with the refusal.
  */
 async function onPromptTransformed(event: CopilotEvent, deadline: number): Promise<Output> {
-  const stop = (why: string): Output => ({
-    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`,
-  })
   try {
-    const prompt = field(event, 'prompt', 'prompt')
-    if (typeof prompt !== 'string' || !prompt.includes('@')) return null
+    const prompt = event.prompt
+    // Copilot skips a hook that fails, so a prompt we cannot see is stopped rather than passed.
+    if (typeof prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
+    if (!prompt.includes('@')) return null
     const cwd = typeof event.cwd === 'string' && event.cwd ? event.cwd : process.cwd()
     const problems = await mentionProblems(HOST, prompt, cwd, cwd, deadline)
     return problems.length ? stop(problems.join(' ')) : null
@@ -136,7 +155,7 @@ async function onSessionStart(deadline: number): Promise<Output> {
   const now = Date.now()
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
     const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
-    return left < 7 * 24 * 3600 * 1000 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: agntz-scan login`) : null
+    return left < 7 * 24 * 3600 * 1000 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: npx agntz-scan login`) : null
   }
   try {
     const pending = await ensureSignInStarted(HOST.client, deadline)
@@ -144,8 +163,25 @@ async function onSessionStart(deadline: number): Promise<Output> {
       `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`,
     )
   } catch (error) {
-    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: agntz-scan login`)
+    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: npx agntz-scan login`)
   }
+}
+
+/**
+ * The hook's stdin as Copilot sent it. Input that is not a JSON object is refused for a tool call
+ * and stops a prompt: Copilot skips a prompt hook that exits with an error.
+ */
+export async function handleInput(name: string, input: string): Promise<Output> {
+  let event: unknown = null
+  try {
+    event = JSON.parse(input)
+  } catch {
+    // handled below
+  }
+  if (event && typeof event === 'object' && !Array.isArray(event)) return handle(name, event as CopilotEvent)
+  const why = 'agntz could not read this hook event, so it cannot scan what it refers to.'
+  if (name === 'preToolUse' || name === 'PreToolUse') return deny(why)
+  return name === 'userPromptTransformed' ? stop(why) : null
 }
 
 /** `name` is the event as configured in Copilot's hooks file, camelCase or PascalCase. */

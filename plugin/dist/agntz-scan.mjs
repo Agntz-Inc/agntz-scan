@@ -479,7 +479,7 @@ function ensureSignInStarted(client, deadline) {
 
 // src/hooks/claude.ts
 import { closeSync, openSync, readSync, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
-import { basename as basename5, extname as extname2 } from "node:path";
+import { basename as basename5, extname as extname3 } from "node:path";
 
 // src/gate.ts
 import { basename as basename3 } from "node:path";
@@ -1856,7 +1856,7 @@ function redirects(words, from, operand, skipTo = from) {
 }
 
 // src/hooks/verdicts.ts
-import { isAbsolute as isAbsolute3, relative as relative3, resolve as resolve3 } from "node:path";
+import { extname as extname2, isAbsolute as isAbsolute3, relative as relative3, resolve as resolve3 } from "node:path";
 function inside2(path, root2) {
   const rel = relative3(root2, path);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
@@ -1921,9 +1921,23 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
   if (denies.length) return { decision: "deny", reason: [...denies, ...asks].join(" ") };
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
 }
+function unparsedVerdict(host, code, cwd, root2) {
+  const refused = /* @__PURE__ */ new Set();
+  for (const word of code.split(/[\s"'`()[\]{},;|&<>=+]+/)) {
+    const name = word.replace(/\\/g, "/");
+    if (!IN_SCOPE_EXTENSION.test(name)) continue;
+    const text = typeForExtension(extname2(name).toLowerCase())?.startsWith("text/");
+    if (!text || name.includes("$") || scope(resolve3(cwd, home(name)), root2)) refused.add(word);
+  }
+  if (!refused.size) return null;
+  return {
+    decision: "deny",
+    reason: `agntz cannot check files named in this code (${[...refused].join(", ")}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? "them" : "it"} with the ${host.readTool} tool, which scans first.`
+  };
+}
 function mentionedPaths(prompt, cwd) {
   const paths = [];
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'])@(?:"([^"]+)"|([^\s)\]}"']+))/g)) {
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
     const raw = (match[1] ?? match[2] ?? "").replace(/[.,;:!?]+$/, "").replace(/#L?\d+(-\d+)?$/, "");
     if (raw) paths.push(resolve3(cwd, home(raw)));
   }
@@ -2054,7 +2068,7 @@ async function attachmentGate(attachment, root2, deadline) {
     target = realpathSync2(path);
   } catch {
   }
-  const named = [target, path].some((name) => extname2(name) !== "" || basename5(name).startsWith("."));
+  const named = [target, path].some((name) => extname3(name) !== "" || basename5(name).startsWith("."));
   let realRoot = root2;
   try {
     realRoot = realpathSync2(root2);
@@ -2068,7 +2082,7 @@ async function attachmentGate(attachment, root2, deadline) {
     return { kind: "deny", reason: `agntz could not check ${label}: it could not be read.` };
   }
   if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
-  const dotfile = [target, path].every((name) => extname2(name) === "") && basename5(target).startsWith(".");
+  const dotfile = [target, path].every((name) => extname3(name) === "") && basename5(target).startsWith(".");
   const agrees = sniffed !== null && sniffed !== "application/octet-stream" && (!media || media === sniffed) && (attachment.type !== "image" || sniffed.startsWith("image/"));
   if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename5(path));
   if (work || named) {
@@ -2129,8 +2143,10 @@ import { basename as basename6 } from "node:path";
 var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
 var HOOK_TIMEOUT_MS = 18e4;
 var READ_TOOLS = { view: true, Read: true };
+var EDITOR_TOOLS = { str_replace_editor: true, Edit: true };
 var SEARCH_TOOLS = { grep: true, rg: true, Grep: true };
-var SHELL_TOOLS = { bash: true, powershell: true, Bash: true };
+var SHELL_TOOLS = { bash: true, Bash: true };
+var UNPARSED_TOOLS = { powershell: true, write_bash: true, write_powershell: true };
 function field(event, camel, snake) {
   return event[camel] ?? event[snake];
 }
@@ -2155,6 +2171,11 @@ function argument(args, keys) {
 function deny(reason) {
   return { permissionDecision: "deny", permissionDecisionReason: reason };
 }
+function stop(why) {
+  return {
+    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`
+  };
+}
 function decision(verdict2, args, key) {
   if (!verdict2) return null;
   const output = { permissionDecision: verdict2.decision, permissionDecisionReason: verdict2.reason };
@@ -2175,15 +2196,18 @@ async function withProgress(message, work) {
 }
 async function onTool2(event, deadline) {
   const tool = field(event, "toolName", "tool_name");
-  if (typeof tool !== "string") return null;
+  if (typeof tool !== "string") return deny("agntz could not tell which tool this call uses, so it cannot scan what it reads.");
+  const isEditor = Boolean(EDITOR_TOOLS[tool]);
   const isRead = Boolean(READ_TOOLS[tool]);
   const isSearch = Boolean(SEARCH_TOOLS[tool]);
   const isShell = Boolean(SHELL_TOOLS[tool]);
-  if (!isRead && !isSearch && !isShell) return null;
+  const isUnparsed = Boolean(UNPARSED_TOOLS[tool]);
+  if (!isRead && !isEditor && !isSearch && !isShell && !isUnparsed) return null;
   const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
   const args = toolArgs(event);
   if (!args) return deny(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`);
-  if (isRead) {
+  if (isEditor && args.command !== void 0 && args.command !== "view") return null;
+  if (isRead || isEditor) {
     const found2 = argument(args, ["path", "file_path", "filePath"]);
     if (!found2) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`);
     const [key, path] = found2;
@@ -2194,17 +2218,16 @@ async function onTool2(event, deadline) {
     if (!found2) return null;
     return decision(await withProgress(`agntz-scan: scanning ${basename6(found2[1])}\u2026`, searchVerdict(HOST2, found2[1], cwd, cwd, deadline)), args, found2[0]);
   }
-  const found = argument(args, ["command"]);
+  const found = argument(args, isUnparsed ? ["command", "input", "text"] : ["command"]);
   if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
+  if (isUnparsed) return decision(unparsedVerdict(HOST2, found[1], cwd, cwd), args, found[0]);
   return decision(await withProgress("agntz-scan: scanning the files this command reads\u2026", shellVerdict(HOST2, found[1], cwd, cwd, deadline)), args, found[0]);
 }
 async function onPromptTransformed(event, deadline) {
-  const stop = (why) => ({
-    modifiedTransformedPrompt: `agntz stopped this prompt before it reached you. ${why} Tell the user what happened and do not try to read the file another way.`
-  });
   try {
-    const prompt = field(event, "prompt", "prompt");
-    if (typeof prompt !== "string" || !prompt.includes("@")) return null;
+    const prompt = event.prompt;
+    if (typeof prompt !== "string") return stop("agntz could not read this prompt to check the files it mentions.");
+    if (!prompt.includes("@")) return null;
     const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
     const problems = await mentionProblems(HOST2, prompt, cwd, cwd, deadline);
     return problems.length ? stop(problems.join(" ")) : null;
@@ -2221,7 +2244,7 @@ async function onSessionStart2(deadline) {
   const now = Date.now();
   if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
     const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity;
-    return left < 7 * 24 * 3600 * 1e3 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: agntz-scan login`) : null;
+    return left < 7 * 24 * 3600 * 1e3 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: npx agntz-scan login`) : null;
   }
   try {
     const pending2 = await ensureSignInStarted(HOST2.client, deadline);
@@ -2229,8 +2252,19 @@ async function onSessionStart2(deadline) {
       `agntz-scan: approve code ${pending2.user_code} at ${pending2.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`
     );
   } catch (error) {
-    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: agntz-scan login`);
+    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: npx agntz-scan login`);
   }
+}
+async function handleInput(name, input) {
+  let event = null;
+  try {
+    event = JSON.parse(input);
+  } catch {
+  }
+  if (event && typeof event === "object" && !Array.isArray(event)) return handle2(name, event);
+  const why = "agntz could not read this hook event, so it cannot scan what it refers to.";
+  if (name === "preToolUse" || name === "PreToolUse") return deny(why);
+  return name === "userPromptTransformed" ? stop(why) : null;
 }
 async function handle2(name, event) {
   const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 1e4);
@@ -2252,7 +2286,7 @@ async function handle2(name, event) {
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import { basename as basename7, extname as extname3 } from "node:path";
+import { basename as basename7, extname as extname4 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
 var AgntzScanError = class extends Error {
@@ -2370,7 +2404,7 @@ function typeOf2(data, filename, contentType) {
     if (!Object.hasOwn(ACCEPTED, type2)) throw unsupported(filename, `${contentType} is not a type the scan API accepts`);
     return type2;
   }
-  const type = typeForExtension(extname3(filename).toLowerCase()) ?? sniff2(data);
+  const type = typeForExtension(extname4(filename).toLowerCase()) ?? sniff2(data);
   if (!type) throw unsupported(filename, "neither its name nor its first bytes show a type agntz scans");
   return type;
 }
@@ -2666,10 +2700,11 @@ function claudeVersion() {
   const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null;
   return match ? match.slice(1, 4).map(Number) : null;
 }
+var MIN_COPILOT = [1, 0, 129];
 function copilotVersion() {
   const result = spawnSync3("copilot", ["--version"], { encoding: "utf8", timeout: 15e3 });
-  const match = result.status === 0 ? /\d+\.\d+\.\d+/.exec(result.stdout) : null;
-  return match ? match[0] : null;
+  const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null;
+  return match ? match.slice(1, 4).map(Number) : null;
 }
 function atLeast(version, minimum) {
   for (let i = 0; i < minimum.length; i++) {
@@ -2707,30 +2742,44 @@ async function doctor() {
     console.log("--    Claude Code not found on PATH");
   }
   const copilot = copilotVersion();
-  console.log(copilot ? `ok    Copilot CLI ${copilot}` : "--    Copilot CLI not found on PATH");
+  if (copilot) {
+    line(atLeast(copilot, MIN_COPILOT), `Copilot CLI ${copilot.join(".")} (${MIN_COPILOT.join(".")} or later)`);
+  } else {
+    console.log("--    Copilot CLI not found on PATH");
+  }
   return ok ? 0 : 1;
 }
-function init() {
-  const version = claudeVersion();
+async function init() {
+  const claude = claudeVersion();
   const copilot = copilotVersion();
-  if (!version && !copilot) {
+  if (!claude && !copilot) {
     console.error("Neither Claude Code nor Copilot CLI is on PATH. Install one first: https://code.claude.com/docs/en/setup or https://docs.github.com/copilot/how-tos/copilot-cli");
     return 1;
   }
-  if (version) {
-    if (!atLeast(version, MIN_CLAUDE)) {
-      console.error(`Claude Code ${version.join(".")} is older than ${MIN_CLAUDE.join(".")}. Run: claude update`);
-      return 1;
-    }
+  let installed = 0;
+  let failed = 0;
+  if (claude && !atLeast(claude, MIN_CLAUDE)) {
+    console.error(`Claude Code ${claude.join(".")} is older than ${MIN_CLAUDE.join(".")}: skipped. Run claude update, then agntz-scan init again.`);
+    failed++;
+  } else if (claude) {
     const install = spawnSync3("claude", ["plugin", "install", "agntz-scan", "--marketplace", MARKETPLACE], { stdio: "inherit" });
-    if (install.status !== 0) return install.status ?? 1;
+    install.status === 0 ? installed++ : failed++;
   }
-  if (copilot) {
+  if (copilot && !atLeast(copilot, MIN_COPILOT)) {
+    console.error(`Copilot CLI ${copilot.join(".")} is older than ${MIN_COPILOT.join(".")}: skipped. Update it, then agntz-scan init again.`);
+    failed++;
+  } else if (copilot) {
     spawnSync3("copilot", ["plugin", "marketplace", "add", MARKETPLACE], { stdio: "inherit" });
     const install = spawnSync3("copilot", ["plugin", "install", "agntz-scan@agntz"], { stdio: "inherit" });
-    if (install.status !== 0) return install.status ?? 1;
+    install.status === 0 ? installed++ : failed++;
   }
-  return load() ? doctor() : login([]).then(doctor);
+  if (!installed) return 1;
+  if (!load()) {
+    if (!process.env.AGNTZ_SCAN_CLIENT && !claude) process.env.AGNTZ_SCAN_CLIENT = "GitHub Copilot";
+    await login([]);
+  }
+  const health = await doctor();
+  return failed ? 1 : health;
 }
 async function hook(agent, name) {
   if (agent !== "claude" && !(agent === "copilot" && name)) {
@@ -2739,8 +2788,8 @@ async function hook(agent, name) {
   }
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
-  const input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  const output = agent === "claude" ? await handle(input) : await handle2(name, input);
+  const input = Buffer.concat(chunks).toString("utf8");
+  const output = agent === "claude" ? await handle(JSON.parse(input)) : await handleInput(name, input);
   if (output) process.stdout.write(JSON.stringify(output));
   return 0;
 }
