@@ -14,12 +14,12 @@ import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, u
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
 /**
- * `timeoutSec` of our hooks file. The scan deadline stays at least 30 s inside it whatever the
- * setting: a check admitted just before the deadline may still run a git lookup (5 s) and, on
- * Linux, two keyring calls (10 s each).
+ * `timeoutSec` of our hooks file. The scan deadline stays at least 60 s inside it whatever the
+ * setting: a check admitted just before the deadline may still run git lookups (up to four of 5 s
+ * for a linked file) and, on Linux, two keyring calls (10 s each).
  */
 export const HOOK_TIMEOUT_MS = 180_000
-const MARGIN_MS = 30_000
+const MARGIN_MS = 60_000
 
 /** A Copilot hook payload: camelCase (`toolName`, `toolArgs`) or VS Code style (`tool_name`, `tool_input`). */
 export type CopilotEvent = Record<string, unknown>

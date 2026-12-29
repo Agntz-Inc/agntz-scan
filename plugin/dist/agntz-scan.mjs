@@ -2158,7 +2158,7 @@ async function handle(event) {
 import { basename as basename6 } from "node:path";
 var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
 var HOOK_TIMEOUT_MS = 18e4;
-var MARGIN_MS = 3e4;
+var MARGIN_MS = 6e4;
 var READ_TOOLS = { view: true, Read: true };
 var EDITOR_TOOLS = { str_replace_editor: true, Edit: true };
 var SEARCH_TOOLS = { grep: true, rg: true, Grep: true };

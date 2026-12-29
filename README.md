@@ -284,7 +284,7 @@ scanned and nothing is cached.
 - Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
   `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
 - Copilot lets a tool call through when it times a hook out, even a policy hook. The hook answers
-  within its own deadline (at most 150 s, against Copilot's 180 s) and starts no new check after
+  within its own deadline (at most 120 s, against Copilot's 180 s) and starts no new check after
   it, so a slow or unreachable API is refused; only a hook process that freezes is not.
 - Copilot does not list pasted files or images to a prompt hook, so they are not scanned; files
   mentioned with `@` and files Copilot reads are. Copilot's cloud agent runs in GitHub's sandbox,
