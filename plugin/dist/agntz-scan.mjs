@@ -919,7 +919,7 @@ async function onGrep(event, deadline) {
   return preToolUse(result.kind === "ask" ? "ask" : "deny", result.reason);
 }
 var NON_READERS = Object.fromEntries(
-  ["cp", "mv", "rm", "ln", "ls", "mkdir", "rmdir", "touch", "chmod", "chown", "stat", "du", "echo", "printf", "true", "false", "test", "[", "export", "unset", "which", "type", "popd", "sleep", "kill", "mktemp", "open", "xdg-open"].map((name) => [name, true])
+  ["cp", "mv", "rm", "ln", "ls", "mkdir", "rmdir", "touch", "chmod", "chown", "stat", "du", "echo", "printf", "true", "false", "test", "[", "export", "unset", "which", "type", "popd", "sleep", "kill", "mktemp", "open", "xdg-open", "tr"].map((name) => [name, true])
 );
 var READERS = Object.fromEntries(
   [
@@ -984,6 +984,12 @@ var KEYWORDS = Object.fromEntries(
   ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}"].map((name) => [name, true])
 );
 var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true };
+var FOREIGN_SHELLS = { fish: true, pwsh: true, powershell: true };
+var FISH_CODE = /^(-[a-z]*c[a-z]*|--command)$/;
+var PWSH_CODE = /^-c(o(m(m(a(n(d)?)?)?)?)?)?$/i;
+var PWSH_ENCODED = /^-(e|ec|en(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)$/i;
+var SHELL_INFO = /^(--version|-v|-version|--help|-h|-\?|-help)$/i;
+var PWSH_FILE = /^-f(i(l(e)?)?)?$/i;
 var RUNNERS = { xargs: true, parallel: true };
 var PATTERN_FIRST = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true };
 var PATTERN_OPTION = /^(-e|-f|--regexp|--expression|--file|--from-file)(=.*)?$|^-[ef].+/;
@@ -997,14 +1003,73 @@ var VALUE_OPTIONS = {
   tail: ["-n", "-c"],
   cut: ["-d", "-f", "-c", "-b"],
   sort: ["-k", "-t", "-o"],
+  // `-c`/`--css` is a link written into the output, not a file pandoc reads.
+  pandoc: ["-f", "--from", "-r", "--read", "-t", "--to", "-w", "--write", "--resource-path", "-M", "--metadata", "-V", "--variable", "--data-dir", "-c", "--css"],
+  tar: ["--exclude", "-b", "--blocking-factor", "--format", "--transform", "--strip-components", "--owner", "--group", "--mode", "--mtime"],
+  bsdtar: ["--exclude", "-b", "--format", "--strip-components", "--include", "-s"],
   pdftotext: ["-f", "-l", "-r", "-x", "-y", "-W", "-H", "-enc", "-opw", "-upw"],
   pdftoppm: ["-f", "-l", "-r", "-scale-to"],
-  tesseract: ["-l", "--psm", "--oem"],
+  tesseract: ["-l", "--psm", "--oem", "-c"],
   python: ["-m", "-W", "-X"],
   python3: ["-m", "-W", "-X"]
 };
+var FILE_OPTIONS = {
+  pandoc: [
+    "--csl",
+    "-H",
+    "--include-in-header",
+    "-B",
+    "--include-before-body",
+    "-A",
+    "--include-after-body",
+    "--template",
+    "--reference-doc",
+    "-L",
+    "--lua-filter",
+    "-F",
+    "--filter",
+    "--bibliography",
+    "--metadata-file",
+    "--highlight-style",
+    "--syntax-definition",
+    "--abbreviations"
+  ],
+  tar: ["-T", "--files-from", "-X", "--exclude-from"],
+  bsdtar: ["-T", "--files-from", "-X", "--exclude-from"]
+};
 var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
-var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|node(js)?|ruby|perl|php|deno|bun|Rscript|osascript|lua|tclsh|swift)$/;
+var NOT_CODE = { git: true, docker: true, podman: true, kubectl: true, gh: true, make: true, ag: true, ack: true, ssh: true };
+var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift)$/;
+var RUNNER_SUBCOMMAND = {
+  uv: "run",
+  poetry: "run",
+  pipenv: "run",
+  pdm: "run",
+  rye: "run",
+  hatch: "run",
+  conda: "run",
+  pixi: "run",
+  pipx: "run",
+  pnpm: "exec",
+  npm: "exec",
+  npx: null,
+  bunx: null,
+  uvx: null
+};
+var RUNNER_OPTION_VALUES = { "--with": true, "--from": true, "-p": true, "--python": true, "--project": true, "--directory": true, "-n": true, "--name": true, "-e": true, "--env": true, "--package": true };
+function interpreterAt(words, index) {
+  const name = commandName(words[index]);
+  if (INTERPRETER.test(name)) return index;
+  if (!(name in RUNNER_SUBCOMMAND)) return -1;
+  let j = index + 1;
+  const sub = RUNNER_SUBCOMMAND[name];
+  if (sub) {
+    if (words[j] !== sub) return -1;
+    j++;
+  }
+  while (j < words.length && words[j].startsWith("-")) j += RUNNER_OPTION_VALUES[words[j]] ? 2 : 1;
+  return INTERPRETER.test(commandName(words[j])) ? j : -1;
+}
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
@@ -1038,7 +1103,15 @@ function substitution(command, open) {
 function commandWords(command) {
   const commands = [];
   const substitutions = [];
+  const substitutionAt = [];
   const bodies = [];
+  const pipes = [];
+  const found = (...inner) => {
+    for (const text of inner) {
+      substitutions.push(text);
+      substitutionAt.push(commands.length);
+    }
+  };
   const heredocs = [];
   let words = [];
   let word = "";
@@ -1066,12 +1139,12 @@ function commandWords(command) {
       else if (c === "\\" && i + 1 < command.length) word += command[++i];
       else if (c === "$" && command[i + 1] === "(") {
         const [inner, next] = substitution(command, i + 1);
-        substitutions.push(inner);
+        found(inner);
         word += "$(\u2026)";
         i = next - 1;
       } else if (c === "`") {
         const close = command.indexOf("`", i + 1);
-        substitutions.push(command.slice(i + 1, close < 0 ? command.length : close));
+        found(command.slice(i + 1, close < 0 ? command.length : close));
         word += "$(\u2026)";
         i = close < 0 ? command.length : close;
       } else word += c;
@@ -1091,7 +1164,7 @@ function commandWords(command) {
       endWord();
     } else if (c === "\n") {
       endCommand();
-      for (const { delimiter, quoted, tabs } of heredocs.splice(0)) {
+      for (const { delimiter, quoted, tabs, at } of heredocs.splice(0)) {
         const lines = command.slice(i + 1).split("\n");
         let consumed = 0;
         const text = [];
@@ -1100,18 +1173,18 @@ function commandWords(command) {
           if ((tabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
           text.push(line);
         }
-        bodies.push({ text: text.join("\n"), quoted });
+        bodies.push({ text: text.join("\n"), quoted, at });
         i += consumed;
       }
     } else if (c === "$" && command.startsWith("((", i + 1) && isArithmetic(substitution(command, i + 1)[0])) {
       const [inner, next] = substitution(command, i + 1);
-      substitutions.push(...substitutionsIn(inner));
+      found(...substitutionsIn(inner));
       word += "0";
       started = true;
       i = next - 1;
     } else if (c === "$" && command[i + 1] === "(") {
       const [inner, next] = substitution(command, i + 1);
-      substitutions.push(inner);
+      found(inner);
       word += "$(\u2026)";
       started = true;
       i = next - 1;
@@ -1120,7 +1193,9 @@ function commandWords(command) {
       words.push(">");
       i += command[i + 2] === ">" ? 2 : 1;
     } else if ("|;&()`".includes(c)) {
+      const before = commands.length;
       endCommand();
+      if (c === "|" && command[i + 1] !== "|" && command[i - 1] !== "|" && commands.length > before) pipes[commands.length - 1] = true;
     } else if (c === "<" && command.startsWith("<<<", i)) {
       endWord();
       words.push("<<<");
@@ -1148,7 +1223,7 @@ function commandWords(command) {
         j++;
       }
       if (delimiter) {
-        heredocs.push({ delimiter, quoted, tabs });
+        heredocs.push({ delimiter, quoted, tabs, at: commands.length });
         words.push(delimiter);
       }
       i = j - 1;
@@ -1162,7 +1237,7 @@ function commandWords(command) {
     }
   }
   endCommand();
-  return { commands, substitutions, bodies };
+  return { commands, substitutions, substitutionAt, bodies, pipes };
 }
 var MAX_EXPANSION = 2e3;
 function globPattern(part) {
@@ -1209,6 +1284,13 @@ function exists(path) {
     return false;
   }
 }
+function isDirectory(path) {
+  try {
+    return statSync4(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
 function unwrap(words, start2) {
   let index = start2;
   while (index < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[index])) index++;
@@ -1232,21 +1314,42 @@ var OUTPUT_OPTIONS = {
   pandoc: ["-o", "--output"]
 };
 var FETCHERS = { curl: true, wget: true, cp: true, mv: true, ln: true, install: true, rsync: true, scp: true };
+var STREAMERS = { curl: true, wget: true };
+var STDOUT = /^\/dev\/(stdout|fd\/1)$/;
 var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-j": true };
-function readPaths(command, startCwd) {
+function readPaths(command, startCwd, startKnown = true) {
   const paths = [];
   const unresolved = [];
-  const { commands, substitutions, bodies } = commandWords(command);
+  const { commands, substitutions, substitutionAt, bodies, pipes } = commandWords(command);
   let cwds = [startCwd];
-  let cwdKnown = true;
+  let cwdKnown = startKnown;
+  const cwdsAt = [];
+  const knownAt = [];
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
   const fetched = /* @__PURE__ */ new Set();
   const written = /* @__PURE__ */ new Set();
+  const copiedTrees = /* @__PURE__ */ new Set();
   let fetchedUnknown = false;
   let writersSeen = 0;
-  let fetcherSeen = false;
+  let streamerSeen = false;
+  const scanNames = (text) => {
+    const spans = [];
+    for (const match of text.matchAll(IN_SCOPE_STRING)) {
+      const name = match[2];
+      if (isDynamic(name)) continue;
+      operand(name, false, true);
+      if ((isAbsolute2(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve2(cwd, home(name))))) {
+        spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length });
+      }
+    }
+    for (const match of text.matchAll(IN_SCOPE_TOKEN)) {
+      const at = match.index ?? 0;
+      if (isDynamic(match[0]) || spans.some((span) => at >= span.from && at < span.to)) continue;
+      operand(match[0], false, true);
+    }
+  };
   const operand = (word, strict, literal = false, missingOk = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
@@ -1255,14 +1358,14 @@ function readPaths(command, startCwd) {
       return;
     }
     if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) {
-      if (strict && IN_SCOPE_EXTENSION.test(word.replace(/[?#].*$/, ""))) unresolved.push(`${word} (a URL the reader fetches itself)`);
+      if (strict) unresolved.push(`${word} (a URL the reader fetches itself)`);
       return;
     }
     const path = home(word);
     if (path.startsWith("/dev/")) return;
     const absolute = isAbsolute2(path);
     if (!absolute && !cwdKnown) {
-      if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
+      if (isGlob(word) && !literal || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
       return;
     }
     const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve2(cwd, path));
@@ -1283,7 +1386,7 @@ function readPaths(command, startCwd) {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists);
     paths.push(...found);
-    if (inScope && !found.length && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep2)))) {
+    if (inScope && candidates.some((candidate) => [...copiedTrees].some((tree) => candidate.startsWith(tree + sep2)))) {
       unresolved.push(`${word} (copied earlier in the same command)`);
       return;
     }
@@ -1294,14 +1397,16 @@ function readPaths(command, startCwd) {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
     if (fetcher || name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
-    if (fetcher) fetcherSeen = true;
+    const operands = words.slice(index + 1).filter((word, i, all) => word !== ">" && word !== "<" && all[i - 1] !== ">" && all[i - 1] !== "<");
+    const toStdout = operands.some((word) => STDOUT.test(word));
+    if (STREAMERS[name] || toStdout && (name === "scp" || name === "rsync" || name === "cp" && operands.some(isDynamic))) streamerSeen = true;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
-      for (const target of at(words[i + 1])) (fetcher || fetcherSeen ? fetched : written).add(target);
+      for (const target of at(words[i + 1])) (fetcher || streamerSeen ? fetched : written).add(target);
     }
     if (!fetcher) {
       const local = (word) => {
-        if (word && !isDynamic(word)) for (const target of at(word)) (fetcherSeen ? fetched : written).add(target);
+        if (word && !isDynamic(word)) for (const target of at(word)) (streamerSeen ? fetched : written).add(target);
       };
       const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith("-") && all[i - 1] !== ">" && word !== ">");
       if (name === "tee") positional.forEach(local);
@@ -1346,12 +1451,18 @@ function readPaths(command, startCwd) {
       fetchedUnknown = true;
       return;
     }
+    const sources = plain.slice(0, -1);
+    const recursive = words.slice(index + 1).some((word) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(word) || word === "--recursive" || word === "--archive");
+    const tree = recursive || sources.some((source) => isGlob(source) || isDynamic(source) || /\/\.?$/.test(source) || at(source).some(isDirectory));
     for (const target of at(destination)) {
       fetched.add(target);
-      for (const source of plain.slice(0, -1)) fetched.add(join6(target, basename4(source)));
+      for (const source of sources) fetched.add(join6(target, basename4(source)));
+      if (tree) copiedTrees.add(target);
     }
   };
-  for (const original of commands) {
+  for (const [position, original] of commands.entries()) {
+    cwdsAt[position] = cwds;
+    knownAt[position] = cwdKnown;
     const words = [...original];
     while (words.length && KEYWORDS[words[0]]) words.shift();
     if (!words.length) continue;
@@ -1378,9 +1489,14 @@ function readPaths(command, startCwd) {
           continue;
         }
         const before = unresolved.length;
-        for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
+        let urls = false;
+        for (const word of words.slice(list + 1)) {
+          if (word === "do") continue;
+          if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) urls = true;
+          else operand(word, true);
+        }
         const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
-        if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
+        if (variable && unresolved.length === before && !urls && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
         continue;
       }
       if (head === "eval") {
@@ -1443,9 +1559,41 @@ function readPaths(command, startCwd) {
           continue;
         }
       }
+      const scriptFile = FOREIGN_SHELLS[name] && name !== "fish" ? words.findIndex((word, i) => i > index && PWSH_FILE.test(word)) : -1;
+      if (FOREIGN_SHELLS[name] && !(scriptFile >= 0 && words[scriptFile + 1] !== void 0 && words[scriptFile + 1] !== "-")) {
+        const rest = words.slice(index + 1);
+        const flag = rest.findIndex((word) => (name === "fish" ? FISH_CODE : PWSH_CODE).test(word));
+        const code = flag >= 0 ? rest[flag + 1] : void 0;
+        if (name !== "fish" && rest.some((word) => PWSH_ENCODED.test(word))) {
+          unresolved.push("an encoded PowerShell command");
+          continue;
+        }
+        if (code !== void 0 && code !== "-") {
+          if (WHOLE_EXPANSION.test(code)) unresolved.push(`${name} -c with code built at run time`);
+          else scanNames(code);
+          for (let i = index + flag + 3; i < words.length; i++) {
+            const word = words[i];
+            if (word === ">" || word === "<<" || word === "<<<") i++;
+            else if (word === "<") operand(words[++i] ?? "", true);
+            else if (!word.startsWith("-")) operand(word, false);
+          }
+          continue;
+        }
+        const info = rest.some((word) => SHELL_INFO.test(word));
+        const script = rest.some((word) => !word.startsWith("-") && word !== "<" && word !== ">" && word !== "<<" && word !== "<<<");
+        if (!info && (flag >= 0 || rest.includes("<<") || rest.includes("<<<") || rest.includes("-") || !script)) {
+          unresolved.push("commands fed to a shell");
+          continue;
+        }
+      }
       const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
       const isTar = name === "tar" || name === "bsdtar";
       const strict = READERS[name] === true && !creates;
+      const members = isTar && words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get|delete)$/.test(word) || i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word));
+      let tarDir;
+      const interpreter = interpreterAt(words, index);
+      let scriptSeen = false;
+      const fileOptions = FILE_OPTIONS[name] ?? [];
       let archiveNext = false;
       const valueOptions = VALUE_OPTIONS[name] ?? [];
       const outputs = OUTPUT_OPTIONS[name] ?? [];
@@ -1468,6 +1616,7 @@ function readPaths(command, startCwd) {
           continue;
         }
         if (options && word === "--") {
+          if (interpreter > i) continue;
           options = false;
           continue;
         }
@@ -1481,31 +1630,55 @@ function readPaths(command, startCwd) {
             continue;
           }
           if (equals > 0) {
-            if (isTar && option === "--file") operand(word.slice(equals + 1), strict);
-            else if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
+            const value = word.slice(equals + 1);
+            if (isTar && option === "--file") operand(value, strict);
+            else if (isTar && option === "--directory") tarDir = tarDirectory(tarDir, value, cwdKnown);
+            else if (fileOptions.includes(option)) operand(value, false);
+            else if (isTar && valueOptions.includes(option)) {
+            } else if (!outputs.includes(option)) operand(value, false, true);
+            continue;
+          }
+          if (fileOptions.includes(word)) {
+            if (i + 1 < words.length) operand(words[++i], false);
+            continue;
+          }
+          if (isTar && (word === "-C" || word === "--directory" || /^-C./.test(word))) {
+            tarDir = tarDirectory(tarDir, word.length > 2 && word.startsWith("-C") ? word.slice(2) : words[++i], cwdKnown);
             continue;
           }
           if (isTar && (word === "--file" || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
             archiveNext = true;
             continue;
           }
-          const code = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name];
+          if (name === "jq" && (word === "--arg" || word === "--argjson")) {
+            i += 2;
+            continue;
+          }
+          if (name === "jq" && (word === "--rawfile" || word === "--slurpfile")) {
+            i++;
+            if (i + 1 < words.length) operand(words[++i], strict);
+            continue;
+          }
+          const codeFlag = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name] && !valueOptions.includes(word);
+          const code = codeFlag && interpreter >= 0 && interpreter < i && !scriptSeen;
+          if (codeFlag && !code && !READERS[name] && !NOT_CODE[name] && i + 1 < words.length) scanNames(words[i + 1]);
           const takesValue = valueOptions.includes(word) || code || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
           if (takesValue && i + 1 < words.length) {
             const value = words[++i];
             if (outputs.includes(word)) continue;
             if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-            else if (code) {
-              if (isDynamic(value) && strict && !INTERPRETER.test(name)) unresolved.push(value);
-              else if (!isDynamic(value)) operand(value, false, true);
-              for (const file of namesIn(value)) operand(file, false, true);
-            } else if (!isDynamic(value)) operand(value, false, true);
+            else if (code) scanNames(value);
+            else if (!isDynamic(value) && !isTar) operand(value, false, true);
           }
+          continue;
+        }
+        if (isTar && i === index + 1 && /^[A-Za-z]+$/.test(word)) {
+          if (word.includes("f")) archiveNext = true;
           continue;
         }
         if (patternPending) {
           patternPending = false;
-          if (!isDynamic(word)) operand(word, false);
+          if (!isDynamic(word)) operand(word, false, !cwdKnown);
           continue;
         }
         if (INPUT_THEN_OUTPUT[name] && inputSeen) {
@@ -1513,42 +1686,124 @@ function readPaths(command, startCwd) {
           continue;
         }
         if (isTar) {
-          operand(word, strict, false, !archiveNext);
+          if (archiveNext) operand(word, strict);
+          else if (!members) {
+            const local = home(word);
+            if ((tarDir === null || !cwdKnown && isGlob(word)) && !isAbsolute2(local)) {
+              if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a tar -C or cd it cannot follow)`);
+            } else if (tarDir && !isAbsolute2(local) && isGlob(word) && !isDynamic(word)) {
+              const lists = cwds.map((cwd) => ({ cwd, list: expand(cwd, word) }));
+              if (lists.some(({ list }) => list === null)) unresolved.push(`${word} (matches too many files)`);
+              for (const { cwd, list } of lists) for (const match of (list ?? []).filter(exists)) operand(join6(tarDir, relative2(cwd, match)), false);
+            } else operand(tarDir && !isAbsolute2(local) ? join6(tarDir, word) : word, false);
+          }
           archiveNext = false;
           continue;
         }
         operand(word, strict);
         inputSeen = true;
+        if (interpreter >= 0 && i > interpreter) scriptSeen = true;
       }
     } finally {
       recordWrites(words, writer, commandName(words[writer]));
     }
   }
-  const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text);
-  for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
-    if (!cwdKnown) {
-      const nested = readPaths(inner, startCwd);
+  const inline = substitutions.map((text, n) => ({ text, at: substitutionAt[n] }));
+  const fromBodies = bodies.filter((body) => !body.quoted).flatMap((body) => substitutionsIn(body.text).map((text) => ({ text, at: body.at })));
+  for (const { text: inner, at } of [...inline, ...fromBodies]) {
+    const known = knownAt[at] ?? cwdKnown;
+    const where = cwdsAt[at] ?? cwds;
+    if (!known) {
+      const nested = readPaths(inner, startCwd, false);
+      paths.push(...nested.paths);
       const refused = nested.unresolved.filter((reason) => !reason.includes("(not there before"));
-      const named = nested.paths.some((path) => IN_SCOPE_EXTENSION.test(path));
-      if (refused.length || named || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
+      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
       continue;
     }
-    for (const cwd of cwds) {
+    for (const cwd of where) {
       const nested = readPaths(inner, cwd);
       paths.push(...nested.paths);
       unresolved.push(...nested.unresolved);
     }
   }
-  for (const body of bodies) for (const name of namesIn(body.text)) operand(name, false, true);
+  const dataOnly = (at) => {
+    const owner = [...commands[at] ?? []];
+    while (owner.length && KEYWORDS[owner[0]]) owner.shift();
+    return DATA_COMMANDS[commandName(owner[unwrap(owner, 0)])] === true;
+  };
+  const searched = (at) => {
+    for (let k = at; ; k++) {
+      if (!dataOnly(k)) return true;
+      if (!pipes[k]) return false;
+    }
+  };
+  for (const body of bodies.filter((body2) => searched(body2.at))) {
+    cwds = cwdsAt[body.at] ?? cwds;
+    cwdKnown = knownAt[body.at] ?? cwdKnown;
+    scanNames(body.text);
+  }
   return { paths: [...new Set(paths)], unresolved };
 }
 var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
-var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${EXTENSIONS}(?![\\w.])`, "gi");
-var IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]+${EXTENSIONS})\\1`, "gi");
-function namesIn(text) {
-  const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2]);
-  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]));
-  return [...new Set(names)].filter((name) => !isDynamic(name));
+var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]{1,400}${EXTENSIONS}(?![\\w.])`, "gi");
+var IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]{1,400}${EXTENSIONS})\\1`, "gi");
+var DATA_COMMANDS = Object.fromEntries(
+  [
+    "cat",
+    "tee",
+    "git",
+    "gh",
+    "sed",
+    "awk",
+    "grep",
+    "rg",
+    "sort",
+    "uniq",
+    "head",
+    "tail",
+    "tac",
+    "nl",
+    "paste",
+    "rev",
+    "tr",
+    "wc",
+    "cut",
+    "jq",
+    "yq",
+    "column",
+    "fold",
+    "envsubst",
+    "mail",
+    "less",
+    "more",
+    "base64",
+    "xxd",
+    "diff",
+    "patch",
+    "psql",
+    "mysql",
+    "sqlite3",
+    "redis-cli",
+    "mongosh",
+    "curl",
+    "http",
+    "kubectl",
+    "docker",
+    "podman",
+    "ssh",
+    "pbcopy",
+    "xclip",
+    "xsel",
+    "wl-copy"
+  ].map((name) => [name, true])
+);
+function tarDirectory(current, value, cwdKnown) {
+  if (value === void 0 || isDynamic(value)) return null;
+  const dir = home(value);
+  if (isAbsolute2(dir)) return dir;
+  if (current === null) return null;
+  if (current) return join6(current, value);
+  return cwdKnown ? value : null;
 }
 function substitutionsIn(text) {
   const found = [];
@@ -1635,23 +1890,61 @@ function problem(name, result) {
   }
 }
 function sniff(path) {
-  let head;
+  if (!statSync4(path).isFile()) return null;
+  const head = Buffer.alloc(512);
+  const fd = openSync(path, "r");
+  let length;
   try {
-    const fd = openSync(path, "r");
-    head = Buffer.alloc(16);
-    readSync(fd, head, 0, 16, 0);
+    length = readSync(fd, head, 0, 512, 0);
+  } finally {
     closeSync(fd);
-  } catch {
-    return null;
   }
   const hex = head.toString("hex");
-  if (head.subarray(0, 4).toString("latin1") === "%PDF") return "application/pdf";
-  if (hex.startsWith("89504e47")) return "image/png";
+  const text = head.toString("latin1");
+  if (text.startsWith("%PDF-")) return "application/pdf";
+  if (hex.startsWith("89504e470d0a1a0a")) return "image/png";
   if (hex.startsWith("ffd8ff")) return "image/jpeg";
-  if (head.subarray(0, 4).toString("latin1") === "GIF8") return "image/gif";
-  if (head.subarray(0, 4).toString("latin1") === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
-  if (/^(504b0304|1f8b|425a68|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
+  if (text.startsWith("GIF87a") || text.startsWith("GIF89a")) return "image/gif";
+  if (text.startsWith("RIFF") && text.slice(8, 12) === "WEBP") return "image/webp";
+  if (/^(504b0304|1f8b08|425a683[1-9]314159265359|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
+  if (svgRoot(head.subarray(0, length).toString("utf8"))) return "image/svg+xml";
   return null;
+}
+function doctypeEnd(text, from) {
+  let subset = false;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"' || c === "'") {
+      const close = text.indexOf(c, i + 1);
+      if (close < 0) return -1;
+      i = close;
+    } else if (text.startsWith("<!--", i)) {
+      const close = text.indexOf("-->", i + 4);
+      if (close < 0) return -1;
+      i = close + 2;
+    } else if (c === "[") subset = true;
+    else if (c === "]") subset = false;
+    else if (c === ">" && !subset) return i + 1;
+  }
+  return -1;
+}
+function svgRoot(text) {
+  let at = text.charCodeAt(0) === 65279 ? 1 : 0;
+  for (; ; ) {
+    while (at < text.length && /\s/.test(text[at])) at++;
+    const ends = [["<?", "?>"], ["<!--", "-->"], ["<!DOCTYPE", ">"]];
+    const item = ends.find(([open]) => text.startsWith(open, at) || open === "<!DOCTYPE" && text.slice(at, at + 9).toUpperCase() === open);
+    if (!item) return /^<svg[\s>]/i.test(text.slice(at, at + 5));
+    if (item[0] === "<!DOCTYPE") {
+      const end2 = doctypeEnd(text, at + item[0].length);
+      if (end2 < 0) return false;
+      at = end2;
+      continue;
+    }
+    const end = text.indexOf(item[1], at + item[0].length);
+    if (end < 0) return false;
+    at = end + item[1].length;
+  }
 }
 async function attachmentGate(attachment, root2, deadline) {
   const kind = attachment.type ?? "file";
@@ -1679,14 +1972,20 @@ async function attachmentGate(attachment, root2, deadline) {
   } catch {
   }
   const inProject = inside2(target, realRoot);
-  const sniffed = sniff(target);
+  let sniffed;
+  try {
+    sniffed = sniff(target);
+  } catch {
+    return { kind: "deny", reason: `agntz could not check ${label}: it could not be read.` };
+  }
   if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
   const dotfile = [target, path].every((name) => extname2(name) === "") && basename4(target).startsWith(".");
-  if (dotfile && !claimed && sniffed && !work) return gate(target, sniffed, CLIENT, deadline, label, basename4(path));
+  const agrees = sniffed !== null && sniffed !== "application/octet-stream" && (!media || media === sniffed) && (attachment.type !== "image" || sniffed.startsWith("image/"));
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename4(path));
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }
-  const type = media && ACCEPTED[media] ? media : "application/octet-stream";
+  const type = sniffed ?? (media && ACCEPTED[media] ? media : "application/octet-stream");
   return gate(target, type, CLIENT, deadline, label, basename4(path));
 }
 async function onPrompt(event, deadline) {

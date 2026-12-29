@@ -304,10 +304,40 @@ describe('UserPromptSubmit', () => {
     assert.equal((await prompt(outside, 'file'))?.decision, 'block')
   })
 
-  test('a pasted nameless project file (Makefile) is not uploaded', async () => {
-    const makefile = file('Makefile', 'all:\n\techo hi')
-    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: makefile }] })
+  test('a pasted dot-named image whose declared type matches its bytes is scanned', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const shot = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.shot')
+    writeFileSync(shot, Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'))
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/png', file_path: shot }] })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
+  test('a pasted dot-named SVG declared as one is scanned', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const vector = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.vector')
+    writeFileSync(vector, '<?xml version="1.0"?>\n<?xml-stylesheet href="a.css"?>\n<!DOCTYPE svg [<!ELEMENT svg ANY>]>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    // A doctype whose quoted system id holds a bracket.
+    const legacy = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.legacy')
+    writeFileSync(legacy, '<!DOCTYPE svg SYSTEM "assets[legacy.dtd">\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [vector, legacy].map((file_path) => ({ type: 'image', media_type: 'image/svg+xml', file_path })) })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 2)
+  })
+
+  test('a pasted nameless file opening with many comments is classified at once', async () => {
+    const page = file('page', `${'<!---->'.repeat(70)}<html></html>`)
+    const started = Date.now()
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: page }] })
     assert.equal(out, null)
+    assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
+  })
+
+  test('a pasted nameless project file (Makefile) is not uploaded', async () => {
+    const prompt = (path: string) => handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: path }] })
+    assert.equal(await prompt(file('Makefile', 'all:\n\techo hi')), null)
+    // Starts like a GIF signature, but is text.
+    assert.equal(await prompt(file('GNUmakefile', 'GIF8_FLAGS := optimize\nall:\n')), null)
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 
@@ -419,6 +449,63 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('cd docs && T=$(python3 extract.py a.pdf)'), ['docs/a.pdf'])
   assert.deepEqual(paths("bash -c 'echo $HOME; cat docs/a.pdf'"), ['docs/a.pdf'])
   assert.deepEqual(paths('echo $((1<<2))\ncat docs/b.pdf'), ['docs/b.pdf'])
+  // `-c`/`-e`/`-p` are flags outside interpreters: a glob after them is expanded and scanned.
+  assert.deepEqual(paths('cat -e docs/*.pdf; xxd -p docs/*.pdf; od -c docs/*.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  // File names written in code are scanned for any -c/-e, not only for known interpreters.
+  assert.deepEqual(paths(`npx tsx -e "require('fs').readFileSync('docs/a.pdf')"; fish -c "cat docs/b.pdf"`), ['docs/a.pdf', 'docs/b.pdf'])
+  // A search pattern that mentions an interpreter does not make the next pattern code.
+  assert.deepEqual(paths('grep -e python -e "see notes.txt" docs/a.pdf'), ['docs/a.pdf'])
+  // Tar member names select inside the archive: a local file of that name is not read. A file list
+  // (-T) is read, and in any other mode (append, create) the operands are local files.
+  assert.deepEqual(paths('tar -tf - notes.txt'), [])
+  assert.deepEqual(paths('tar -tf docs/a.pdf -T notes.txt'), ['docs/a.pdf', 'notes.txt'])
+  assert.deepEqual(paths('tar -rf docs/a.pdf notes.txt'), ['docs/a.pdf', 'notes.txt'])
+  assert.deepEqual(paths('tar --delete -f docs/a.pdf notes.txt; tar -rf docs/a.pdf --exclude notes.txt src'), ['docs/a.pdf'])
+  assert.deepEqual(paths('tar -rf docs/a.pdf -C docs b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('tar -cf - --directory=docs a.pdf; tar -cf - -Cdocs b.pdf; tar -cf - --exclude=notes.txt src'), ['docs/a.pdf', 'docs/b.pdf'])
+  // The shell expands a glob where it runs; tar reads each name under its -C (none here).
+  assert.deepEqual(paths('tar -cf /tmp/agntz-o.tar -C docs *.pdf'), [])
+  // fish and pwsh code is searched for names, bundled and long code flags included.
+  assert.deepEqual(paths("fish -lc 'cat docs/a.pdf'; pwsh -command 'Get-Content docs/b.pdf'"), ['docs/a.pdf', 'docs/b.pdf'])
+  // pandoc's --css is a link it writes, not a file it reads.
+  assert.deepEqual(paths('pandoc -s -c docs/*.pdf --css=docs/*.pdf notes.txt'), ['notes.txt'])
+  // A heredoc piped into an interpreter is a script: the names in it are scanned. Data for anything
+  // else (a commit message, release notes) is not read as file names.
+  assert.deepEqual(paths("cat <<'E' | python3 -\nopen('docs/a.pdf')\nE"), ['docs/a.pdf'])
+  assert.deepEqual(paths(`git commit -m "$(cat <<'EOF'\nAdd docs/a.pdf\nEOF\n)"; cat > notes.md <<'EOF'\nSee docs/b.pdf\nEOF`), [])
+  assert.deepEqual(paths("LC_ALL=C cat <<'NOTES'\nSee docs/a.pdf\nNOTES"), [])
+  assert.deepEqual(paths("SKIP=ruff git commit -F - <<'EOF'\nExport docs/a.pdf\nEOF\npsql -U app <<'EOF'\nSELECT 'docs/b.pdf';\nEOF"), [])
+  // A name inside a quoted shell command in code is still found.
+  assert.deepEqual(paths(`python3 -c "import os; os.system('cat docs/a.pdf')"`), ['docs/a.pdf'])
+  // pwsh: what follows -Command is more of the command; fish: what follows the code is $argv.
+  assert.deepEqual(paths('pwsh -Command Get-Content docs/a.pdf; fish -c "cat $argv[1]" docs/b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  // A long unbroken line in a script heredoc is searched in linear time.
+  const started = Date.now()
+  readPaths(`python3 - <<'EOF'\n# ${'QUJD'.repeat(50000)}\nEOF`, dir)
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
+  // A quoted name in code is taken whole, not also by its tail.
+  const spaced = mkdtempSync(join(tmpdir(), 'agntz-spaced-'))
+  for (const name of ['Annual Report.pdf', 'Report.pdf']) writeFileSync(join(spaced, name), 'x')
+  assert.deepEqual(readPaths(`python3 -c "open('Annual Report.pdf')"`, spaced).paths, [join(spaced, 'Annual Report.pdf')])
+  // Two quoted names that share a tail are both kept.
+  assert.deepEqual(readPaths(`python3 -c "open('Report.pdf'); open('Annual Report.pdf')"`, spaced).paths.sort(), [join(spaced, 'Annual Report.pdf'), join(spaced, 'Report.pdf')])
+  // A quoted command run from code keeps the names in it, whatever its first word.
+  assert.deepEqual(paths(`python3 -c "import subprocess; subprocess.run('gs -q -o - docs/a.pdf', shell=True)"`), ['docs/a.pdf'])
+  // A heredoc fed to a runner the hook does not know, or through more than one pipe, is searched.
+  assert.deepEqual(paths("uv run --with pypdf - <<'EOF'\nopen('docs/a.pdf')\nEOF"), ['docs/a.pdf'])
+  assert.deepEqual(paths("cat <<'EOF' | sed 's/^ *//' | python3 -\n  open('docs/b.pdf')\nEOF"), ['docs/b.pdf'])
+  // Here-string data given to fish is not a file.
+  assert.deepEqual(readPaths(`fish -c 'cat' <<< Report.pdf`, spaced).paths, [])
+  // A file-valued pandoc option is resolved like an operand.
+  assert.deepEqual(paths('pandoc notes.txt -s -H docs/*.pdf'), ['notes.txt', 'docs/a.pdf', 'docs/b.pdf'])
+  // After the script, -p/-c belong to the script: the glob is the script's input.
+  assert.deepEqual(paths('python3 extract.py -p docs/*.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths(`npm exec -- node -e "require('fs').readFileSync('docs/a.pdf')"`), ['docs/a.pdf'])
+  assert.deepEqual(paths('jq -n --rawfile x notes.txt "$x"'), ['notes.txt'])
+  // A search's -e and a container's -e are not code: names in them are not files to scan.
+  assert.deepEqual(paths('git grep -n -e TODO -e "see notes.txt" -- src; docker run --rm -e INPUT=notes.txt img'), [])
+  // After a cd it cannot follow, an absolute glob in a substitution is still scanned.
+  assert.deepEqual(paths(`cd "$D" && T="$(pdftotext ${dir}/docs/a* -)"`), ['docs/a.pdf'])
   for (const ordinary of [
     'npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
     '"$VENV/bin/python" script.py',
@@ -440,6 +527,25 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'tar -xOf bundle.tar guide.md',
     'wget -q https://example.com/a.pdf && wget -q https://example.com/b.pdf',
     'cd "$BUILD_DIR" && echo "$(git log -1 --format=[%h])"',
+    'COUNT=4; head -c "$COUNT" notes.txt; tail -c "$BYTES" notes.txt; cut -c "1-$W" notes.txt',
+    'cp src/a.ts dist/ && npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
+    'cp .env.example .env && pytest -q 2>&1 | tee /tmp/agntz-out.txt; tail -30 /tmp/agntz-out.txt',
+    'cp input.json settings.bak && printf done > status.txt && cat status.txt',
+    'MEMBER=notes.txt; tar -cf - notes.txt | tar -tf - "$MEMBER"',
+    'for url in https://example.test/guide.pdf; do echo "$url"; done',
+    'cp notes.txt docs/ && cat docs/a.pdf',
+    'pandoc -s -c https://cdn.example.com/style.css notes.txt -o /tmp/agntz-out.html',
+    "jq -n '$url' --arg url https://example.test",
+    'printf "%s\\n" "$(wc -l docs/*.pdf)"; cd "$BUILD_DIR"',
+    "cd \"$BUILD_DIR\" && count=$(grep -c '[a-z]' src/a.ts) && echo \"$count\"",
+    'MEMBER=README; tar -cf - notes.txt | tar -tf - "$MEMBER.md"',
+    'cd "$(git rev-parse --show-toplevel)" && NAME=$(echo "$X" | tr "[:upper:]" "[:lower:]")',
+    'cp /dev/null /dev/stdout; printf done > status.txt; cat status.txt',
+    'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
+    'rsync docs/a.pdf /tmp/agntz-o/ > /dev/stdout; printf done > status.txt; cat status.txt',
+    'fish --version; pwsh -Version; fish --no-config --version',
+    "pwsh -NoProfile -File ./read-input.ps1 <<< 'sample'",
+    `cd "$BUILD_DIR" && tar -cf - -C ${dir} -C docs a.pdf`,
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -473,9 +579,33 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'pandoc https://example.com/r.md -t plain',
     'cp -r /tmp/agntz-src /tmp/agntz-dst && cat /tmp/agntz-dst/sub/notes.md',
     'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
+    'curl -sL https://example.com/r.pdf -o /tmp/agntz-x/r.pdf && xxd -p /tmp/agntz-x/*.pdf',
+    'curl -sOL https://example.com/r.pdf && od -c *.pdf',
+    'python3 fetch.py && unzip -p /tmp/agntz-dl/new.zip',
+    'python3 fetch.py && cat -e /tmp/agntz-dl/new.pdf',
+    'python3 fetch.py && tar xOf /tmp/agntz-dl/new.tar',
+    'python3 fetch.py && tar -x -p -f /tmp/agntz-dl/new.tar',
+    'for u in https://example.com/r.pdf; do pandoc "$u" -t plain; done',
+    'pandoc "https://example.com/download?id=5" -t plain',
+    'cp -r /tmp/agntz-src/. docs && cat docs/a.pdf',
+    'scp host:/r.pdf /dev/stdout | tee /tmp/agntz-dl/r2.pdf; pdftotext /tmp/agntz-dl/r2.pdf -',
+    'rsync host:/r.pdf /dev/stdout | tee /tmp/agntz-dl/r3.pdf; pdftotext /tmp/agntz-dl/r3.pdf -',
+    'rm -rf docs && cp -r /tmp/agntz-pack docs && cat docs/a.pdf',
+    'rsync -d host:/tmp/agntz-trees/ docs && cat docs/a.pdf',
+    'cp -R --parents deep/trees docs/ && cat docs/a.pdf',
+    'cp "$F" /dev/stdout | tee /tmp/agntz-dl/b.pdf; pdftotext /tmp/agntz-dl/b.pdf -',
+    'tar -cf /tmp/agntz-o.tar -C "$D" docs/*.pdf',
+    "echo 'cat docs/a.pdf' | fish",
+    "printf 'Get-Content docs/a.pdf' | pwsh -",
+    'pwsh -EncodedCommand ZwBjACAAYQAuAHAAZABmAA==',
+    'cp -r "$SRC" docs && cat docs/a.pdf',
+    'cd "$D" && tar -cf - -C . *.pdf | strings',
+    `CMD='cat docs/a.pdf'; fish -c "$CMD"`,
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }
+  // After a cd it cannot follow, a relative glob in a substitution is refused whatever is here now.
+  assert.notDeepEqual(readPaths('cd "$D"; echo "$(cat docs/*)"', mkdtempSync(join(tmpdir(), 'agntz-empty-'))).unresolved, [])
   assert.deepEqual(readPaths('cd "$(git rev-parse --show-toplevel)" && grep -rn foo src && cat package.json', dir).unresolved, [])
 })
 

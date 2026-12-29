@@ -124,12 +124,22 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
   by itself (a script with the names inside it, `rg pattern ~/Downloads` over a directory, a
   variable passed to a program that is not a known reader, a name built in code such as
   `glob.glob('*.pdf')` or `os.path.join(…)`), and it does not model every shell form (arithmetic
-  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. The Read tool,
-  `@` mentions and pasted files are always checked.
+  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. Loops and
+  functions are read once, in order: a substitution in a loop body is checked with the directory
+  the loop starts in, even when a later `cd` in the body changes it. Code given to `fish -c`,
+  `pwsh -c` or `npm exec -c` is searched for the file names written in it, not parsed as a shell
+  (a glob or a `cd` inside it is not followed). After a copy of a tree, a glob or a directory,
+  reading anything under its destination in the same command is refused, also files the copy
+  does not touch. The words of a command are read without their quotes, so a quoted glob given
+  to a program (`node x.js '*.txt'`) is expanded as if the shell had. The Read tool, `@` mentions
+  and pasted files are always checked.
 - Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
   becomes a file and is not scanned.
 - Some ordinary commands are refused: a reader given files through a command substitution
-  (`wc -l $(git ls-files)`), or `xargs` running anything that may print a file.
+  (`wc -l $(git ls-files)`), `xargs` running anything that may print a file, or `fish`/`pwsh` code
+  that is a single variable (`pwsh -Command '$PSVersionTable'`).
+- Files named in code or in a heredoc fed to a program the hook does not know as a data tool are
+  scanned even when the code only writes them (`open('out.pdf', 'wb')`, the target of a copy).
 - Windows is not tested yet.
 - Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
   rule written for one file does not stop Claude reading that file's sanitized copy.
