@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -98,15 +98,28 @@ async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promi
         if (readError instanceof Error && 'code' in readError && readError.code === 'ENOENT') continue // released meanwhile
         throw readError
       }
-      // An empty lock is one being written: its owner is alive.
-      if (holder && !alive(Number(holder.split(':')[0]))) {
+      // An empty lock is one being written, unless it has stayed empty (its writer died).
+      let stale = holder ? !alive(Number(holder.split(':')[0])) : false
+      if (!holder) {
+        try {
+          stale = Date.now() - statSync(lockPath()).mtimeMs > 10_000
+        } catch {
+          continue
+        }
+      }
+      if (stale) {
         const aside = `${lockPath()}.${randomUUID()}`
         try {
           renameSync(lockPath(), aside)
+        } catch (renameError) {
+          if (renameError instanceof Error && 'code' in renameError && renameError.code === 'ENOENT') continue // another waiter took it
+          throw renameError
+        }
+        try {
           // Moved a fresh lock after all: put it back without replacing a newer one.
           if (readFileSync(aside, 'utf8') !== holder) linkSync(aside, lockPath())
         } catch {
-          // another waiter took it over first, or a newer lock is in place
+          // a newer lock is in place
         }
         rmSync(aside, { force: true })
         continue

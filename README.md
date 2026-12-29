@@ -45,17 +45,17 @@ Files are scanned when Claude reads them with the Read or Grep tool, when you me
 or paste them into the prompt, and when a shell command names them: every existing file a command
 names is scanned before it runs, unless the command is one that never prints a file (`cp`, `mv`,
 `rm`, `ls`, `mkdir`, `echo` and a few others). Commands inside `$(…)`, backticks, `sh -c` and `for`
-loops count; comments and heredoc bodies do not. A command whose files cannot be told from the
+loops count, and so do file names written in a heredoc script (`python3 - <<EOF`); comments do not. A command whose files cannot be told from the
 command line is refused, with a pointer to the Read tool:
 
 - a variable, command substitution or brace expansion among the files a reader (`cat`, `pdftotext`,
   `grep`…) is given;
-- a PDF, image, archive or text name a reader is given that does not exist yet (an earlier part of
-  the command may download or copy it), except a converter's output;
+- a file an earlier part of the same command downloads or copies (`curl -o`, `wget -O`, `cp`, `mv`),
+  since its bytes cannot be scanned before the command runs;
 - file names fed through `xargs`, `parallel`, `find -exec` or `fd -x`;
 - commands piped or fed to a shell, built by `eval` or named by a variable;
-- a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob in a
-  directory name.
+- a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob that
+  matches thousands of files.
 
 A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
 and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one

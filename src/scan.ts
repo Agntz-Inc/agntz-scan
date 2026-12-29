@@ -255,9 +255,11 @@ export async function scanFile(credential: Credential, path: string, contentType
       const newest = newestEngine(credential)
       // A replay made by an older engine is scanned again under a key naming the newer one. A scan
       // just uploaded is the server's current answer and is taken as is (one credit, no loop).
-      // Once replayed under the newer engine's key, the answer is the server's own (a rollback).
-      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && key !== `${base}-${newest}`) {
-        key = `${base}-${newest}`
+      // A replay made by an older engine is scanned again: first under a key naming the newer
+      // engine, and if that key too replays an old result (made during a rollback), under a fresh
+      // one. A scan just uploaded is the server's current answer and is taken as is.
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && attempt < 3) {
+        key = key === base ? `${base}-${newest}` : `${base}-${newest}-${Date.now()}`
         continue
       }
       if (version) recordEngine(credential, version)

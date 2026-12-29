@@ -201,6 +201,22 @@ describe('Read', () => {
     }
   })
 
+  test('tracked text is not uploaded when GIT_DIR points elsewhere', async () => {
+    const tracked = file('sub/notes.md', '# tracked')
+    execFileSync('git', ['-C', project, 'add', 'sub/notes.md'])
+    const other = mkdtempSync(join(tmpdir(), 'agntz-dotfiles-'))
+    execFileSync('git', ['init', '-q', '--bare', other])
+    process.env.GIT_DIR = other
+    process.env.GIT_WORK_TREE = tmpdir()
+    try {
+      assert.equal(await handle(read(tracked)), null)
+      assert.equal(api.count('POST /scans/presign'), 0)
+    } finally {
+      delete process.env.GIT_DIR
+      delete process.env.GIT_WORK_TREE
+    }
+  })
+
   test('tracked text is not uploaded when git cannot read its index', async () => {
     const tracked = file('NOTES.md', '# tracked')
     execFileSync('git', ['-C', project, 'add', 'NOTES.md'])
@@ -245,6 +261,14 @@ describe('UserPromptSubmit', () => {
     assert.equal(await prompt({ type: 'document', file_path: license }), null)
     assert.equal(api.count('POST /scans/presign'), 0)
     assert.equal((await prompt({ type: 'image', media_type: 'image/png', file_path: file('shot.heic', 'png') }))?.decision, 'block')
+  })
+
+  test('a pasted tracked file described as an image is refused without uploading', async () => {
+    const tracked = file('NOTES.md', '# tracked')
+    execFileSync('git', ['-C', project, 'add', 'NOTES.md'])
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', file_path: tracked }] })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 0)
   })
 
   test('a pasted file whose name and type disagree is refused without uploading', async () => {
@@ -346,7 +370,24 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('if grep -q x docs/a.pdf; then echo y; fi; { cat docs/b.pdf; }'), ['docs/a.pdf', 'docs/b.pdf'])
   assert.deepEqual(paths('bash build.sh < notes.txt'), ['notes.txt'])
   assert.deepEqual(paths("grep -A 3 'x$' notes.txt; awk -v n=1 -F , '{print $n}' notes.txt"), ['notes.txt'])
-  assert.deepEqual(readPaths('cat docs/missing.pdf', dir).unresolved, ['docs/missing.pdf (not there before the command runs)'])
+  assert.deepEqual(readPaths('cat docs/missing.pdf 2>/dev/null || echo none', dir), { paths: [], unresolved: [] })
+  assert.deepEqual(paths('cat */a.pdf'), ['docs/a.pdf'])
+  assert.deepEqual(paths("python3 - <<'EOF'\nfrom pypdf import PdfReader\nprint(PdfReader('docs/a.pdf').pages[0])\nEOF"), ['docs/a.pdf'])
+  assert.deepEqual(paths('cat <<EOF\n$(cat docs/b.pdf)\nEOF'), ['docs/b.pdf'])
+  assert.deepEqual(paths('unzip -o docs/a.pdf -d out; od -o docs/b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('cd docs && T=$(python3 extract.py a.pdf)'), ['docs/a.pdf'])
+  assert.deepEqual(paths("bash -c 'echo $HOME; cat docs/a.pdf'"), ['docs/a.pdf'])
+  assert.deepEqual(paths('echo $((1<<2))\ncat docs/b.pdf'), ['docs/b.pdf'])
+  for (const ordinary of [
+    'npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
+    '"$VENV/bin/python" script.py',
+    'tar --exclude=node_modules -czf /tmp/agntz-src.tgz .',
+    "bash -lc 'cd \"$HOME/proj\" && npm test'",
+    'cat packages/*/package.json',
+    'git ls-files "**/*.md"',
+  ]) {
+    assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
+  }
   assert.deepEqual(paths("# the report's text\npdftotext docs/a.pdf -"), ['docs/a.pdf'])
   assert.deepEqual(paths("cat > n.md <<'EOF'\nit's done; python3 \"$SCRIPT\"\nfor now\nEOF\ncat docs/b.pdf"), ['docs/b.pdf'])
   assert.deepEqual(paths('echo "$(cat docs/a.pdf)"; T="`pdftotext docs/b.pdf -`"'), ['docs/a.pdf', 'docs/b.pdf'])
@@ -361,7 +402,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "X='cat docs/a.pdf'; $X",
     "bash -c -- \"$CMD\"",
     "bash <<< 'cat docs/a.pdf'",
-    'cat */a.pdf',
+    'curl -sL https://example.com/y.pdf -o /tmp/zz9.pdf && python3 extract.py /tmp/zz9.pdf',
+    'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }

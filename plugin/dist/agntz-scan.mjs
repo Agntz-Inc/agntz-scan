@@ -156,7 +156,7 @@ async function downloadReleased(token, scanId, deadline) {
 // src/auth.ts
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { linkSync, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { linkSync, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, statSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { hostname } from "node:os";
 import { join as join3 } from "node:path";
 import { setTimeout as sleep2 } from "node:timers/promises";
@@ -310,10 +310,23 @@ async function exclusive(deadline, body) {
         if (readError instanceof Error && "code" in readError && readError.code === "ENOENT") continue;
         throw readError;
       }
-      if (holder && !alive(Number(holder.split(":")[0]))) {
+      let stale = holder ? !alive(Number(holder.split(":")[0])) : false;
+      if (!holder) {
+        try {
+          stale = Date.now() - statSync(lockPath()).mtimeMs > 1e4;
+        } catch {
+          continue;
+        }
+      }
+      if (stale) {
         const aside = `${lockPath()}.${randomUUID()}`;
         try {
           renameSync2(lockPath(), aside);
+        } catch (renameError) {
+          if (renameError instanceof Error && "code" in renameError && renameError.code === "ENOENT") continue;
+          throw renameError;
+        }
+        try {
           if (readFileSync2(aside, "utf8") !== holder) linkSync(aside, lockPath());
         } catch {
         }
@@ -425,22 +438,22 @@ function ensureSignInStarted(client, deadline) {
 }
 
 // src/hooks/claude.ts
-import { readdirSync as readdirSync2, statSync as statSync3 } from "node:fs";
+import { readdirSync as readdirSync2, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename4, dirname as dirname2, extname as extname2, isAbsolute as isAbsolute2, join as join6, relative as relative2, resolve as resolve2 } from "node:path";
+import { basename as basename4, extname as extname2, isAbsolute as isAbsolute2, join as join6, relative as relative2, resolve as resolve2 } from "node:path";
 
 // src/gate.ts
 import { basename as basename3 } from "node:path";
 
 // src/scan.ts
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { existsSync, mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
 import { basename as basename2, join as join5 } from "node:path";
 import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/scope.ts
 import { spawnSync as spawnSync2 } from "node:child_process";
-import { realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync as statSync2 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join as join4, relative, resolve, sep } from "node:path";
 var MEDIA = {
   ".pdf": "application/pdf",
@@ -491,18 +504,27 @@ function inside(path, root2) {
   const rel = relative(realRoot, path);
   return rel !== "" && rel.split(sep)[0] !== ".." && !isAbsolute(rel);
 }
-function tracked(path) {
+function askGit(path, env) {
   const result = spawnSync2("git", ["-C", dirname(path), "ls-files", "--error-unmatch", "--", path], {
     stdio: ["ignore", "ignore", "pipe"],
     encoding: "utf8",
     timeout: 5e3,
-    // English messages whatever the user's locale; GIT_DIR and GIT_WORK_TREE, when set, are honoured.
-    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" }
+    env: { ...env, LC_ALL: "C", LANGUAGE: "C" }
+    // English messages whatever the user's locale
   });
   if (result.status === 0) return true;
   if (result.status === 1) return false;
   if (result.status === 128 && /not a git repository \(or any (of the parent directories|parent up to mount point)/.test(result.stderr ?? "")) return false;
   return null;
+}
+function tracked(path) {
+  const asSet = askGit(path, process.env);
+  if (asSet === true) return true;
+  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) return asSet;
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...plain } = process.env;
+  const discovered = askGit(path, plain);
+  if (discovered === true) return true;
+  return asSet === null || discovered === null ? null : false;
 }
 function projectWork(path, projectDir2) {
   let target = path;
@@ -528,7 +550,7 @@ function scope(path, projectDir2) {
   let named;
   try {
     target = realpathSync(path);
-    if (!statSync(target).isFile()) return null;
+    if (!statSync2(target).isFile()) return null;
     named = join4(realpathSync(dirname(resolve(path))), basename(path));
   } catch {
     return null;
@@ -588,7 +610,7 @@ function readJson(path) {
 function prune(dir) {
   const marker = join5(dir, "pruned");
   try {
-    if (Date.now() - statSync2(marker).mtimeMs < 24 * 3600 * 1e3) return;
+    if (Date.now() - statSync3(marker).mtimeMs < 24 * 3600 * 1e3) return;
   } catch {
   }
   for (const sub of ["scans", "released"]) {
@@ -601,7 +623,7 @@ function prune(dir) {
     for (const name of names) {
       const path = join5(dir, sub, name);
       try {
-        if (Date.now() - statSync2(path).mtimeMs > RETENTION_MS) rmSync2(path, { recursive: true, force: true });
+        if (Date.now() - statSync3(path).mtimeMs > RETENTION_MS) rmSync2(path, { recursive: true, force: true });
       } catch {
       }
     }
@@ -662,7 +684,7 @@ function verdict(scan2, sanitizedPath, cached) {
 }
 async function scanFile(credential, path, contentType, deadline, name = basename2(path)) {
   const { token } = credential;
-  if (statSync2(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
+  if (statSync3(path).size > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
   const data = readFileSync3(path);
   if (data.byteLength > MAX_BYTES) throw new TooLarge(`${name} is over the 25 MiB the scanner accepts`);
   const sha = createHash("sha256").update(data).digest("hex");
@@ -725,8 +747,8 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       }
       const version = await engineOf(token, scan2.id, deadline);
       const newest = newestEngine(credential);
-      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && key !== `${base}-${newest}`) {
-        key = `${base}-${newest}`;
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && attempt < 3) {
+        key = key === base ? `${base}-${newest}` : `${base}-${newest}-${Date.now()}`;
         continue;
       }
       if (version) recordEngine(credential, version);
@@ -967,6 +989,7 @@ var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--prin
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
+var WHOLE_EXPANSION = /^(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(…\)|\$[@*0-9])$/;
 function substitution(command, open) {
   let depth = 1;
   let quote = null;
@@ -987,6 +1010,7 @@ function substitution(command, open) {
 function commandWords(command) {
   const commands = [];
   const substitutions = [];
+  const bodies = [];
   const heredocs = [];
   let words = [];
   let word = "";
@@ -1039,16 +1063,24 @@ function commandWords(command) {
       endWord();
     } else if (c === "\n") {
       endCommand();
-      for (const delimiter of heredocs.splice(0)) {
+      for (const { delimiter, quoted, tabs } of heredocs.splice(0)) {
         const lines = command.slice(i + 1).split("\n");
         let consumed = 0;
+        const text = [];
         for (const line of lines) {
           consumed += line.length + 1;
-          if (line.replace(/^\t+/, "") === delimiter) break;
+          if ((tabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+          text.push(line);
         }
+        bodies.push({ text: text.join("\n"), quoted });
         i += consumed;
       }
-    } else if (c === "$" && command[i + 1] === "(" && command[i + 2] !== "(") {
+    } else if (c === "$" && command.startsWith("((", i + 1)) {
+      const close = command.indexOf("))", i + 3);
+      word += "0";
+      started = true;
+      i = close < 0 ? command.length : close + 1;
+    } else if (c === "$" && command[i + 1] === "(") {
       const [inner, next] = substitution(command, i + 1);
       substitutions.push(inner);
       word += "$(\u2026)";
@@ -1063,16 +1095,27 @@ function commandWords(command) {
     } else if (c === "<" && command[i + 1] === "<") {
       endWord();
       words.push("<<");
-      i += command[i + 2] === "-" ? 2 : 1;
+      const tabs = command[i + 2] === "-";
+      i += tabs ? 2 : 1;
       let j = i + 1;
       while (command[j] === " " || command[j] === "	") j++;
       let delimiter = "";
+      let quoted = false;
       while (j < command.length && !" 	\n;|&<>".includes(command[j])) {
-        if (command[j] !== "'" && command[j] !== '"' && command[j] !== "\\") delimiter += command[j];
+        const d = command[j];
+        if (d === "'" || d === '"') {
+          quoted = true;
+          const close = command.indexOf(d, j + 1);
+          delimiter += command.slice(j + 1, close < 0 ? command.length : close);
+          j = close < 0 ? command.length : close + 1;
+          continue;
+        }
+        if (d === "\\") quoted = true;
+        else delimiter += d;
         j++;
       }
       if (delimiter) {
-        heredocs.push(delimiter);
+        heredocs.push({ delimiter, quoted, tabs });
         words.push(delimiter);
       }
       i = j - 1;
@@ -1086,23 +1129,33 @@ function commandWords(command) {
     }
   }
   endCommand();
-  return { commands, substitutions };
+  return { commands, substitutions, bodies };
 }
 function expand(cwd, word) {
   const path = resolve2(cwd, home(word));
-  const pattern = basename4(path);
-  if (!/[*?[]/.test(pattern)) return [path];
-  const source = pattern.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
-  const regex = new RegExp(`^${source}$`);
-  try {
-    return readdirSync2(dirname2(path)).filter((entry) => regex.test(entry) && (pattern.startsWith(".") || !entry.startsWith("."))).map((entry) => join6(dirname2(path), entry));
-  } catch {
-    return [];
+  if (!isGlob(path)) return [path];
+  const parts = path.split("/").slice(1);
+  let found = ["/"];
+  for (const part of parts) {
+    if (!isGlob(part)) {
+      found = found.map((dir) => join6(dir, part));
+      continue;
+    }
+    const regex = new RegExp(`^${part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*+/g, "[^/]*").replace(/\?/g, "[^/]")}$`);
+    found = found.flatMap((dir) => {
+      try {
+        return readdirSync2(dir).filter((entry) => regex.test(entry) && (part.startsWith(".") || !entry.startsWith("."))).map((entry) => join6(dir, entry));
+      } catch {
+        return [];
+      }
+    });
+    if (found.length > 2e3) return null;
   }
+  return found;
 }
 function exists(path) {
   try {
-    statSync3(path);
+    statSync4(path);
     return true;
   } catch {
     return false;
@@ -1124,23 +1177,25 @@ function unwrap(words, start2) {
   }
   return index;
 }
-var OUTPUT_OPTIONS = { "-o": true, "--output": true, "--out": true, "-O": true };
-var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-a": true, "-j": true };
+var OUTPUT_OPTIONS = {
+  curl: ["-o", "--output"],
+  wget: ["-O", "--output-document"],
+  sort: ["-o", "--output"],
+  pandoc: ["-o", "--output"]
+};
+var FETCHERS = { curl: true, wget: true, cp: true, mv: true, ln: true, install: true, rsync: true, scp: true };
+var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-j": true };
 function readPaths(command, startCwd) {
   const paths = [];
   const unresolved = [];
-  const { commands, substitutions } = commandWords(command);
-  for (const inner of substitutions) {
-    const nested = readPaths(inner, startCwd);
-    paths.push(...nested.paths);
-    unresolved.push(...nested.unresolved);
-  }
+  const { commands, substitutions, bodies } = commandWords(command);
   let cwds = [startCwd];
   let cwdKnown = true;
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
-  const operand = (word, strict) => {
+  const fetched = fetchedFiles(commands, startCwd);
+  const operand = (word, strict, literal = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
     if (isDynamic(word)) {
@@ -1154,13 +1209,18 @@ function readPaths(command, startCwd) {
       if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
       return;
     }
-    if (isGlob(dirname2(path))) {
-      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (a glob in a directory name)`);
+    const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve2(cwd, path));
+    if (candidates.some((candidate) => fetched.has(candidate))) {
+      unresolved.push(`${word} (downloaded or copied earlier in the same command)`);
       return;
     }
-    const found = (absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists);
-    paths.push(...found);
-    if (!found.length && strict && !isGlob(word) && IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (not there before the command runs)`);
+    if (literal && isGlob(word)) return;
+    const expansions = (absolute ? [startCwd] : cwds).map((cwd) => expand(cwd, word));
+    if (expansions.some((list) => list === null)) {
+      unresolved.push(`${word} (matches too many files)`);
+      return;
+    }
+    paths.push(...expansions.flatMap((list) => list ?? []).filter(exists));
   };
   for (const original of commands) {
     const words = [...original];
@@ -1199,7 +1259,7 @@ function readPaths(command, startCwd) {
     const index = unwrap(words, 0);
     const word0 = words[index];
     if (word0 === void 0) continue;
-    if (isDynamic(word0)) {
+    if (WHOLE_EXPANSION.test(word0)) {
       unresolved.push(`a command named by ${word0}`);
       continue;
     }
@@ -1214,7 +1274,8 @@ function readPaths(command, startCwd) {
       if (RUNNERS[name]) {
         for (let i = index + 1; i < words.length; i++) {
           const word = words[i];
-          if (RUNNER_VALUE_OPTIONS[word]) i++;
+          if (word === "-a" || word === "--arg-file") operand(words[++i] ?? "", true);
+          else if (RUNNER_VALUE_OPTIONS[word]) i++;
           else if (!word.startsWith("-")) {
             at = i;
             break;
@@ -1233,7 +1294,7 @@ function readPaths(command, startCwd) {
       if (flag >= 0 && words[flag + 1] === "--") flag++;
       const code = flag >= 0 ? words[flag + 1] : void 0;
       if (code !== void 0) {
-        if (isDynamic(code)) unresolved.push("sh -c with code built at run time");
+        if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
         else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
         else {
           for (const cwd of cwds) {
@@ -1251,9 +1312,10 @@ function readPaths(command, startCwd) {
         continue;
       }
     }
-    const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || i === 0 && /^-?[A-Za-z]*c[A-Za-z]*$/.test(word));
+    const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
     const strict = READERS[name] === true && !creates;
     const valueOptions = VALUE_OPTIONS[name] ?? [];
+    const outputs = OUTPUT_OPTIONS[name] ?? [];
     let patternPending = PATTERN_FIRST[name] === true;
     let options = true;
     let inputSeen = false;
@@ -1286,15 +1348,15 @@ function readPaths(command, startCwd) {
           continue;
         }
         if (equals > 0) {
-          if (!OUTPUT_OPTIONS[option]) operand(word.slice(equals + 1), false);
+          if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
           continue;
         }
-        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || OUTPUT_OPTIONS[word] || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
         if (takesValue && i + 1 < words.length) {
           const value = words[++i];
-          if (OUTPUT_OPTIONS[word]) continue;
+          if (outputs.includes(word)) continue;
           if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-          else if (!isDynamic(value)) operand(value, false);
+          else if (!isDynamic(value)) operand(value, false, true);
         }
         continue;
       }
@@ -1311,9 +1373,72 @@ function readPaths(command, startCwd) {
       inputSeen = true;
     }
   }
+  const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text);
+  for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
+    if (!cwdKnown) {
+      const nested = readPaths(inner, startCwd);
+      if (nested.paths.length || nested.unresolved.length) unresolved.push("a command substitution after a cd it cannot follow");
+      continue;
+    }
+    for (const cwd of cwds) {
+      const nested = readPaths(inner, cwd);
+      paths.push(...nested.paths);
+      unresolved.push(...nested.unresolved);
+    }
+  }
+  for (const body of bodies) for (const match of body.text.matchAll(IN_SCOPE_TOKEN)) operand(match[0], false, true);
   return { paths: [...new Set(paths)], unresolved };
 }
-var INPUT_THEN_OUTPUT = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, pandoc: true };
+var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${IN_SCOPE_EXTENSION.source.replace(/\$$/, "")}(?![\\w.])`, "gi");
+function substitutionsIn(text) {
+  const found = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "$" && text[i + 1] === "(" && text[i + 2] !== "(") {
+      const [inner, next] = substitution(text, i + 1);
+      found.push(inner);
+      i = next - 1;
+    } else if (text[i] === "`") {
+      const close = text.indexOf("`", i + 1);
+      found.push(text.slice(i + 1, close < 0 ? text.length : close));
+      i = close < 0 ? text.length : close;
+    }
+  }
+  return found;
+}
+function fetchedFiles(commands, startCwd) {
+  const dirs = [startCwd];
+  const out = /* @__PURE__ */ new Set();
+  for (const original of commands) {
+    const words = original.filter((word) => !KEYWORDS[word]);
+    const index = unwrap(words, 0);
+    const name = commandName(words[index]);
+    if (name === "cd" || name === "pushd") {
+      const target = words[index + 1];
+      if (target && !isDynamic(target)) dirs.push(...dirs.map((dir) => resolve2(dir, home(target))));
+      continue;
+    }
+    if (!FETCHERS[name]) continue;
+    const add = (word, sources = []) => {
+      if (!word || isDynamic(word)) return;
+      for (const dir of dirs) {
+        const target = resolve2(dir, home(word));
+        out.add(target);
+        for (const source of sources) out.add(join6(target, basename4(source)));
+      }
+    };
+    const outputs = OUTPUT_OPTIONS[name] ?? [];
+    for (let i = index + 1; i < words.length; i++) {
+      const word = words[i];
+      if (outputs.includes(word)) add(words[i + 1]);
+      else if (outputs.some((option) => word.startsWith(`${option}=`))) add(word.slice(word.indexOf("=") + 1));
+    }
+    if (name === "curl" || name === "wget") continue;
+    const positional = words.slice(index + 1).filter((word) => !word.startsWith("-"));
+    if (positional.length >= 2) add(positional[positional.length - 1], positional.slice(0, -1));
+  }
+  return out;
+}
+var INPUT_THEN_OUTPUT = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, qpdf: true };
 function redirects(words, from, operand, skipTo = from) {
   for (let i = Math.max(from, skipTo) + 1; i < words.length; i++) {
     if (words[i] === ">") i++;
@@ -1392,16 +1517,21 @@ async function attachmentGate(attachment, root2, deadline) {
   const found = scope(path, root2);
   if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan ${label}: ${found.problem}.` };
   if (found) return gate(found.path, found.type, CLIENT, deadline, label, basename4(path));
+  const media = attachment.media_type;
+  const claimed = attachment.type === "image" || Boolean(media && (media.startsWith("image/") || media === "application/pdf"));
   const work = projectWork(path, root2);
   if (work === null) return { kind: "deny", reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` };
-  if (work) return { kind: "pass" };
-  const media = attachment.media_type;
-  const document = Boolean(media && ACCEPTED[media] && (media.startsWith("image/") || media === "application/pdf"));
-  if (extname2(path)) {
-    if (document) return { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` };
-    return { kind: "pass" };
+  let target = path;
+  try {
+    target = realpathSync2(path);
+  } catch {
   }
-  return gate(path, document && media ? media : "application/octet-stream", CLIENT, deadline, label, basename4(path));
+  const named = extname2(target) !== "";
+  if (work || named) {
+    return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
+  }
+  const type = media && ACCEPTED[media] ? media : "application/octet-stream";
+  return gate(target, type, CLIENT, deadline, label, basename4(path));
 }
 async function onPrompt(event, deadline) {
   const cwd = event.cwd || process.cwd();

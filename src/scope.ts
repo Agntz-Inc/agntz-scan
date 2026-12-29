@@ -63,14 +63,13 @@ function inside(path: string, root: string): boolean {
   return rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)
 }
 
-/** True, false, or null when git could not say (not installed, timed out, a broken index). */
-function tracked(path: string): boolean | null {
+/** One git answer: true, false, or null when git could not say. */
+function askGit(path: string, env: NodeJS.ProcessEnv): boolean | null {
   const result = spawnSync('git', ['-C', dirname(path), 'ls-files', '--error-unmatch', '--', path], {
     stdio: ['ignore', 'ignore', 'pipe'],
     encoding: 'utf8',
     timeout: 5_000,
-    // English messages whatever the user's locale; GIT_DIR and GIT_WORK_TREE, when set, are honoured.
-    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
+    env: { ...env, LC_ALL: 'C', LANGUAGE: 'C' }, // English messages whatever the user's locale
   })
   if (result.status === 0) return true
   if (result.status === 1) return false
@@ -78,6 +77,21 @@ function tracked(path: string): boolean | null {
   // cannot open (a broken index or .git) leaves the answer unknown.
   if (result.status === 128 && /not a git repository \(or any (of the parent directories|parent up to mount point)/.test(result.stderr ?? '')) return false
   return null
+}
+
+/**
+ * Whether git tracks `path`: asked as the agent's environment sets git up (GIT_DIR, GIT_WORK_TREE)
+ * and as plain discovery from the file's directory. Tracked by either is tracked; otherwise an
+ * unknown answer is unknown.
+ */
+function tracked(path: string): boolean | null {
+  const asSet = askGit(path, process.env)
+  if (asSet === true) return true
+  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) return asSet
+  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...plain } = process.env
+  const discovered = askGit(path, plain)
+  if (discovered === true) return true
+  return asSet === null || discovered === null ? null : false
 }
 
 /** Whether `path` is the user's tracked project work (never uploaded); null when git cannot say. */

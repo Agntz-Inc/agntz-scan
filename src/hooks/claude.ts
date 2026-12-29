@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'node:fs'
+import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { describe } from '../api.ts'
@@ -131,9 +131,14 @@ const CODE_OPTIONS: Record<string, true> = { '-c': true, '-e': true, '--eval': t
 const commandName = (word: string | undefined) => (word ?? '').split('/').pop() ?? ''
 const isGlob = (word: string) => /[*?[]/.test(word)
 const isDynamic = (word: string) => /[$`{}]/.test(word)
+/** A word that is nothing but a variable or a command substitution: its value is unknown. */
+const WHOLE_EXPANSION = /^(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(…\)|\$[@*0-9])$/
 
-/** A command line split into simple commands, plus the command substitutions found inside quotes. */
-export type Parsed = { commands: string[][]; substitutions: string[] }
+/** A heredoc body: data for the command it feeds, but an unquoted one still runs `$(…)`. */
+type Body = { text: string; quoted: boolean }
+
+/** A command line split into simple commands, the command substitutions in it, and heredoc bodies. */
+export type Parsed = { commands: string[][]; substitutions: string[]; bodies: Body[] }
 
 /** The text of a `$(…)` starting at `open` (the `(`), and the index after its `)`. */
 function substitution(command: string, open: number): [string, number] {
@@ -162,7 +167,8 @@ function substitution(command: string, open: number): [string, number] {
 export function commandWords(command: string): Parsed {
   const commands: string[][] = []
   const substitutions: string[] = []
-  const heredocs: string[] = []
+  const bodies: Body[] = []
+  const heredocs: { delimiter: string; quoted: boolean; tabs: boolean }[] = []
   let words: string[] = []
   let word = ''
   let quote: string | null = null
@@ -214,17 +220,26 @@ export function commandWords(command: string): Parsed {
       endWord()
     } else if (c === '\n') {
       endCommand()
-      // A heredoc body starts on the next line and runs to its delimiter: data, not commands.
-      for (const delimiter of heredocs.splice(0)) {
+      // A heredoc body starts on the next line and runs to its delimiter: not commands.
+      for (const { delimiter, quoted, tabs } of heredocs.splice(0)) {
         const lines = command.slice(i + 1).split('\n')
         let consumed = 0
+        const text: string[] = []
         for (const line of lines) {
           consumed += line.length + 1
-          if (line.replace(/^\t+/, '') === delimiter) break
+          if ((tabs ? line.replace(/^\t+/, '') : line) === delimiter) break
+          text.push(line)
         }
+        bodies.push({ text: text.join('\n'), quoted })
         i += consumed
       }
-    } else if (c === '$' && command[i + 1] === '(' && command[i + 2] !== '(') {
+    } else if (c === '$' && command.startsWith('((', i + 1)) {
+      // Arithmetic: `$((1 << 2))` is a number, not a heredoc.
+      const close = command.indexOf('))', i + 3)
+      word += '0'
+      started = true
+      i = close < 0 ? command.length : close + 1
+    } else if (c === '$' && command[i + 1] === '(') {
       // An unquoted substitution: its own commands, and a dynamic word where it stood.
       const [inner, next] = substitution(command, i + 1)
       substitutions.push(inner)
@@ -240,17 +255,28 @@ export function commandWords(command: string): Parsed {
     } else if (c === '<' && command[i + 1] === '<') {
       endWord()
       words.push('<<')
-      i += command[i + 2] === '-' ? 2 : 1
-      // The delimiter, without its quotes.
+      const tabs = command[i + 2] === '-'
+      i += tabs ? 2 : 1
+      // The delimiter, without its quotes; any quoting makes the body literal.
       let j = i + 1
       while (command[j] === ' ' || command[j] === '\t') j++
       let delimiter = ''
+      let quoted = false
       while (j < command.length && !' \t\n;|&<>'.includes(command[j] as string)) {
-        if (command[j] !== "'" && command[j] !== '"' && command[j] !== '\\') delimiter += command[j]
+        const d = command[j] as string
+        if (d === "'" || d === '"') {
+          quoted = true
+          const close = command.indexOf(d, j + 1)
+          delimiter += command.slice(j + 1, close < 0 ? command.length : close)
+          j = close < 0 ? command.length : close + 1
+          continue
+        }
+        if (d === '\\') quoted = true
+        else delimiter += d
         j++
       }
       if (delimiter) {
-        heredocs.push(delimiter)
+        heredocs.push({ delimiter, quoted, tabs })
         words.push(delimiter)
       }
       i = j - 1
@@ -264,23 +290,33 @@ export function commandWords(command: string): Parsed {
     }
   }
   endCommand()
-  return { commands, substitutions }
+  return { commands, substitutions, bodies }
 }
 
-/** A shell glob in the last path segment (`docs/*.pdf`) expanded the way the shell would. */
-function expand(cwd: string, word: string): string[] {
+/** A word expanded the way the shell expands pathnames: a glob may stand in any component. */
+function expand(cwd: string, word: string): string[] | null {
   const path = resolve(cwd, home(word))
-  const pattern = basename(path)
-  if (!/[*?[]/.test(pattern)) return [path]
-  const source = pattern.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')
-  const regex = new RegExp(`^${source}$`)
-  try {
-    return readdirSync(dirname(path))
-      .filter((entry) => regex.test(entry) && (pattern.startsWith('.') || !entry.startsWith('.')))
-      .map((entry) => join(dirname(path), entry))
-  } catch {
-    return []
+  if (!isGlob(path)) return [path]
+  const parts = path.split('/').slice(1)
+  let found = ['/']
+  for (const part of parts) {
+    if (!isGlob(part)) {
+      found = found.map((dir) => join(dir, part))
+      continue
+    }
+    const regex = new RegExp(`^${part.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*+/g, '[^/]*').replace(/\?/g, '[^/]')}$`)
+    found = found.flatMap((dir) => {
+      try {
+        return readdirSync(dir)
+          .filter((entry) => regex.test(entry) && (part.startsWith('.') || !entry.startsWith('.')))
+          .map((entry) => join(dir, entry))
+      } catch {
+        return []
+      }
+    })
+    if (found.length > 2_000) return null // too many to scan before the command runs
   }
+  return found
 }
 
 function exists(path: string): boolean {
@@ -313,10 +349,19 @@ function unwrap(words: string[], start: number): number {
 export type Reads = { paths: string[]; unresolved: string[] }
 
 /** Options whose value is a file the command writes, never reads. */
-const OUTPUT_OPTIONS: Record<string, true> = { '-o': true, '--output': true, '--out': true, '-O': true }
+/** Options whose value is a file the command writes, per command. */
+const OUTPUT_OPTIONS: Record<string, string[]> = {
+  curl: ['-o', '--output'],
+  wget: ['-O', '--output-document'],
+  sort: ['-o', '--output'],
+  pandoc: ['-o', '--output'],
+}
+
+/** Commands that bring a file into existence from elsewhere: a later read of it cannot be scanned first. */
+const FETCHERS: Record<string, true> = { curl: true, wget: true, cp: true, mv: true, ln: true, install: true, rsync: true, scp: true }
 
 /** xargs and parallel options whose value is the next word. */
-const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n': true, '-P': true, '-L': true, '-l': true, '-d': true, '-E': true, '-s': true, '-a': true, '-j': true }
+const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n': true, '-P': true, '-L': true, '-l': true, '-d': true, '-E': true, '-s': true, '-j': true }
 
 /**
  * What a Bash command may read, in two lists: existing files it names, which are scanned, and
@@ -334,20 +379,17 @@ const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n
 export function readPaths(command: string, startCwd: string): Reads {
   const paths: string[] = []
   const unresolved: string[] = []
-  const { commands, substitutions } = commandWords(command)
-  for (const inner of substitutions) {
-    const nested = readPaths(inner, startCwd)
-    paths.push(...nested.paths)
-    unresolved.push(...nested.unresolved)
-  }
+  const { commands, substitutions, bodies } = commandWords(command)
   let cwds = [startCwd]
   let cwdKnown = true
   const hasCd = commands.some((words) => ['cd', 'pushd'].includes(commandName(words[0])) || (words[0] === 'builtin' && words[1] === 'cd'))
   const hasRead = commands.some((words) => words.includes('read') || words.includes('mapfile') || words.includes('readarray'))
   const loopVars: Record<string, true> = {}
+  // Files an earlier part of the command downloads or copies: their bytes cannot be scanned first.
+  const fetched = fetchedFiles(commands, startCwd)
 
-  /** `strict`: the word is a reader's input. */
-  const operand = (word: string, strict: boolean) => {
+  /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
+  const operand = (word: string, strict: boolean, literal = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word)
     if (variable && loopVars[variable[1] as string]) return // its list was scanned where it was set
     if (isDynamic(word)) {
@@ -361,14 +403,18 @@ export function readPaths(command: string, startCwd: string): Reads {
       if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`)
       return
     }
-    if (isGlob(dirname(path))) {
-      // The shell expands every component; only a glob in the file name is modelled here.
-      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (a glob in a directory name)`)
+    const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve(cwd, path))
+    if (candidates.some((candidate) => fetched.has(candidate))) {
+      unresolved.push(`${word} (downloaded or copied earlier in the same command)`)
       return
     }
-    const found = (absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists)
-    paths.push(...found)
-    if (!found.length && strict && !isGlob(word) && IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (not there before the command runs)`)
+    if (literal && isGlob(word)) return
+    const expansions = (absolute ? [startCwd] : cwds).map((cwd) => expand(cwd, word))
+    if (expansions.some((list) => list === null)) {
+      unresolved.push(`${word} (matches too many files)`)
+      return
+    }
+    paths.push(...expansions.flatMap((list) => list ?? []).filter(exists))
   }
 
   for (const original of commands) {
@@ -411,7 +457,7 @@ export function readPaths(command: string, startCwd: string): Reads {
     const index = unwrap(words, 0)
     const word0 = words[index]
     if (word0 === undefined) continue
-    if (isDynamic(word0)) {
+    if (WHOLE_EXPANSION.test(word0)) {
       unresolved.push(`a command named by ${word0}`)
       continue
     }
@@ -428,7 +474,8 @@ export function readPaths(command: string, startCwd: string): Reads {
       if (RUNNERS[name]) {
         for (let i = index + 1; i < words.length; i++) {
           const word = words[i] as string
-          if (RUNNER_VALUE_OPTIONS[word]) i++
+          if (word === '-a' || word === '--arg-file') operand(words[++i] ?? '', true) // arguments read from a file
+          else if (RUNNER_VALUE_OPTIONS[word]) i++
           else if (!word.startsWith('-')) {
             at = i
             break
@@ -447,7 +494,7 @@ export function readPaths(command: string, startCwd: string): Reads {
       if (flag >= 0 && words[flag + 1] === '--') flag++
       const code = flag >= 0 ? words[flag + 1] : undefined
       if (code !== undefined) {
-        if (isDynamic(code)) unresolved.push('sh -c with code built at run time')
+        if (WHOLE_EXPANSION.test(code)) unresolved.push('sh -c with code built at run time')
         else if (!cwdKnown) unresolved.push('sh -c after a cd it cannot follow')
         else {
           for (const cwd of cwds) {
@@ -468,9 +515,12 @@ export function readPaths(command: string, startCwd: string): Reads {
     }
 
     // `tar c…` writes the archive it names; it reads the other operands, which are still scanned.
-    const creates = (name === 'tar' || name === 'bsdtar') && words.slice(index + 1).some((word, i) => word === '--create' || (i === 0 && /^-?[A-Za-z]*c[A-Za-z]*$/.test(word)))
+    const creates =
+      (name === 'tar' || name === 'bsdtar') &&
+      words.slice(index + 1).some((word, i) => word === '--create' || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || (i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word)))
     const strict = READERS[name] === true && !creates
     const valueOptions = VALUE_OPTIONS[name] ?? []
+    const outputs = OUTPUT_OPTIONS[name] ?? []
     let patternPending = PATTERN_FIRST[name] === true
     let options = true
     let inputSeen = false
@@ -504,16 +554,16 @@ export function readPaths(command: string, startCwd: string): Reads {
           continue
         }
         if (equals > 0) {
-          if (!OUTPUT_OPTIONS[option]) operand(word.slice(equals + 1), false)
+          if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true)
           continue
         }
-        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || OUTPUT_OPTIONS[word] || (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word))
+        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word))
         if (takesValue && i + 1 < words.length) {
           const value = words[++i] as string
-          if (OUTPUT_OPTIONS[word]) continue
+          if (outputs.includes(word)) continue
           if (PATTERN_FIRST[name] && (word === '-f' || word === '--file')) operand(value, strict)
           // Code and patterns are not files; one that names an existing file is scanned anyway.
-          else if (!isDynamic(value)) operand(value, false)
+          else if (!isDynamic(value)) operand(value, false, true)
         }
         continue
       }
@@ -531,11 +581,86 @@ export function readPaths(command: string, startCwd: string): Reads {
       inputSeen = true
     }
   }
+  // Substitutions and heredoc bodies, with every directory the command may have reached.
+  const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text)
+  for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
+    if (!cwdKnown) {
+      const nested = readPaths(inner, startCwd)
+      if (nested.paths.length || nested.unresolved.length) unresolved.push('a command substitution after a cd it cannot follow')
+      continue
+    }
+    for (const cwd of cwds) {
+      const nested = readPaths(inner, cwd)
+      paths.push(...nested.paths)
+      unresolved.push(...nested.unresolved)
+    }
+  }
+  // A heredoc that is a script (`python3 - <<EOF`) names its files in strings: scan the ones that exist.
+  for (const body of bodies) for (const match of body.text.matchAll(IN_SCOPE_TOKEN)) operand(match[0], false, true)
   return { paths: [...new Set(paths)], unresolved }
 }
 
+/** Path-like words with an in-scope extension, inside free text. */
+const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${IN_SCOPE_EXTENSION.source.replace(/\$$/, '')}(?![\\w.])`, 'gi')
+
+/** The `$(…)` and backtick commands inside an unquoted heredoc body, which the shell runs. */
+function substitutionsIn(text: string): string[] {
+  const found: string[] = []
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === '$' && text[i + 1] === '(' && text[i + 2] !== '(') {
+      const [inner, next] = substitution(text, i + 1)
+      found.push(inner)
+      i = next - 1
+    } else if (text[i] === '`') {
+      const close = text.indexOf('`', i + 1)
+      found.push(text.slice(i + 1, close < 0 ? text.length : close))
+      i = close < 0 ? text.length : close
+    }
+  }
+  return found
+}
+
+/**
+ * Destinations of downloads and copies in the command, resolved against the starting directory
+ * and every `cd` target: `curl -o x.pdf`, `wget -O x.pdf`, `cp a.pdf dir/`, `mv a b.pdf`.
+ */
+function fetchedFiles(commands: string[][], startCwd: string): Set<string> {
+  const dirs = [startCwd]
+  const out = new Set<string>()
+  for (const original of commands) {
+    const words = original.filter((word) => !KEYWORDS[word])
+    const index = unwrap(words, 0)
+    const name = commandName(words[index])
+    if (name === 'cd' || name === 'pushd') {
+      const target = words[index + 1]
+      if (target && !isDynamic(target)) dirs.push(...dirs.map((dir) => resolve(dir, home(target))))
+      continue
+    }
+    if (!FETCHERS[name]) continue
+    const add = (word: string | undefined, sources: string[] = []) => {
+      if (!word || isDynamic(word)) return
+      for (const dir of dirs) {
+        const target = resolve(dir, home(word))
+        out.add(target)
+        // A directory destination receives each source under its own name.
+        for (const source of sources) out.add(join(target, basename(source)))
+      }
+    }
+    const outputs = OUTPUT_OPTIONS[name] ?? []
+    for (let i = index + 1; i < words.length; i++) {
+      const word = words[i] as string
+      if (outputs.includes(word)) add(words[i + 1])
+      else if (outputs.some((option) => word.startsWith(`${option}=`))) add(word.slice(word.indexOf('=') + 1))
+    }
+    if (name === 'curl' || name === 'wget') continue
+    const positional = words.slice(index + 1).filter((word) => !word.startsWith('-'))
+    if (positional.length >= 2) add(positional[positional.length - 1], positional.slice(0, -1))
+  }
+  return out
+}
+
 /** Converters whose operand after the input is the output they write. */
-const INPUT_THEN_OUTPUT: Record<string, true> = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, pandoc: true }
+const INPUT_THEN_OUTPUT: Record<string, true> = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, qpdf: true }
 
 /** Files fed to a command with `<`, which reach it whatever the command is. */
 function redirects(words: string[], from: number, operand: (word: string, strict: boolean) => void, skipTo = from): void {
@@ -630,18 +755,24 @@ async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[
   const found = scope(path, root)
   if (found && 'problem' in found) return { kind: 'deny', reason: `agntz did not scan ${label}: ${found.problem}.` }
   if (found) return gate(found.path, found.type, CLIENT, deadline, label, basename(path))
+  // Not a name we scan. Claude Code calls it an image or a PDF: that cannot be uploaded if it is
+  // project work or source code, nor let through unchecked, so it is refused.
+  const media = attachment.media_type
+  const claimed = attachment.type === 'image' || Boolean(media && (media.startsWith('image/') || media === 'application/pdf'))
   const work = projectWork(path, root)
   if (work === null) return { kind: 'deny', reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` }
-  if (work) return { kind: 'pass' }
-  const media = attachment.media_type
-  const document = Boolean(media && ACCEPTED[media] && (media.startsWith('image/') || media === 'application/pdf'))
-  if (extname(path)) {
-    // Named as a type we never upload (source code) but described as an image or PDF: refuse
-    // rather than either upload the bytes or let them through unchecked.
-    if (document) return { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` }
-    return { kind: 'pass' }
+  let target = path
+  try {
+    target = realpathSync(path)
+  } catch {
+    // exists() said it is there; keep the given path
   }
-  return gate(path, document && media ? media : 'application/octet-stream', CLIENT, deadline, label, basename(path))
+  const named = extname(target) !== ''
+  if (work || named) {
+    return claimed ? { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: 'pass' }
+  }
+  const type = media && ACCEPTED[media] ? media : 'application/octet-stream'
+  return gate(target, type, CLIENT, deadline, label, basename(path))
 }
 
 async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
