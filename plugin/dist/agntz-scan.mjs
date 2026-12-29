@@ -1335,9 +1335,21 @@ function readPaths(command, startCwd, startKnown = true) {
   let writersSeen = 0;
   let streamerSeen = false;
   const scanNames = (text) => {
-    const quoted = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2]).filter((name) => !isDynamic(name));
-    const files = quoted.filter((name) => (isAbsolute2(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve2(cwd, home(name)))));
-    for (const name of namesIn(text)) if (!files.some((file) => file !== name && file.endsWith(name))) operand(name, false, true);
+    const spans = [];
+    for (const match of text.matchAll(IN_SCOPE_STRING)) {
+      const name = match[2];
+      if (isDynamic(name)) continue;
+      operand(name, false, true);
+      const file = (isAbsolute2(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve2(cwd, home(name))));
+      const first = commandName(name.split(/\s+/)[0]);
+      const command2 = READERS[first] || NON_READERS[first] || SHELLS[first] || INTERPRETER.test(first) || first in RUNNER_SUBCOMMAND;
+      spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length, tail: file || !command2 });
+    }
+    for (const match of text.matchAll(IN_SCOPE_TOKEN)) {
+      const at = match.index ?? 0;
+      if (isDynamic(match[0]) || spans.some((span) => span.tail && at >= span.from && at < span.to)) continue;
+      operand(match[0], false, true);
+    }
   };
   const operand = (word, strict, literal = false, missingOk = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
@@ -1558,10 +1570,11 @@ function readPaths(command, startCwd, startKnown = true) {
           continue;
         }
         if (code !== void 0 && code !== "-") {
-          scanNames(code);
+          if (WHOLE_EXPANSION.test(code)) unresolved.push(`${name} -c with code built at run time`);
+          else scanNames(code);
           for (let i = index + flag + 3; i < words.length; i++) {
             const word = words[i];
-            if (word === ">") i++;
+            if (word === ">" || word === "<<" || word === "<<<") i++;
             else if (word === "<") operand(words[++i] ?? "", true);
             else if (!word.startsWith("-")) operand(word, false);
           }
@@ -1714,14 +1727,18 @@ function readPaths(command, startCwd, startKnown = true) {
       unresolved.push(...nested.unresolved);
     }
   }
-  const runsCode = (at) => {
+  const dataOnly = (at) => {
     const owner = [...commands[at] ?? []];
     while (owner.length && KEYWORDS[owner[0]]) owner.shift();
-    const start2 = unwrap(owner, 0);
-    const name = commandName(owner[start2]);
-    return interpreterAt(owner, start2) >= 0 || SHELLS[name] === true || FOREIGN_SHELLS[name] === true;
+    return DATA_COMMANDS[commandName(owner[0])] === true;
   };
-  for (const body of bodies.filter((body2) => runsCode(body2.at) || pipes[body2.at] === true && runsCode(body2.at + 1))) {
+  const searched = (at) => {
+    for (let k = at; ; k++) {
+      if (!dataOnly(k)) return true;
+      if (!pipes[k]) return false;
+    }
+  };
+  for (const body of bodies.filter((body2) => searched(body2.at))) {
     cwds = cwdsAt[body.at] ?? cwds;
     cwdKnown = knownAt[body.at] ?? cwdKnown;
     scanNames(body.text);
@@ -1731,17 +1748,16 @@ function readPaths(command, startCwd, startKnown = true) {
 var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
 var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]{1,400}${EXTENSIONS}(?![\\w.])`, "gi");
 var IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]{1,400}${EXTENSIONS})\\1`, "gi");
-function namesIn(text) {
-  const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2]);
-  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]));
-  return [...new Set(names)].filter((name) => !isDynamic(name));
-}
+var DATA_COMMANDS = Object.fromEntries(
+  ["cat", "tee", "git", "gh", "sed", "awk", "grep", "sort", "head", "tail", "tr", "wc", "cut", "jq", "column", "fold", "envsubst", "mail", "less", "more"].map((name) => [name, true])
+);
 function tarDirectory(current, value, cwdKnown) {
   if (value === void 0 || isDynamic(value)) return null;
   const dir = home(value);
   if (isAbsolute2(dir)) return dir;
-  if (current === null || !cwdKnown) return null;
-  return current ? join6(current, value) : value;
+  if (current === null) return null;
+  if (current) return join6(current, value);
+  return cwdKnown ? value : null;
 }
 function substitutionsIn(text) {
   const found = [];

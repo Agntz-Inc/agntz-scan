@@ -485,6 +485,14 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   const spaced = mkdtempSync(join(tmpdir(), 'agntz-spaced-'))
   for (const name of ['Annual Report.pdf', 'Report.pdf']) writeFileSync(join(spaced, name), 'x')
   assert.deepEqual(readPaths(`python3 -c "open('Annual Report.pdf')"`, spaced).paths, [join(spaced, 'Annual Report.pdf')])
+  // Also when the quoted file is new; and two quoted names that share a tail are both kept.
+  assert.deepEqual(readPaths(`python3 -c "open('New Report.pdf', 'wb')"`, spaced).paths, [])
+  assert.deepEqual(readPaths(`python3 -c "open('Report.pdf'); open('Annual Report.pdf')"`, spaced).paths.sort(), [join(spaced, 'Annual Report.pdf'), join(spaced, 'Report.pdf')])
+  // A heredoc fed to a runner the hook does not know, or through more than one pipe, is searched.
+  assert.deepEqual(paths("uv run --with pypdf - <<'EOF'\nopen('docs/a.pdf')\nEOF"), ['docs/a.pdf'])
+  assert.deepEqual(paths("cat <<'EOF' | sed 's/^ *//' | python3 -\n  open('docs/b.pdf')\nEOF"), ['docs/b.pdf'])
+  // Here-string data given to fish is not a file.
+  assert.deepEqual(readPaths(`fish -c 'cat' <<< Report.pdf`, spaced).paths, [])
   // A file-valued pandoc option is resolved like an operand.
   assert.deepEqual(paths('pandoc notes.txt -s -H docs/*.pdf'), ['notes.txt', 'docs/a.pdf', 'docs/b.pdf'])
   // After the script, -p/-c belong to the script: the glob is the script's input.
@@ -533,8 +541,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
     'rsync docs/a.pdf /tmp/agntz-o/ > /dev/stdout; printf done > status.txt; cat status.txt',
     'fish --version; pwsh -Version; fish --no-config --version',
-    "pwsh -NoProfile -Command '$PSVersionTable'",
     "pwsh -NoProfile -File ./read-input.ps1 <<< 'sample'",
+    `cd "$BUILD_DIR" && tar -cf - -C ${dir} -C docs a.pdf`,
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -589,6 +597,7 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'pwsh -EncodedCommand ZwBjACAAYQAuAHAAZABmAA==',
     'cp -r "$SRC" docs && cat docs/a.pdf',
     'cd "$D" && tar -cf - -C . *.pdf | strings',
+    `CMD='cat docs/a.pdf'; fish -c "$CMD"`,
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }

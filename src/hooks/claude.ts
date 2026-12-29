@@ -538,14 +538,26 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
   let streamerSeen = false // an earlier curl or wget: a later local output may hold what it fetched
 
   /**
-   * File names written in code: each is scanned if it exists. A quoted name that exists is taken
-   * whole, and not also by its tail (`"Annual Report.pdf"` is not also `Report.pdf`); a quoted
-   * string that is not a file (`'cat docs/a.pdf'`) still yields the names in it.
+   * File names written in code: each is scanned if it exists. Every quoted name is kept. A word
+   * found inside a quoted name is its tail (`Report.pdf` in `"Annual Report.pdf"`) and is dropped,
+   * unless the quoted text is a command (`'cat docs/a.pdf'` in `os.system(…)`) and not a file.
    */
   const scanNames = (text: string) => {
-    const quoted = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2] as string).filter((name) => !isDynamic(name))
-    const files = quoted.filter((name) => (isAbsolute(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve(cwd, home(name)))))
-    for (const name of namesIn(text)) if (!files.some((file) => file !== name && file.endsWith(name))) operand(name, false, true)
+    const spans: { from: number; to: number; tail: boolean }[] = []
+    for (const match of text.matchAll(IN_SCOPE_STRING)) {
+      const name = match[2] as string
+      if (isDynamic(name)) continue
+      operand(name, false, true)
+      const file = (isAbsolute(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve(cwd, home(name))))
+      const first = commandName(name.split(/\s+/)[0])
+      const command = READERS[first] || NON_READERS[first] || SHELLS[first] || INTERPRETER.test(first) || first in RUNNER_SUBCOMMAND
+      spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length, tail: file || !command })
+    }
+    for (const match of text.matchAll(IN_SCOPE_TOKEN)) {
+      const at = match.index ?? 0
+      if (isDynamic(match[0]) || spans.some((span) => span.tail && at >= span.from && at < span.to)) continue
+      operand(match[0], false, true)
+    }
   }
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
@@ -793,12 +805,14 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
         continue
       }
       if (code !== undefined && code !== '-') {
-        // Its `$var` is the shell's own variable: the code is searched for names, as for any interpreter.
-        scanNames(code)
+        // Code that is a whole variable may be the caller's (`fish -c "$CMD"`): quotes are not kept,
+        // so the shell's own (`pwsh -Command '$PSVersionTable'`) is refused with it.
+        if (WHOLE_EXPANSION.test(code)) unresolved.push(`${name} -c with code built at run time`)
+        else scanNames(code)
         // What follows is more of the command (pwsh) or its `$argv` (fish): files it may read.
         for (let i = index + flag + 3; i < words.length; i++) {
           const word = words[i] as string
-          if (word === '>') i++
+          if (word === '>' || word === '<<' || word === '<<<') i++ // a destination, a delimiter, data
           else if (word === '<') operand(words[++i] ?? '', true)
           else if (!word.startsWith('-')) operand(word, false)
         }
@@ -983,18 +997,22 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       unresolved.push(...nested.unresolved)
     }
   }
-  // A heredoc that is a script (`python3 - <<EOF`, `bash <<EOF`, `cat <<EOF | python3 -`) names its
-  // files in strings: scan the ones that exist. Data for anything else (a commit message, release
-  // notes written with `cat > notes.md <<EOF`) is not read as file names. Checked with the
-  // directory state of the command that owns the heredoc (the last use of these).
-  const runsCode = (at: number) => {
+  // A heredoc may be a script (`python3 - <<EOF`, `uv run - <<EOF`, `cat <<EOF | python3 -`) that
+  // names its files in strings: scan the ones that exist. Only a heredoc that every command in its
+  // pipeline treats as data (a commit message, `cat > notes.md <<EOF`) is not searched. Checked
+  // with the directory state of the command that owns the heredoc (the last use of these).
+  const dataOnly = (at: number) => {
     const owner = [...(commands[at] ?? [])]
     while (owner.length && KEYWORDS[owner[0] as string]) owner.shift()
-    const start = unwrap(owner, 0)
-    const name = commandName(owner[start])
-    return interpreterAt(owner, start) >= 0 || SHELLS[name] === true || FOREIGN_SHELLS[name] === true
+    return DATA_COMMANDS[commandName(owner[0])] === true
   }
-  for (const body of bodies.filter((body) => runsCode(body.at) || (pipes[body.at] === true && runsCode(body.at + 1)))) {
+  const searched = (at: number) => {
+    for (let k = at; ; k++) {
+      if (!dataOnly(k)) return true
+      if (!pipes[k]) return false
+    }
+  }
+  for (const body of bodies.filter((body) => searched(body.at))) {
     cwds = cwdsAt[body.at] ?? cwds
     cwdKnown = knownAt[body.at] ?? cwdKnown
     scanNames(body.text)
@@ -1009,12 +1027,10 @@ const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]{1,400}${EXTENSIONS}(?![\\
 /** Quoted strings ending in an in-scope extension, spaces allowed (`'Annual Report.pdf'`). */
 const IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]{1,400}${EXTENSIONS})\\1`, 'gi')
 
-/** In-scope file names written in code or a script (literal ones only: a built name is not known). */
-function namesIn(text: string): string[] {
-  const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2] as string)
-  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]))
-  return [...new Set(names)].filter((name) => !isDynamic(name))
-}
+/** Commands that treat a heredoc as text, never as code: what they are fed is not searched for names. */
+const DATA_COMMANDS: Record<string, true> = Object.fromEntries(
+  ['cat', 'tee', 'git', 'gh', 'sed', 'awk', 'grep', 'sort', 'head', 'tail', 'tr', 'wc', 'cut', 'jq', 'column', 'fold', 'envsubst', 'mail', 'less', 'more'].map((name) => [name, true]),
+)
 
 /**
  * tar's directory after a `-C value`: relative values chain; an unknown one (dynamic, or relative
@@ -1024,8 +1040,9 @@ function tarDirectory(current: string | null | undefined, value: string | undefi
   if (value === undefined || isDynamic(value)) return null
   const dir = home(value)
   if (isAbsolute(dir)) return dir
-  if (current === null || !cwdKnown) return null
-  return current ? join(current, value) : value
+  if (current === null) return null
+  if (current) return join(current, value)
+  return cwdKnown ? value : null
 }
 
 /** The `$(…)` and backtick commands inside an unquoted heredoc body, which the shell runs. */
