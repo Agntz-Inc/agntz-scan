@@ -123,7 +123,8 @@ async function onTool(event: CopilotEvent, deadline: number): Promise<Output> {
   if (isSearch) {
     // A search over a directory or the whole project names no single file; the shell net and the
     // read hook cover the files it would open.
-    const found = argument(args, ['path', 'file_path'])
+    // Copilot CLI's `rg` names its target `paths` (one string), observed live on 1.0.129.
+    const found = argument(args, ['path', 'paths', 'file_path'])
     if (!found) return null
     return decision(await withProgress(`agntz-scan: scanning ${basename(found[1])}…`, searchVerdict(HOST, found[1], cwd, cwd, deadline)), args, found[0])
   }

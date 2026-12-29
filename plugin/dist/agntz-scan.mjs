@@ -2231,7 +2231,7 @@ async function onTool2(event, deadline) {
     return decision(await withProgress(`agntz-scan: scanning ${basename6(path)}\u2026`, readVerdict(HOST2, path, cwd, cwd, deadline)), args, key);
   }
   if (isSearch) {
-    const found2 = argument(args, ["path", "file_path"]);
+    const found2 = argument(args, ["path", "paths", "file_path"]);
     if (!found2) return null;
     return decision(await withProgress(`agntz-scan: scanning ${basename6(found2[1])}\u2026`, searchVerdict(HOST2, found2[1], cwd, cwd, deadline)), args, found2[0]);
   }

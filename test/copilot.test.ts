@@ -103,6 +103,13 @@ describe('Copilot preToolUse', () => {
     assert.equal(await handle('preToolUse', editor({ command: 'str_replace', path, old_str: 'a', new_str: 'b' })), null)
   })
 
+  test('a search of one file is scanned, in the argument shape Copilot CLI sends for rg', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    // Recorded from Copilot CLI 1.0.129: `rg` names its target `paths`, a single string.
+    const event: CopilotEvent = { cwd: project, toolName: 'rg', toolArgs: { pattern: 'alpha', paths: file('report.pdf'), output_mode: 'content', '-n': true } }
+    assert.equal(decision(await handle('preToolUse', event)).permissionDecision, 'deny')
+  })
+
   test('PowerShell and input to a running shell are refused when they name a file we scan', async () => {
     file('docs/report.pdf')
     file('notes.md', '# tracked')
