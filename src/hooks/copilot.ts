@@ -13,8 +13,13 @@ import { type Host, mentionProblems, readVerdict, searchVerdict, shellVerdict, u
 
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
-/** `timeoutSec` of our hooks file; the scan deadline stays at least 10 s inside it whatever the setting. */
+/**
+ * `timeoutSec` of our hooks file. The scan deadline stays at least 30 s inside it whatever the
+ * setting: a check admitted just before the deadline may still run a git lookup (5 s) and, on
+ * Linux, two keyring calls (10 s each).
+ */
 export const HOOK_TIMEOUT_MS = 180_000
+const MARGIN_MS = 30_000
 
 /** A Copilot hook payload: camelCase (`toolName`, `toolArgs`) or VS Code style (`tool_name`, `tool_input`). */
 export type CopilotEvent = Record<string, unknown>
@@ -188,7 +193,7 @@ export async function handleInput(name: string, input: string): Promise<Output> 
 export async function handle(name: string, event: CopilotEvent): Promise<Output> {
   // One deadline for the whole hook, inside the 180 s timeoutSec of our hooks file: Copilot lets a
   // call through when it times a hook out, so the scan must end in our denial first.
-  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 10_000)
+  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - MARGIN_MS)
   switch (name) {
     case 'preToolUse':
     case 'PreToolUse':

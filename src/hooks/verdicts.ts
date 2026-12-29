@@ -101,16 +101,22 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
 /**
  * Code the shell net does not parse: PowerShell, and input typed into a running shell or REPL.
  * Every file of a type we scan that it names is refused, not scanned, and the agent is sent to its
- * read tool. Names are the words between separators, quotes included, and also each quoted string
- * whole (a path with spaces); a quoted string that holds code is still searched word by word.
+ * read tool. A quoted string that looks like one path of a type we scan (a path with spaces) is one
+ * name; any other quoted string is code and is searched word by word, like the rest.
  * Backslashes count as separators; trailing dots and spaces, which Windows drops, are ignored. A
  * document, image or archive is refused whether or not it exists yet (the code may create it).
  * Markdown and text pass only when the file exists and a read would not scan it (tracked project
  * work). Past the deadline every remaining text name is refused without a lookup.
  */
 export function unparsedVerdict(host: Host, code: string, cwd: string, root: string, deadline: number): Verdict {
-  const words = new Set(code.split(/[\s"'`()[\]{},;|&<>=+]+/))
-  for (const match of code.matchAll(/"([^"]*)"|'([^']*)'/g)) words.add(match[1] ?? match[2] ?? '')
+  const words = new Set<string>()
+  const rest = code.replace(/"([^"]*)"|'([^']*)'/g, (all: string, double?: string, single?: string) => {
+    const quoted = double ?? single ?? ''
+    if (!/^[^"'`()[\]{},;|&<>=+]+$/.test(quoted) || !IN_SCOPE_EXTENSION.test(quoted.replace(/[.\s]+$/, ''))) return all
+    words.add(quoted)
+    return ' '
+  })
+  for (const word of rest.split(/[\s"'`()[\]{},;|&<>=+]+/)) words.add(word)
   const refused = new Set<string>()
   for (const word of words) {
     const name = word.replace(/\\/g, '/').replace(/[.\s]+$/, '')

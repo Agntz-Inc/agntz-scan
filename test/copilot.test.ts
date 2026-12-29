@@ -131,6 +131,10 @@ describe('Copilot preToolUse', () => {
     assert.equal(decision(typed).permissionDecision, 'deny')
     // A text file that is not there yet cannot be shown to be out of scope.
     assert.equal(decision(await run('Get-Content later.md')).permissionDecision, 'deny')
+    // Tracked project text in a quoted path with spaces is one name, out of scope.
+    writeFileSync(join(project, 'Release Notes.md'), '# notes')
+    execFileSync('git', ['-C', project, 'add', 'Release Notes.md'])
+    assert.equal(await run('Get-Content "Release Notes.md"'), null)
   })
 
   test('an event that names no tool, or stdin that is not an event, is refused', async () => {
