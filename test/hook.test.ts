@@ -316,7 +316,7 @@ describe('UserPromptSubmit', () => {
   test('a pasted dot-named SVG declared as one is scanned', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const vector = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.vector')
-    writeFileSync(vector, '<?xml version="1.0"?>\n<?xml-stylesheet href="a.css"?>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    writeFileSync(vector, '<?xml version="1.0"?>\n<?xml-stylesheet href="a.css"?>\n<!DOCTYPE svg [<!ELEMENT svg ANY>]>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/svg+xml', file_path: vector }] })
     assert.equal(out?.decision, 'block')
     assert.equal(api.count('POST /scans/presign'), 1)
@@ -457,6 +457,12 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('tar -tf - notes.txt'), [])
   assert.deepEqual(paths('tar -tf docs/a.pdf -T notes.txt'), ['docs/a.pdf', 'notes.txt'])
   assert.deepEqual(paths('tar -rf docs/a.pdf notes.txt'), ['docs/a.pdf', 'notes.txt'])
+  assert.deepEqual(paths('tar --delete -f docs/a.pdf notes.txt; tar -rf docs/a.pdf --exclude notes.txt src'), ['docs/a.pdf'])
+  assert.deepEqual(paths('tar -rf docs/a.pdf -C docs b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  // pandoc's --css is a link it writes, not a file it reads.
+  assert.deepEqual(paths('pandoc -s -c docs/*.pdf --css=docs/*.pdf notes.txt'), ['notes.txt'])
+  // A heredoc that is data for a command, not a script, is not searched for file names.
+  assert.deepEqual(paths("cat <<'END'\nnotes.txt\nEND"), [])
   // A file-valued pandoc option is resolved like an operand.
   assert.deepEqual(paths('pandoc notes.txt -s -H docs/*.pdf'), ['notes.txt', 'docs/a.pdf', 'docs/b.pdf'])
   // After the script, -p/-c belong to the script: the glob is the script's input.
@@ -503,6 +509,9 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cd "$(git rev-parse --show-toplevel)" && NAME=$(echo "$X" | tr "[:upper:]" "[:lower:]")',
     'cp /dev/null /dev/stdout; printf done > status.txt; cat status.txt',
     'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
+    'rsync docs/a.pdf /tmp/agntz-o/ > /dev/stdout; printf done > status.txt; cat status.txt',
+    'cp -R src docs/ && cat docs/a.pdf',
+    'fish --version; pwsh -Version',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -550,6 +559,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'rm -rf docs && cp -r /tmp/agntz-pack docs && cat docs/a.pdf',
     'rsync -d host:/tmp/agntz-trees/ docs && cat docs/a.pdf',
     'cp -R --parents deep/trees docs/ && cat docs/a.pdf',
+    'cp "$F" /dev/stdout | tee /tmp/agntz-dl/b.pdf; pdftotext /tmp/agntz-dl/b.pdf -',
+    'tar -cf /tmp/agntz-o.tar -C "$D" docs/*.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }

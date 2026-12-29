@@ -98,7 +98,7 @@ const KEYWORDS: Record<string, true> = Object.fromEntries(
   ['if', 'then', 'else', 'elif', 'fi', 'do', 'done', 'while', 'until', 'case', 'esac', '!', '{', '}'].map((name) => [name, true]),
 )
 
-const SHELLS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true, fish: true, pwsh: true, powershell: true }
+const SHELLS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true }
 
 /** Commands that build other commands from their input; refused when what they run may read. */
 const RUNNERS: Record<string, true> = { xargs: true, parallel: true }
@@ -118,7 +118,10 @@ const VALUE_OPTIONS: Record<string, string[]> = {
   tail: ['-n', '-c'],
   cut: ['-d', '-f', '-c', '-b'],
   sort: ['-k', '-t', '-o'],
-  pandoc: ['-f', '--from', '-r', '--read', '-t', '--to', '-w', '--write', '--resource-path', '-M', '--metadata', '-V', '--variable', '--data-dir'],
+  // `-c`/`--css` is a link written into the output, not a file pandoc reads.
+  pandoc: ['-f', '--from', '-r', '--read', '-t', '--to', '-w', '--write', '--resource-path', '-M', '--metadata', '-V', '--variable', '--data-dir', '-c', '--css'],
+  tar: ['--exclude', '-b', '--blocking-factor', '--format', '-H', '--transform', '--strip-components', '--owner', '--group', '--mode', '--mtime'],
+  bsdtar: ['--exclude', '-b', '--format', '--strip-components', '--include', '-s'],
   pdftotext: ['-f', '-l', '-r', '-x', '-y', '-W', '-H', '-enc', '-opw', '-upw'],
   pdftoppm: ['-f', '-l', '-r', '-scale-to'],
   tesseract: ['-l', '--psm', '--oem', '-c'],
@@ -132,7 +135,7 @@ const VALUE_OPTIONS: Record<string, string[]> = {
  */
 const FILE_OPTIONS: Record<string, string[]> = {
   pandoc: [
-    '-c', '--css', '--csl', '-H', '--include-in-header', '-B', '--include-before-body', '-A', '--include-after-body', '--template',
+    '--csl', '-H', '--include-in-header', '-B', '--include-before-body', '-A', '--include-after-body', '--template',
     '--reference-doc', '-L', '--lua-filter', '-F', '--filter', '--bibliography', '--metadata-file', '--highlight-style',
     '--syntax-definition', '--abbreviations',
   ],
@@ -153,7 +156,7 @@ const NOT_CODE: Record<string, true> = { git: true, docker: true, podman: true, 
  * Interpreters: their `-c`/`-e` value is code, which may name files in strings. For any other
  * command these are flags (`cat -e`, `xxd -p`, `unzip -p`), and the next word is an operand.
  */
-const INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift)$/
+const INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift|pwsh|powershell|fish)$/
 
 /** Runners that start the program named after them (and their subcommand): `uv run python -c …`. */
 const RUNNER_SUBCOMMAND: Record<string, string | null> = {
@@ -517,6 +520,7 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
   const copiedTrees = new Set<string>()
   let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
   let writersSeen = 0 // earlier commands that may create files
+  const named = new Set<string>() // paths an earlier command names: it may have removed or changed them
   let streamerSeen = false // an earlier curl or wget: a later local output may hold what it fetched
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
@@ -575,8 +579,11 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     const at = (word: string) => (isAbsolute(home(word)) ? [resolve(home(word))] : cwds.map((cwd) => resolve(cwd, home(word))))
     const fetcher = FETCHERS[name] === true
     if (fetcher || (name && !NON_READERS[name] && name !== 'cd' && name !== 'pushd')) writersSeen++
-    // scp or rsync can stream remote bytes too, when the destination is stdout.
-    if (STREAMERS[name] || ((name === 'scp' || name === 'rsync') && words.slice(index + 1).some((word) => STDOUT.test(word)))) streamerSeen = true
+    // scp or rsync can stream remote bytes too, when an operand (not a redirection) is stdout; so
+    // can cp, when what it copies is not known (`cp "$F" /dev/stdout`).
+    const operands = words.slice(index + 1).filter((word, i, all) => word !== '>' && all[i - 1] !== '>')
+    const toStdout = operands.some((word) => STDOUT.test(word))
+    if (STREAMERS[name] || (toStdout && (name === 'scp' || name === 'rsync' || (name === 'cp' && operands.some(isDynamic))))) streamerSeen = true
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== '>' || !words[i + 1] || isDynamic(words[i + 1] as string)) continue
       for (const target of at(words[i + 1] as string)) (fetcher || streamerSeen ? fetched : written).add(target)
@@ -635,13 +642,18 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     const sources = plain.slice(0, -1)
     const recursive = words.slice(index + 1).some((word) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(word) || word === '--recursive' || word === '--archive')
     // A copy that brings names the command line does not give (a tree, a glob, a directory's
-    // contents): everything under the destination may be new or overwritten. Where exactly it
-    // lands (`--parents`, `-T`, a directory removed earlier) is not modelled.
+    // contents) may create or overwrite anything under where it lands. Into a directory that exists
+    // and that no earlier command names, a source lands as `destination/name`; otherwise (a glob,
+    // `src/`, `--parents`, `-T`, a destination removed or made earlier) the whole destination counts.
     const tree = recursive || sources.some((source) => isGlob(source) || /\/\.?$/.test(source) || at(source).some(isDirectory))
+    const layoutKnown = !words.some((word) => /^(-T|--parents|--no-target-directory|--relative|-[A-Za-z]*R[A-Za-z]*)$/.test(word) && (word !== '-R' || name !== 'cp'))
     for (const target of at(destination)) {
       fetched.add(target)
-      for (const source of sources) fetched.add(join(target, basename(source)))
-      if (tree) copiedTrees.add(target)
+      const settled = layoutKnown && isDirectory(target) && !named.has(target)
+      for (const source of sources) {
+        fetched.add(join(target, basename(source)))
+        if (tree) copiedTrees.add(settled && !isGlob(source) && !/\/\.?$/.test(source) ? join(target, basename(source)) : target)
+      }
     }
   }
 
@@ -758,10 +770,12 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     // An archive's member names are not local files: tar is checked on the archive, not strictly.
     const isTar = name === 'tar' || name === 'bsdtar'
     const strict = READERS[name] === true && !creates
-    // Listing or extracting: tar's operands select members inside the archive, not local files.
+    // Listing, extracting or deleting: tar's operands select members inside the archive.
     const members =
       isTar &&
-      words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get)$/.test(word) || (i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word)))
+      words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get|delete)$/.test(word) || (i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word)))
+    // tar -C: the local files after it are relative to that directory (null: not known).
+    let tarDir: string | null | undefined
     // `-c`/`-e`/`-p` are code only after the interpreter and before its script (`python3 x.py -p *.pdf`
     // passes the glob to the script).
     const interpreter = interpreterAt(words, index)
@@ -814,6 +828,11 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
           if (i + 1 < words.length) operand(words[++i] as string, false)
           continue
         }
+        if (isTar && (word === '-C' || word === '--directory')) {
+          const dir = words[++i]
+          tarDir = dir === undefined || isDynamic(dir) || !cwdKnown ? null : dir
+          continue
+        }
         if (isTar && (word === '--file' || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
           archiveNext = true
           continue
@@ -842,8 +861,9 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
           if (outputs.includes(word)) continue
           if (PATTERN_FIRST[name] && (word === '-f' || word === '--file')) operand(value, strict)
           else if (code) for (const file of namesIn(value)) operand(file, false, true)
-          // Patterns are not files; one that names an existing file is scanned anyway.
-          else if (!isDynamic(value)) operand(value, false, true)
+          // Patterns are not files; one that names an existing file is scanned anyway. tar's values
+          // (`--exclude pattern`, a format, a block size) select or shape, and are never read.
+          else if (!isDynamic(value) && !isTar) operand(value, false, true)
         }
         continue
       }
@@ -868,7 +888,12 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
         // The archive is a reader's input. Listing or extracting, the other operands select members
         // inside it; in any other mode (create, append, update, compare) they are local files.
         if (archiveNext) operand(word, strict)
-        else if (!members) operand(word, false)
+        else if (!members) {
+          const local = home(word)
+          if (tarDir === null && !isAbsolute(local)) {
+            if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a tar -C it cannot follow)`)
+          } else operand(tarDir && !isAbsolute(local) ? join(tarDir, word) : word, false)
+        }
         archiveNext = false
         continue
       }
@@ -878,6 +903,10 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     }
     } finally {
       recordWrites(words, writer, commandName(words[writer]))
+      for (const word of words) {
+        if (word.startsWith('-') || isDynamic(word)) continue
+        for (const cwd of isAbsolute(home(word)) ? [startCwd] : cwds) named.add(resolve(cwd, home(word)))
+      }
     }
   }
   // Substitutions and heredoc bodies, with the directories the command may be in where they run.
@@ -901,9 +930,16 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       unresolved.push(...nested.unresolved)
     }
   }
-  // A heredoc that is a script (`python3 - <<EOF`) names its files in strings: scan the ones that exist.
-  // Checked with the directory state of the command that owns the heredoc (the last use of these).
-  for (const body of bodies) {
+  // A heredoc that is a script (`python3 - <<EOF`, `bash <<EOF`) names its files in strings: scan the
+  // ones that exist. Data for any other command (`cat <<EOF`) is not read as file names. Checked
+  // with the directory state of the command that owns the heredoc (the last use of these).
+  const script = (at: number) => {
+    const owner = [...(commands[at] ?? [])]
+    while (owner.length && KEYWORDS[owner[0] as string]) owner.shift()
+    const start = unwrap(owner, 0)
+    return interpreterAt(owner, start) >= 0 || SHELLS[commandName(owner[start])] === true
+  }
+  for (const body of bodies.filter((body) => script(body.at))) {
     cwds = cwdsAt[body.at] ?? cwds
     cwdKnown = knownAt[body.at] ?? cwdKnown
     for (const name of namesIn(body.text)) operand(name, false, true)
@@ -1060,7 +1096,18 @@ function svgRoot(text: string): boolean {
     const ends: [string, string][] = [['<?', '?>'], ['<!--', '-->'], ['<!DOCTYPE', '>']]
     const item = ends.find(([open]) => text.startsWith(open, at) || (open === '<!DOCTYPE' && text.slice(at, at + 9).toUpperCase() === open))
     if (!item) return /^<svg[\s>]/i.test(text.slice(at, at + 5))
-    const end = text.indexOf(item[1], at + item[0].length)
+    let from = at + item[0].length
+    if (item[0] === '<!DOCTYPE') {
+      // An internal subset (`<!DOCTYPE svg [ … ]>`) holds `>` of its own: skip past its `]` first.
+      const close = text.indexOf('>', from)
+      const open = text.indexOf('[', from)
+      if (open >= 0 && (close < 0 || open < close)) {
+        const subset = text.indexOf(']', open)
+        if (subset < 0) return false
+        from = subset
+      }
+    }
+    const end = text.indexOf(item[1], from)
     if (end < 0) return false
     at = end + item[1].length
   }

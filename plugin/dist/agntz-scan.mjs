@@ -983,7 +983,7 @@ var WRAPPERS = Object.fromEntries(
 var KEYWORDS = Object.fromEntries(
   ["if", "then", "else", "elif", "fi", "do", "done", "while", "until", "case", "esac", "!", "{", "}"].map((name) => [name, true])
 );
-var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true, fish: true, pwsh: true, powershell: true };
+var SHELLS = { sh: true, bash: true, zsh: true, dash: true, ksh: true };
 var RUNNERS = { xargs: true, parallel: true };
 var PATTERN_FIRST = { grep: true, egrep: true, fgrep: true, rg: true, sed: true, awk: true, jq: true };
 var PATTERN_OPTION = /^(-e|-f|--regexp|--expression|--file|--from-file)(=.*)?$|^-[ef].+/;
@@ -997,7 +997,10 @@ var VALUE_OPTIONS = {
   tail: ["-n", "-c"],
   cut: ["-d", "-f", "-c", "-b"],
   sort: ["-k", "-t", "-o"],
-  pandoc: ["-f", "--from", "-r", "--read", "-t", "--to", "-w", "--write", "--resource-path", "-M", "--metadata", "-V", "--variable", "--data-dir"],
+  // `-c`/`--css` is a link written into the output, not a file pandoc reads.
+  pandoc: ["-f", "--from", "-r", "--read", "-t", "--to", "-w", "--write", "--resource-path", "-M", "--metadata", "-V", "--variable", "--data-dir", "-c", "--css"],
+  tar: ["--exclude", "-b", "--blocking-factor", "--format", "-H", "--transform", "--strip-components", "--owner", "--group", "--mode", "--mtime"],
+  bsdtar: ["--exclude", "-b", "--format", "--strip-components", "--include", "-s"],
   pdftotext: ["-f", "-l", "-r", "-x", "-y", "-W", "-H", "-enc", "-opw", "-upw"],
   pdftoppm: ["-f", "-l", "-r", "-scale-to"],
   tesseract: ["-l", "--psm", "--oem", "-c"],
@@ -1006,8 +1009,6 @@ var VALUE_OPTIONS = {
 };
 var FILE_OPTIONS = {
   pandoc: [
-    "-c",
-    "--css",
     "--csl",
     "-H",
     "--include-in-header",
@@ -1032,7 +1033,7 @@ var FILE_OPTIONS = {
 };
 var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
 var NOT_CODE = { git: true, docker: true, podman: true, kubectl: true, gh: true, make: true, ag: true, ack: true, ssh: true };
-var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift)$/;
+var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift|pwsh|powershell|fish)$/;
 var RUNNER_SUBCOMMAND = {
   uv: "run",
   poetry: "run",
@@ -1323,6 +1324,7 @@ function readPaths(command, startCwd, startKnown = true) {
   const copiedTrees = /* @__PURE__ */ new Set();
   let fetchedUnknown = false;
   let writersSeen = 0;
+  const named = /* @__PURE__ */ new Set();
   let streamerSeen = false;
   const operand = (word, strict, literal = false, missingOk = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
@@ -1371,7 +1373,9 @@ function readPaths(command, startCwd, startKnown = true) {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
     if (fetcher || name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
-    if (STREAMERS[name] || (name === "scp" || name === "rsync") && words.slice(index + 1).some((word) => STDOUT.test(word))) streamerSeen = true;
+    const operands = words.slice(index + 1).filter((word, i, all) => word !== ">" && all[i - 1] !== ">");
+    const toStdout = operands.some((word) => STDOUT.test(word));
+    if (STREAMERS[name] || toStdout && (name === "scp" || name === "rsync" || name === "cp" && operands.some(isDynamic))) streamerSeen = true;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
       for (const target of at(words[i + 1])) (fetcher || streamerSeen ? fetched : written).add(target);
@@ -1426,10 +1430,14 @@ function readPaths(command, startCwd, startKnown = true) {
     const sources = plain.slice(0, -1);
     const recursive = words.slice(index + 1).some((word) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(word) || word === "--recursive" || word === "--archive");
     const tree = recursive || sources.some((source) => isGlob(source) || /\/\.?$/.test(source) || at(source).some(isDirectory));
+    const layoutKnown = !words.some((word) => /^(-T|--parents|--no-target-directory|--relative|-[A-Za-z]*R[A-Za-z]*)$/.test(word) && (word !== "-R" || name !== "cp"));
     for (const target of at(destination)) {
       fetched.add(target);
-      for (const source of sources) fetched.add(join6(target, basename4(source)));
-      if (tree) copiedTrees.add(target);
+      const settled = layoutKnown && isDirectory(target) && !named.has(target);
+      for (const source of sources) {
+        fetched.add(join6(target, basename4(source)));
+        if (tree) copiedTrees.add(settled && !isGlob(source) && !/\/\.?$/.test(source) ? join6(target, basename4(source)) : target);
+      }
     }
   };
   for (const [position, original] of commands.entries()) {
@@ -1534,7 +1542,8 @@ function readPaths(command, startCwd, startKnown = true) {
       const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
       const isTar = name === "tar" || name === "bsdtar";
       const strict = READERS[name] === true && !creates;
-      const members = isTar && words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get)$/.test(word) || i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word));
+      const members = isTar && words.slice(index + 1).some((word, i) => /^-[A-Za-z]*[tx][A-Za-z]*$/.test(word) || /^--(list|extract|get|delete)$/.test(word) || i === 0 && /^[A-Za-z]*[tx][A-Za-z]*$/.test(word));
+      let tarDir;
       const interpreter = interpreterAt(words, index);
       let scriptSeen = false;
       const fileOptions = FILE_OPTIONS[name] ?? [];
@@ -1583,6 +1592,11 @@ function readPaths(command, startCwd, startKnown = true) {
             if (i + 1 < words.length) operand(words[++i], false);
             continue;
           }
+          if (isTar && (word === "-C" || word === "--directory")) {
+            const dir = words[++i];
+            tarDir = dir === void 0 || isDynamic(dir) || !cwdKnown ? null : dir;
+            continue;
+          }
           if (isTar && (word === "--file" || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
             archiveNext = true;
             continue;
@@ -1607,7 +1621,7 @@ function readPaths(command, startCwd, startKnown = true) {
             if (outputs.includes(word)) continue;
             if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
             else if (code) for (const file of namesIn(value)) operand(file, false, true);
-            else if (!isDynamic(value)) operand(value, false, true);
+            else if (!isDynamic(value) && !isTar) operand(value, false, true);
           }
           continue;
         }
@@ -1626,7 +1640,12 @@ function readPaths(command, startCwd, startKnown = true) {
         }
         if (isTar) {
           if (archiveNext) operand(word, strict);
-          else if (!members) operand(word, false);
+          else if (!members) {
+            const local = home(word);
+            if (tarDir === null && !isAbsolute2(local)) {
+              if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a tar -C it cannot follow)`);
+            } else operand(tarDir && !isAbsolute2(local) ? join6(tarDir, word) : word, false);
+          }
           archiveNext = false;
           continue;
         }
@@ -1636,6 +1655,10 @@ function readPaths(command, startCwd, startKnown = true) {
       }
     } finally {
       recordWrites(words, writer, commandName(words[writer]));
+      for (const word of words) {
+        if (word.startsWith("-") || isDynamic(word)) continue;
+        for (const cwd of isAbsolute2(home(word)) ? [startCwd] : cwds) named.add(resolve2(cwd, home(word)));
+      }
     }
   }
   const inline = substitutions.map((text, n) => ({ text, at: substitutionAt[n] }));
@@ -1656,7 +1679,13 @@ function readPaths(command, startCwd, startKnown = true) {
       unresolved.push(...nested.unresolved);
     }
   }
-  for (const body of bodies) {
+  const script = (at) => {
+    const owner = [...commands[at] ?? []];
+    while (owner.length && KEYWORDS[owner[0]]) owner.shift();
+    const start2 = unwrap(owner, 0);
+    return interpreterAt(owner, start2) >= 0 || SHELLS[commandName(owner[start2])] === true;
+  };
+  for (const body of bodies.filter((body2) => script(body2.at))) {
     cwds = cwdsAt[body.at] ?? cwds;
     cwdKnown = knownAt[body.at] ?? cwdKnown;
     for (const name of namesIn(body.text)) operand(name, false, true);
@@ -1783,7 +1812,17 @@ function svgRoot(text) {
     const ends = [["<?", "?>"], ["<!--", "-->"], ["<!DOCTYPE", ">"]];
     const item = ends.find(([open]) => text.startsWith(open, at) || open === "<!DOCTYPE" && text.slice(at, at + 9).toUpperCase() === open);
     if (!item) return /^<svg[\s>]/i.test(text.slice(at, at + 5));
-    const end = text.indexOf(item[1], at + item[0].length);
+    let from = at + item[0].length;
+    if (item[0] === "<!DOCTYPE") {
+      const close = text.indexOf(">", from);
+      const open = text.indexOf("[", from);
+      if (open >= 0 && (close < 0 || open < close)) {
+        const subset = text.indexOf("]", open);
+        if (subset < 0) return false;
+        from = subset;
+      }
+    }
+    const end = text.indexOf(item[1], from);
     if (end < 0) return false;
     at = end + item[1].length;
   }
