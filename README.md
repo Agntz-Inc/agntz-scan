@@ -260,8 +260,8 @@ A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer a
    the checks and packs the tarball in a job with no npm credential, then stages that tarball with
    `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
    npm token is stored here) and npm attaches provenance. A version with a prerelease suffix
-   (`v0.3.0-rc.1`) is staged under the `next` dist-tag; a stable version lower than the current
-   `latest` (a backport) is refused, since it would need an explicit dist-tag.
+   (`v0.3.0-rc.1`) is staged under the `next` dist-tag; a stable version lower than the highest one
+   already published (a backport) is refused, since it would need an explicit dist-tag.
 4. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
