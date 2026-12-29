@@ -125,10 +125,13 @@ const VALUE_OPTIONS: Record<string, string[]> = {
   python3: ['-m', '-W', '-X'],
 }
 
-/** Options whose next word is code, not a file (`python -c '…'`, `node -e '…'`). */
+/** Interpreter options whose next word is code, not a file (`python -c '…'`, `node -e '…'`). */
 const CODE_OPTIONS: Record<string, true> = { '-c': true, '-e': true, '--eval': true, '-p': true, '--print': true }
 
-/** Interpreters: their `-c`/`-e` value is code, which may name files in strings. */
+/**
+ * Interpreters: their `-c`/`-e` value is code, which may name files in strings. For any other
+ * command these are flags (`cat -e`, `xxd -p`, `unzip -p`), and the next word is an operand.
+ */
 const INTERPRETER = /^(python[\d.]*|pypy[\d.]*|node(js)?|ruby|perl|php|deno|bun|Rscript|osascript|lua|tclsh|swift)$/
 
 const commandName = (word: string | undefined) => (word ?? '').split('/').pop() ?? ''
@@ -406,6 +409,9 @@ const OUTPUT_OPTIONS: Record<string, string[]> = {
 /** Commands that bring a file into existence from elsewhere: a later read of it cannot be scanned first. */
 const FETCHERS: Record<string, true> = { curl: true, wget: true, cp: true, mv: true, ln: true, install: true, rsync: true, scp: true }
 
+/** Fetchers that can put remote bytes on stdout, so what a later command writes may be them. */
+const STREAMERS: Record<string, true> = { curl: true, wget: true }
+
 /** xargs and parallel options whose value is the next word. */
 const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n': true, '-P': true, '-L': true, '-l': true, '-d': true, '-E': true, '-s': true, '-j': true }
 
@@ -423,12 +429,12 @@ const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n
  * after a `cd` is looked up in every directory the command may be in. This is a net under the Read
  * hook, not a shell (D-12): forms it does not model are listed in the README.
  */
-export function readPaths(command: string, startCwd: string): Reads {
+export function readPaths(command: string, startCwd: string, startKnown = true): Reads {
   const paths: string[] = []
   const unresolved: string[] = []
   const { commands, substitutions, bodies } = commandWords(command)
   let cwds = [startCwd]
-  let cwdKnown = true
+  let cwdKnown = startKnown
   const hasCd = commands.some((words) => ['cd', 'pushd'].includes(commandName(words[0])) || (words[0] === 'builtin' && words[1] === 'cd'))
   const hasRead = commands.some((words) => words.includes('read') || words.includes('mapfile') || words.includes('readarray'))
   const loopVars: Record<string, true> = {}
@@ -438,7 +444,7 @@ export function readPaths(command: string, startCwd: string): Reads {
   const written = new Set<string>()
   let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
   let writersSeen = 0 // earlier commands that may create files
-  let fetcherSeen = false
+  let streamerSeen = false // an earlier curl or wget: a later local output may hold what it fetched
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
   /** `missingOk`: a name that need not exist locally (an archive member). */
@@ -450,15 +456,16 @@ export function readPaths(command: string, startCwd: string): Reads {
       return
     }
     if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) {
-      // A reader given a URL may fetch it itself (pandoc, tesseract): nothing to scan first.
-      if (strict && IN_SCOPE_EXTENSION.test(word.replace(/[?#].*$/, ''))) unresolved.push(`${word} (a URL the reader fetches itself)`)
+      // A reader given a URL may fetch it itself (pandoc, tesseract), whatever the URL ends in.
+      if (strict) unresolved.push(`${word} (a URL the reader fetches itself)`)
       return
     }
     const path = home(word)
     if (path.startsWith('/dev/')) return // a device, not a file to scan
     const absolute = isAbsolute(path)
     if (!absolute && !cwdKnown) {
-      if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`)
+      // An option value (`--format=[%h]`) is not expanded, so only its name can matter.
+      if ((isGlob(word) && !literal) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`)
       return
     }
     const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve(cwd, path))
@@ -480,8 +487,9 @@ export function readPaths(command: string, startCwd: string): Reads {
     const found = expansions.flatMap((list) => list ?? []).filter(exists)
     paths.push(...found)
     // Missing now, and an earlier command (not a known non-writer) may create it before it is read.
-    // Under a directory copied earlier (`cp -r`), a missing name may be one of the copied files.
-    if (inScope && !found.length && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep)))) {
+    // Under a directory copied earlier (`cp -r`), a name may be one of the copied files, new or
+    // overwritten: what is there now is not what will be read.
+    if (inScope && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep)))) {
       unresolved.push(`${word} (copied earlier in the same command)`)
       return
     }
@@ -494,16 +502,16 @@ export function readPaths(command: string, startCwd: string): Reads {
     const at = (word: string) => (isAbsolute(home(word)) ? [resolve(home(word))] : cwds.map((cwd) => resolve(cwd, home(word))))
     const fetcher = FETCHERS[name] === true
     if (fetcher || (name && !NON_READERS[name] && name !== 'cd' && name !== 'pushd')) writersSeen++
-    if (fetcher) fetcherSeen = true
+    if (STREAMERS[name]) streamerSeen = true
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== '>' || !words[i + 1] || isDynamic(words[i + 1] as string)) continue
-      for (const target of at(words[i + 1] as string)) (fetcher || fetcherSeen ? fetched : written).add(target)
+      for (const target of at(words[i + 1] as string)) (fetcher || streamerSeen ? fetched : written).add(target)
     }
     if (!fetcher) {
       // A local command's own outputs: `tee out.txt`, `sort -o s.txt`, `pdftotext a.pdf a.txt`.
       const local = (word: string | undefined) => {
-        // After a download in the same command, what a local command writes may be that download.
-        if (word && !isDynamic(word)) for (const target of at(word)) (fetcherSeen ? fetched : written).add(target)
+        // After a curl or wget in the same command, what a local command writes may be that download.
+        if (word && !isDynamic(word)) for (const target of at(word)) (streamerSeen ? fetched : written).add(target)
       }
       const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith('-') && all[i - 1] !== '>' && word !== '>')
       if (name === 'tee') positional.forEach(local)
@@ -584,10 +592,15 @@ export function readPaths(command: string, startCwd: string): Reads {
         continue
       }
       const before = unresolved.length
-      for (const word of words.slice(list + 1)) if (word !== 'do') operand(word, true)
+      let urls = false // a URL in the list is not read here; a reader given the variable is checked then
+      for (const word of words.slice(list + 1)) {
+        if (word === 'do') continue
+        if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) urls = true
+        else operand(word, true)
+      }
       // The variable stands for files already scanned only while nothing can change it or the directory.
       const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)))
-      if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true
+      if (variable && unresolved.length === before && !urls && !hasCd && !hasRead && !assigned) loopVars[variable] = true
       continue
     }
     if (head === 'eval') {
@@ -706,22 +719,22 @@ export function readPaths(command: string, startCwd: string): Reads {
           archiveNext = true
           continue
         }
-        const code = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name]
+        // Code for an interpreter, also one a runner starts (`uv run python -c`, `poetry run python -c`).
+        const code = CODE_OPTIONS[word] === true && (INTERPRETER.test(name) || words.slice(index + 1, i).some((earlier) => INTERPRETER.test(commandName(earlier))))
         const takesValue = valueOptions.includes(word) || code || outputs.includes(word) || (PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word))
         if (takesValue && i + 1 < words.length) {
           const value = words[++i] as string
           if (outputs.includes(word)) continue
           if (PATTERN_FIRST[name] && (word === '-f' || word === '--file')) operand(value, strict)
-          else if (code) {
-            // `-c`/`-e` is code for an interpreter (`python3 -c`, `uv run python -c`) and a flag for
-            // others (`cat -e file`): the value is checked as a file and for file names inside it.
-            if (isDynamic(value) && strict && !INTERPRETER.test(name)) unresolved.push(value)
-            else if (!isDynamic(value)) operand(value, false, true)
-            for (const file of namesIn(value)) operand(file, false, true)
-          }
+          else if (code) for (const file of namesIn(value)) operand(file, false, true)
           // Patterns are not files; one that names an existing file is scanned anyway.
           else if (!isDynamic(value)) operand(value, false, true)
         }
+        continue
+      }
+      // `tar xzf a.tar`: a first word without a dash is tar's bundled options, not a file.
+      if (isTar && i === index + 1 && /^[A-Za-z]+$/.test(word)) {
+        if (word.includes('f')) archiveNext = true
         continue
       }
       if (patternPending) {
@@ -735,7 +748,9 @@ export function readPaths(command: string, startCwd: string): Reads {
         continue
       }
       if (isTar) {
-        operand(word, strict, false, !archiveNext)
+        // The archive is a reader's input; member names select inside it and need not exist here.
+        if (archiveNext) operand(word, strict)
+        else operand(word, false, false, true)
         archiveNext = false
         continue
       }
@@ -750,11 +765,11 @@ export function readPaths(command: string, startCwd: string): Reads {
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text)
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      // Where it runs is unknown: refused if it names an in-scope file, or if it would be refused anyway.
-      const nested = readPaths(inner, startCwd)
+      // Where it runs is unknown: refused if it names an in-scope file, or if it would be refused
+      // anyway, a relative glob or in-scope name included, whatever the starting directory holds.
+      const nested = readPaths(inner, startCwd, false)
       const refused = nested.unresolved.filter((reason) => !reason.includes('(not there before'))
-      const named = nested.paths.some((path) => IN_SCOPE_EXTENSION.test(path))
-      if (refused.length || named || new RegExp(IN_SCOPE_TOKEN.source, 'i').test(inner)) unresolved.push('a command substitution after a cd it cannot follow')
+      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, 'i').test(inner)) unresolved.push('a command substitution after a cd it cannot follow')
       continue
     }
     for (const cwd of cwds) {
@@ -878,25 +893,29 @@ function problem(name: string, result: Gate): string | null {
   }
 }
 
-/** The type a file's first bytes show for the formats we scan, or null (text and everything else). */
+/**
+ * The type a file's first bytes show for the formats we scan, or null (text, a directory and
+ * everything else). Full signatures only, so a text file that starts like one (`GIF8_FLAGS :=`)
+ * is not taken for it. Throws when a regular file cannot be read.
+ */
 function sniff(path: string): string | null {
-  let head: Buffer
+  if (!statSync(path).isFile()) return null
+  const head = Buffer.alloc(16)
+  const fd = openSync(path, 'r')
   try {
-    const fd = openSync(path, 'r')
-    head = Buffer.alloc(16)
     readSync(fd, head, 0, 16, 0)
+  } finally {
     closeSync(fd)
-  } catch {
-    return null
   }
   const hex = head.toString('hex')
-  if (head.subarray(0, 4).toString('latin1') === '%PDF') return 'application/pdf'
-  if (hex.startsWith('89504e47')) return 'image/png'
+  const text = head.toString('latin1')
+  if (text.startsWith('%PDF-')) return 'application/pdf'
+  if (hex.startsWith('89504e470d0a1a0a')) return 'image/png'
   if (hex.startsWith('ffd8ff')) return 'image/jpeg'
-  if (head.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif'
-  if (head.subarray(0, 4).toString('latin1') === 'RIFF' && head.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp'
-  // ZIP, gzip, bzip2, xz, 7-Zip, RAR: opened by their bytes.
-  if (/^(504b0304|1f8b|425a68|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return 'application/octet-stream'
+  if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return 'image/gif'
+  if (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP') return 'image/webp'
+  // ZIP, gzip (deflate), bzip2 (block magic), xz, 7-Zip, RAR: opened by their bytes.
+  if (/^(504b0304|1f8b08|425a683[1-9]314159265359|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return 'application/octet-stream'
   return null
 }
 
@@ -938,15 +957,23 @@ async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[
     // keep the root as given
   }
   const inProject = inside(target, realRoot)
-  const sniffed = sniff(target)
+  let sniffed: string | null
+  try {
+    sniffed = sniff(target)
+  } catch {
+    return { kind: 'deny', reason: `agntz could not check ${label}: it could not be read.` }
+  }
   if (inProject && !named && !claimed && !sniffed) return { kind: 'pass' }
-  // A dot-named file with no extension (`.shot`) that holds an image, PDF or archive is scanned as one.
+  // A dot-named file with no extension (`.shot`) that holds an image, PDF or archive is scanned as
+  // one, also when Claude Code's type for it agrees with its bytes.
   const dotfile = [target, path].every((name) => extname(name) === '') && basename(target).startsWith('.')
-  if (dotfile && !claimed && sniffed && !work) return gate(target, sniffed, CLIENT, deadline, label, basename(path))
+  const agrees = sniffed !== null && sniffed !== 'application/octet-stream' && (!media || media === sniffed) && (attachment.type !== 'image' || sniffed.startsWith('image/'))
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename(path))
   if (work || named) {
     return claimed ? { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: 'pass' }
   }
-  const type = media && ACCEPTED[media] ? media : 'application/octet-stream'
+  // A nameless file: its bytes decide the type when they show one, then Claude Code's media type.
+  const type = sniffed && sniffed !== 'application/octet-stream' ? sniffed : media && ACCEPTED[media] ? media : 'application/octet-stream'
   return gate(target, type, CLIENT, deadline, label, basename(path))
 }
 

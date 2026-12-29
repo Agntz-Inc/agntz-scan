@@ -1232,13 +1232,14 @@ var OUTPUT_OPTIONS = {
   pandoc: ["-o", "--output"]
 };
 var FETCHERS = { curl: true, wget: true, cp: true, mv: true, ln: true, install: true, rsync: true, scp: true };
+var STREAMERS = { curl: true, wget: true };
 var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-j": true };
-function readPaths(command, startCwd) {
+function readPaths(command, startCwd, startKnown = true) {
   const paths = [];
   const unresolved = [];
   const { commands, substitutions, bodies } = commandWords(command);
   let cwds = [startCwd];
-  let cwdKnown = true;
+  let cwdKnown = startKnown;
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
@@ -1246,7 +1247,7 @@ function readPaths(command, startCwd) {
   const written = /* @__PURE__ */ new Set();
   let fetchedUnknown = false;
   let writersSeen = 0;
-  let fetcherSeen = false;
+  let streamerSeen = false;
   const operand = (word, strict, literal = false, missingOk = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
@@ -1255,14 +1256,14 @@ function readPaths(command, startCwd) {
       return;
     }
     if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) {
-      if (strict && IN_SCOPE_EXTENSION.test(word.replace(/[?#].*$/, ""))) unresolved.push(`${word} (a URL the reader fetches itself)`);
+      if (strict) unresolved.push(`${word} (a URL the reader fetches itself)`);
       return;
     }
     const path = home(word);
     if (path.startsWith("/dev/")) return;
     const absolute = isAbsolute2(path);
     if (!absolute && !cwdKnown) {
-      if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
+      if (isGlob(word) && !literal || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
       return;
     }
     const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve2(cwd, path));
@@ -1283,7 +1284,7 @@ function readPaths(command, startCwd) {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists);
     paths.push(...found);
-    if (inScope && !found.length && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep2)))) {
+    if (inScope && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep2)))) {
       unresolved.push(`${word} (copied earlier in the same command)`);
       return;
     }
@@ -1294,14 +1295,14 @@ function readPaths(command, startCwd) {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
     if (fetcher || name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
-    if (fetcher) fetcherSeen = true;
+    if (STREAMERS[name]) streamerSeen = true;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
-      for (const target of at(words[i + 1])) (fetcher || fetcherSeen ? fetched : written).add(target);
+      for (const target of at(words[i + 1])) (fetcher || streamerSeen ? fetched : written).add(target);
     }
     if (!fetcher) {
       const local = (word) => {
-        if (word && !isDynamic(word)) for (const target of at(word)) (fetcherSeen ? fetched : written).add(target);
+        if (word && !isDynamic(word)) for (const target of at(word)) (streamerSeen ? fetched : written).add(target);
       };
       const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith("-") && all[i - 1] !== ">" && word !== ">");
       if (name === "tee") positional.forEach(local);
@@ -1378,9 +1379,14 @@ function readPaths(command, startCwd) {
           continue;
         }
         const before = unresolved.length;
-        for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
+        let urls = false;
+        for (const word of words.slice(list + 1)) {
+          if (word === "do") continue;
+          if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) urls = true;
+          else operand(word, true);
+        }
         const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
-        if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
+        if (variable && unresolved.length === before && !urls && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
         continue;
       }
       if (head === "eval") {
@@ -1489,18 +1495,19 @@ function readPaths(command, startCwd) {
             archiveNext = true;
             continue;
           }
-          const code = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name];
+          const code = CODE_OPTIONS[word] === true && (INTERPRETER.test(name) || words.slice(index + 1, i).some((earlier) => INTERPRETER.test(commandName(earlier))));
           const takesValue = valueOptions.includes(word) || code || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
           if (takesValue && i + 1 < words.length) {
             const value = words[++i];
             if (outputs.includes(word)) continue;
             if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-            else if (code) {
-              if (isDynamic(value) && strict && !INTERPRETER.test(name)) unresolved.push(value);
-              else if (!isDynamic(value)) operand(value, false, true);
-              for (const file of namesIn(value)) operand(file, false, true);
-            } else if (!isDynamic(value)) operand(value, false, true);
+            else if (code) for (const file of namesIn(value)) operand(file, false, true);
+            else if (!isDynamic(value)) operand(value, false, true);
           }
+          continue;
+        }
+        if (isTar && i === index + 1 && /^[A-Za-z]+$/.test(word)) {
+          if (word.includes("f")) archiveNext = true;
           continue;
         }
         if (patternPending) {
@@ -1513,7 +1520,8 @@ function readPaths(command, startCwd) {
           continue;
         }
         if (isTar) {
-          operand(word, strict, false, !archiveNext);
+          if (archiveNext) operand(word, strict);
+          else operand(word, false, false, true);
           archiveNext = false;
           continue;
         }
@@ -1527,10 +1535,9 @@ function readPaths(command, startCwd) {
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text);
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      const nested = readPaths(inner, startCwd);
+      const nested = readPaths(inner, startCwd, false);
       const refused = nested.unresolved.filter((reason) => !reason.includes("(not there before"));
-      const named = nested.paths.some((path) => IN_SCOPE_EXTENSION.test(path));
-      if (refused.length || named || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
+      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
       continue;
     }
     for (const cwd of cwds) {
@@ -1635,22 +1642,22 @@ function problem(name, result) {
   }
 }
 function sniff(path) {
-  let head;
+  if (!statSync4(path).isFile()) return null;
+  const head = Buffer.alloc(16);
+  const fd = openSync(path, "r");
   try {
-    const fd = openSync(path, "r");
-    head = Buffer.alloc(16);
     readSync(fd, head, 0, 16, 0);
+  } finally {
     closeSync(fd);
-  } catch {
-    return null;
   }
   const hex = head.toString("hex");
-  if (head.subarray(0, 4).toString("latin1") === "%PDF") return "application/pdf";
-  if (hex.startsWith("89504e47")) return "image/png";
+  const text = head.toString("latin1");
+  if (text.startsWith("%PDF-")) return "application/pdf";
+  if (hex.startsWith("89504e470d0a1a0a")) return "image/png";
   if (hex.startsWith("ffd8ff")) return "image/jpeg";
-  if (head.subarray(0, 4).toString("latin1") === "GIF8") return "image/gif";
-  if (head.subarray(0, 4).toString("latin1") === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
-  if (/^(504b0304|1f8b|425a68|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
+  if (text.startsWith("GIF87a") || text.startsWith("GIF89a")) return "image/gif";
+  if (text.startsWith("RIFF") && text.slice(8, 12) === "WEBP") return "image/webp";
+  if (/^(504b0304|1f8b08|425a683[1-9]314159265359|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
   return null;
 }
 async function attachmentGate(attachment, root2, deadline) {
@@ -1679,14 +1686,20 @@ async function attachmentGate(attachment, root2, deadline) {
   } catch {
   }
   const inProject = inside2(target, realRoot);
-  const sniffed = sniff(target);
+  let sniffed;
+  try {
+    sniffed = sniff(target);
+  } catch {
+    return { kind: "deny", reason: `agntz could not check ${label}: it could not be read.` };
+  }
   if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
   const dotfile = [target, path].every((name) => extname2(name) === "") && basename4(target).startsWith(".");
-  if (dotfile && !claimed && sniffed && !work) return gate(target, sniffed, CLIENT, deadline, label, basename4(path));
+  const agrees = sniffed !== null && sniffed !== "application/octet-stream" && (!media || media === sniffed) && (attachment.type !== "image" || sniffed.startsWith("image/"));
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename4(path));
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }
-  const type = media && ACCEPTED[media] ? media : "application/octet-stream";
+  const type = sniffed && sniffed !== "application/octet-stream" ? sniffed : media && ACCEPTED[media] ? media : "application/octet-stream";
   return gate(target, type, CLIENT, deadline, label, basename4(path));
 }
 async function onPrompt(event, deadline) {

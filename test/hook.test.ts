@@ -304,10 +304,20 @@ describe('UserPromptSubmit', () => {
     assert.equal((await prompt(outside, 'file'))?.decision, 'block')
   })
 
+  test('a pasted dot-named image whose declared type matches its bytes is scanned', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const shot = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.shot')
+    writeFileSync(shot, Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex'))
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/png', file_path: shot }] })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
   test('a pasted nameless project file (Makefile) is not uploaded', async () => {
-    const makefile = file('Makefile', 'all:\n\techo hi')
-    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: makefile }] })
-    assert.equal(out, null)
+    const prompt = (path: string) => handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: path }] })
+    assert.equal(await prompt(file('Makefile', 'all:\n\techo hi')), null)
+    // Starts like a GIF signature, but is text.
+    assert.equal(await prompt(file('GNUmakefile', 'GIF8_FLAGS := optimize\nall:\n')), null)
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 
@@ -419,6 +429,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('cd docs && T=$(python3 extract.py a.pdf)'), ['docs/a.pdf'])
   assert.deepEqual(paths("bash -c 'echo $HOME; cat docs/a.pdf'"), ['docs/a.pdf'])
   assert.deepEqual(paths('echo $((1<<2))\ncat docs/b.pdf'), ['docs/b.pdf'])
+  // `-c`/`-e`/`-p` are flags outside interpreters: a glob after them is expanded and scanned.
+  assert.deepEqual(paths('cat -e docs/*.pdf; xxd -p docs/*.pdf; od -c docs/*.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
   for (const ordinary of [
     'npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
     '"$VENV/bin/python" script.py',
@@ -440,6 +452,12 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'tar -xOf bundle.tar guide.md',
     'wget -q https://example.com/a.pdf && wget -q https://example.com/b.pdf',
     'cd "$BUILD_DIR" && echo "$(git log -1 --format=[%h])"',
+    'COUNT=4; head -c "$COUNT" notes.txt; tail -c "$BYTES" notes.txt; cut -c "1-$W" notes.txt',
+    'cp src/a.ts dist/ && npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
+    'cp .env.example .env && pytest -q 2>&1 | tee /tmp/agntz-out.txt; tail -30 /tmp/agntz-out.txt',
+    'cp input.json settings.bak && printf done > status.txt && cat status.txt',
+    'MEMBER=notes.txt; tar -cf - notes.txt | tar -tf - "$MEMBER"',
+    'for url in https://example.test/guide.pdf; do echo "$url"; done',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -473,9 +491,20 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'pandoc https://example.com/r.md -t plain',
     'cp -r /tmp/agntz-src /tmp/agntz-dst && cat /tmp/agntz-dst/sub/notes.md',
     'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
+    'curl -sL https://example.com/r.pdf -o /tmp/agntz-x/r.pdf && xxd -p /tmp/agntz-x/*.pdf',
+    'curl -sOL https://example.com/r.pdf && od -c *.pdf',
+    'python3 fetch.py && unzip -p /tmp/agntz-dl/new.zip',
+    'python3 fetch.py && cat -e /tmp/agntz-dl/new.pdf',
+    'python3 fetch.py && tar xOf /tmp/agntz-dl/new.tar',
+    'python3 fetch.py && tar -x -p -f /tmp/agntz-dl/new.tar',
+    'for u in https://example.com/r.pdf; do pandoc "$u" -t plain; done',
+    'pandoc "https://example.com/download?id=5" -t plain',
+    'cp -r /tmp/agntz-src docs && cat docs/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }
+  // After a cd it cannot follow, a relative glob in a substitution is refused whatever is here now.
+  assert.notDeepEqual(readPaths('cd "$D"; echo "$(cat docs/*)"', mkdtempSync(join(tmpdir(), 'agntz-empty-'))).unresolved, [])
   assert.deepEqual(readPaths('cd "$(git rev-parse --show-toplevel)" && grep -rn foo src && cat package.json', dir).unresolved, [])
 })
 
