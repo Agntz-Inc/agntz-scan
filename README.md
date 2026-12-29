@@ -1,2 +1,152 @@
 # agntz-scan
-agntz Media Scanner for coding agents: Claude Code plugin and marketplace, the agntz-scan CLI and hooks. Scans files before an agent reads them.
+
+Scans files with [agntz](https://agntz.io) before a coding agent reads them. A PDF, image, SVG or
+archive can carry instructions a person never sees: white text, metadata, a QR code, a comment.
+The agent reads them all. This plugin puts a scan in front of every such read, outside the model's
+control, and acts on the decision:
+
+| Decision | What Claude Code does |
+|---|---|
+| `allow` | reads the file; when the scan rebuilt it (PDF, SVG, images), reads the sanitized copy instead |
+| `review`, `indeterminate` | asks you before reading |
+| `block` | refuses the read and tells you which findings stopped it |
+| the scan failed, the API cannot be reached, the scan takes too long | refuses the read and names the scan id for support |
+
+## Install
+
+Claude Code 2.1.348 or later and Node.js 20 or later on `PATH`. The plugin declares that floor in
+its manifest (`engines`), which Claude Code reads from 2.1.323; 2.0.15 to 2.1.75 refuse to load the
+plugin because of the field, and the versions between install it without checking. Run `npx agntz-scan doctor` to check a machine.
+
+```bash
+claude plugin install agntz-scan --marketplace Agntz-Inc/agntz-scan
+```
+
+Start Claude Code. The first session shows a code and opens the agntz app: check the code matches and
+click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
+`/agntz-scan:doctor`.
+
+From npm instead (installs the same plugin, then signs in):
+
+```bash
+npx agntz-scan init
+```
+
+## What is scanned, and what is never sent
+
+| File | Scanned |
+|---|---|
+| PDF, PNG, JPEG, GIF, WebP, SVG | always |
+| ZIP, TAR, gzip, bzip2, xz, 7-Zip, RAR | always (7-Zip and RAR cannot be opened, so you are asked) |
+| Markdown and plain text | only from outside the project, or untracked by git inside it |
+| source code and every other type | never; it is not uploaded |
+
+Files are scanned when Claude reads them with the Read or Grep tool, when you mention them with `@`
+or paste them into the prompt, and when a shell command names them: every existing file a command
+names is scanned before it runs, unless the command is one that never prints a file (`cp`, `mv`,
+`rm`, `ls`, `mkdir`, `echo` and a few others). Commands inside `$(…)`, backticks, `sh -c` and `for`
+loops count, and so do file names written in a heredoc script (`python3 - <<EOF`); comments do not. A command whose files cannot be told from the
+command line is refused, with a pointer to the Read tool:
+
+- a variable, command substitution or brace expansion among the files a reader (`cat`, `pdftotext`,
+  `grep`…) is given;
+- a PDF, image, archive or outside text file that an earlier part of the same command downloads
+  or copies (`curl -o`, `curl -O`, `curl … >`, `wget`, `cp`), or a reader's file that is missing
+  when an earlier part of the command may create it (`unzip … && cat out/notes.md`), since its
+  bytes cannot be scanned before the command runs; a file an earlier local command writes
+  (`> out.txt`, `tee`, `pdftotext a.pdf a.txt`) is its own output and is allowed;
+- file names fed through `xargs`, `parallel`, `find -exec` or `fd -x`;
+- commands piped or fed to a shell, built by `eval` or named by a variable;
+- a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob that
+  matches thousands of files.
+
+A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
+and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one
+small request, so a revoked token or an unreachable API stops it too, and the decision applied is
+the one the API holds. When the scanning engine is updated, files are scanned again by the new one;
+while the service runs an older engine again (a rollback), a file is scanned once by it and that
+result is kept until the newer engine is back.
+
+What leaves your machine: the bytes of in-scope files, their names and sizes, to `app.agntz.io` and
+the storage it signs an upload for. Results are kept 30 days and are visible to you, and to your
+organization's admins, in the app under Media Scanner API.
+
+## Failing closed
+
+Every read and prompt hook is declared with `onFailure: "block"`. If `node` is missing from `PATH`,
+the hook crashes or a scan does not finish within its time, Claude Code refuses the read (or the
+prompt) instead of letting it through. `/agntz-scan:doctor` shows what is wrong.
+
+## For organizations
+
+Force-enable the plugin for everyone through Claude Code managed settings. Its hooks keep running
+under `allowManagedHooksOnly`:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "agntz": {
+      "source": { "source": "github", "repo": "Agntz-Inc/agntz-scan", "ref": "<release commit SHA>" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": { "agntz-scan@agntz": true }
+}
+```
+
+Pin `ref` to a release commit you reviewed. Each developer approves one sign-in on first use.
+
+## The token
+
+The sign-in mints a token with `scans:read` and `scans:write` only, named after the tool and the
+machine, valid 90 days. It is stored in the macOS Keychain, in the Secret Service on Linux
+(`secret-tool`), and otherwise in `~/.config/agntz-scan/credentials.json` readable only by you.
+Revoke it in the app under Settings → API tokens.
+
+## Commands
+
+```text
+agntz-scan init             install the Claude Code plugin and sign in
+agntz-scan login            sign in by approving a code in the browser
+agntz-scan logout           forget this machine's token
+agntz-scan doctor           check the setup
+agntz-scan scan <file>      scan one file and print the decision
+agntz-scan hook claude      the Claude Code hook (reads the event on stdin)
+agntz-scan mcp              MCP server on stdio: scan_file, get_scan
+```
+
+`AGNTZ_API_URL` points everything at another environment, for example
+`https://dev.agntz.io/api/public/v1`. Tokens are kept per API host.
+
+## Known limits
+
+- The shell check is a net under the Read hook, not a shell. It does not see files a program finds
+  by itself (a script with the names inside it, `rg pattern ~/Downloads` over a directory, a
+  variable passed to a program that is not a known reader, a name built in code such as
+  `glob.glob('*.pdf')` or `os.path.join(…)`), and it does not model every shell form (arithmetic
+  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. The Read tool,
+  `@` mentions and pasted files are always checked.
+- Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
+  becomes a file and is not scanned.
+- Some ordinary commands are refused: a reader given files through a command substitution
+  (`wc -l $(git ls-files)`), or `xargs` running anything that may print a file.
+- Windows is not tested yet.
+- Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
+  rule written for one file does not stop Claude reading that file's sanitized copy.
+- A file replaced on disk between the scan and the read is read as replaced.
+- Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
+  `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
+- Codex, Cursor and other agents are not supported yet.
+
+## Development
+
+```bash
+npm ci
+npm run typecheck
+npm test
+npm run build     # rebuilds plugin/dist/agntz-scan.mjs, which is committed: the plugin runs it as is
+```
+
+## License
+
+Apache-2.0

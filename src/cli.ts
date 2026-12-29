@@ -1,0 +1,214 @@
+import { spawnSync } from 'node:child_process'
+import { resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { ApiError, describe, json } from './api.ts'
+import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
+import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
+import { load, remove, store } from './credentials.ts'
+import { handle, type HookEvent } from './hooks/claude.ts'
+import { serve } from './mcp.ts'
+import { scanFile } from './scan.ts'
+import { scope } from './scope.ts'
+
+const HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
+
+Usage:
+  agntz-scan init             install the Claude Code plugin and sign in
+  agntz-scan login            sign in by approving a code in the browser
+  agntz-scan logout           forget this machine's token
+  agntz-scan doctor           check the setup
+  agntz-scan scan <file>      scan one file and print the decision
+  agntz-scan hook claude      Claude Code hook (reads the event on stdin)
+  agntz-scan mcp              MCP server on stdio
+
+Environment:
+  AGNTZ_API_URL                 scan API base (default ${apiBase()})
+  AGNTZ_SCAN_CREDENTIAL_STORE   keychain | secret-service | file
+  AGNTZ_SCAN_TIMEOUT_SECONDS    how long a hook waits for one scan (default 150)
+`
+
+const MIN_CLAUDE = [2, 1, 348]
+
+async function login(args: string[]): Promise<number> {
+  if (args.includes('--resume')) {
+    // Started detached by a hook, which hands over its code on stdin: finish that sign-in, silently.
+    const chunks: Buffer[] = []
+    for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
+    const value = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Pending
+    await waitForApproval(value).catch((error: unknown) => {
+      // An expired or denied code needs no message: the next hook simply starts a new sign-in.
+      if (error instanceof StoreFailed) recordSignInError(error.message)
+    })
+    return 0
+  }
+  const before = load()?.token_id
+  const { pending: value, owner } = await beginLogin(process.env.AGNTZ_SCAN_CLIENT || 'Claude Code')
+  console.log(`To connect this machine, approve code ${value.user_code} at:\n  ${value.verification_uri_complete}\n`)
+  if (!args.includes('--no-browser')) openBrowser(value.verification_uri_complete)
+  console.log('Waiting for the approval…')
+  // A token stored since this login began is this sign-in's, whoever collected it.
+  const fresh = () => {
+    const current = load()
+    return current && current.token_id !== before ? current : null
+  }
+  let credential = null
+  if (owner) {
+    try {
+      credential = await waitForApproval(value)
+    } catch (error) {
+      credential = error instanceof ApiError && error.code === 'expired_token' ? fresh() : null
+      if (!credential) throw error
+    }
+  } else {
+    // Another process polls; this one watches for the token it stores, or for the sign-in to end.
+    while (!(credential = fresh()) && Date.now() < value.expires_at && pending()?.device_code === value.device_code) await sleep(1_000)
+    credential ??= fresh()
+    if (!credential) throw new Error('the sign-in ended without a token (denied, expired or not stored). Run: agntz-scan login')
+  }
+  console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? 'never'}).`)
+  return 0
+}
+
+function claudeVersion(): number[] | null {
+  const result = spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 15_000 })
+  const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null
+  return match ? match.slice(1, 4).map(Number) : null
+}
+
+function atLeast(version: number[], minimum: number[]): boolean {
+  for (let i = 0; i < minimum.length; i++) {
+    const a = version[i] ?? 0
+    const b = minimum[i] ?? 0
+    if (a !== b) return a > b
+  }
+  return true
+}
+
+async function doctor(): Promise<number> {
+  let ok = true
+  const line = (good: boolean, text: string) => {
+    if (!good) ok = false
+    console.log(`${good ? 'ok  ' : 'FAIL'}  ${text}`)
+  }
+  const [major] = process.versions.node.split('.').map(Number)
+  line((major ?? 0) >= 20, `Node ${process.versions.node} (20 or later)`)
+  line(true, `scan API ${apiBase()}`)
+  line(true, `token store: ${store()}`)
+  const credential = load()
+  if (!credential) {
+    line(false, 'not signed in: run agntz-scan login')
+  } else {
+    try {
+      const me = await json<{ token_name: string; scopes: string[] }>('GET', '/me', { token: credential.token })
+      line(true, `signed in as ${credential.account_email} with "${me.token_name}" (${me.scopes.join(', ')}), expires ${credential.expires_at ?? 'never'}`)
+    } catch (error) {
+      line(false, `the token is not accepted: ${describe(error)}. Run agntz-scan login`)
+    }
+  }
+  const version = claudeVersion()
+  if (version) {
+    line(atLeast(version, MIN_CLAUDE), `Claude Code ${version.join('.')} (${MIN_CLAUDE.join('.')} or later)`)
+  } else {
+    console.log('--    Claude Code not found on PATH')
+  }
+  return ok ? 0 : 1
+}
+
+function init(): Promise<number> | number {
+  const version = claudeVersion()
+  if (!version) {
+    console.error('Claude Code is not on PATH. Install it first: https://code.claude.com/docs/en/setup')
+    return 1
+  }
+  if (!atLeast(version, MIN_CLAUDE)) {
+    console.error(`Claude Code ${version.join('.')} is older than ${MIN_CLAUDE.join('.')}. Run: claude update`)
+    return 1
+  }
+  const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
+  if (install.status !== 0) return install.status ?? 1
+  return load() ? doctor() : login([]).then(doctor)
+}
+
+async function hook(agent: string | undefined): Promise<number> {
+  if (agent !== 'claude') {
+    console.error(`unknown agent ${agent ?? ''}: only "claude" is supported`)
+    return 2
+  }
+  const chunks: Buffer[] = []
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
+  const event = JSON.parse(Buffer.concat(chunks).toString('utf8')) as HookEvent
+  const output = await handle(event)
+  if (output) process.stdout.write(JSON.stringify(output))
+  return 0
+}
+
+async function scan(file: string | undefined): Promise<number> {
+  if (!file) {
+    console.error('usage: agntz-scan scan <file>')
+    return 2
+  }
+  const credential = load()
+  if (!credential) {
+    console.error('Not signed in: run agntz-scan login')
+    return 1
+  }
+  const path = resolve(file)
+  // An explicit request scans any listed type, tracked project text included.
+  const found = scope(path, '/nonexistent-project')
+  if (!found || 'problem' in found) {
+    console.error(`${path}: ${found ? found.problem : 'not a file type agntz scans'}`)
+    return 2
+  }
+  const verdict = await scanFile(credential, found.path, found.type, Date.now() + scanDeadlineMs())
+  console.log(JSON.stringify(verdict, null, 2))
+  return verdict.decision.outcome === 'allow' ? 0 : 1
+}
+
+async function main(argv: string[]): Promise<number> {
+  runtime.script = process.argv[1]
+  const [command, ...args] = argv
+  switch (command) {
+    case 'init':
+      return init()
+    case 'login':
+      return login(args)
+    case 'logout':
+      remove()
+      console.log('Signed out. The token stays valid until it expires or is revoked in the app.')
+      return 0
+    case 'doctor':
+      return doctor()
+    case 'scan':
+      return scan(args[0])
+    case 'hook':
+      return hook(args[0])
+    case 'mcp':
+      await serve()
+      return 0
+    case '--version':
+    case '-v':
+      console.log(VERSION)
+      return 0
+    case undefined:
+    case 'help':
+    case '--help':
+    case '-h':
+      console.log(HELP)
+      return 0
+    default:
+      console.error(`unknown command ${command}\n\n${HELP}`)
+      return 2
+  }
+}
+
+main(process.argv.slice(2)).then(
+  (code) => {
+    process.exitCode = code
+  },
+  (error: unknown) => {
+    // Exit 2: Claude Code treats it as a block on PreToolUse and UserPromptSubmit, so a crash never
+    // lets a read through (and onFailure "block" covers a hook that cannot start at all).
+    console.error(`agntz-scan: ${describe(error)}`)
+    process.exitCode = 2
+  },
+)

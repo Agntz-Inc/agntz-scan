@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "agntz-scan": {
+      "command": "node",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/dist/agntz-scan.mjs", "mcp"]
+    }
+  }
+}

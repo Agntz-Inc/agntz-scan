@@ -1,0 +1,35 @@
+{
+  "name": "agntz-scan",
+  "version": "0.1.0",
+  "description": "Scan files with agntz before a coding agent reads them: a Claude Code plugin, read hooks and an MCP server.",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Agntz-Inc/agntz-scan#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Agntz-Inc/agntz-scan.git"
+  },
+  "bugs": "https://github.com/Agntz-Inc/agntz-scan/issues",
+  "type": "module",
+  "bin": {
+    "agntz-scan": "plugin/dist/agntz-scan.mjs"
+  },
+  "files": [
+    "plugin/dist/agntz-scan.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check:bundle": "node scripts/build.mjs --check",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test --experimental-strip-types \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "0.28.2",
+    "typescript": "^5.9.0"
+  }
+}

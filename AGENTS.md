@@ -1,0 +1,13 @@
+# Agent notes for agntz-scan
+
+Public repository. The client half of agntz's coding-agent scanning (TAGN-240): the Claude Code
+marketplace and plugin, and the `agntz-scan` CLI, hook and MCP server. The scan API it calls lives
+in the private `agntz2.0` repository (`docs/public-api.md`).
+
+- Never merge a pull request and never push to `main`; the merge is the maintainer's.
+- No backend code, detection rules, fixtures from customers, secrets or internal hostnames here.
+- `plugin/dist/agntz-scan.mjs` is generated: change `src/`, run `npm run build`, commit both.
+- No runtime dependencies. Node 20 is the floor (`engines`); tests run on Node 22.
+- Fail closed: a hook that cannot decide denies the read. Do not add a path that lets a read
+  through on an error.
+- Checks: `npm run typecheck && npm test && npm run check:bundle`.
