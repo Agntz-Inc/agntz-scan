@@ -1,6 +1,6 @@
 import { readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { describe } from '../api.ts'
 import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
@@ -132,7 +132,7 @@ const commandName = (word: string | undefined) => (word ?? '').split('/').pop() 
 const isGlob = (word: string) => /[*?[]/.test(word)
 const isDynamic = (word: string) => /[$`{}]/.test(word)
 /** A word that is nothing but a variable or a command substitution: its value is unknown. */
-const WHOLE_EXPANSION = /^(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(…\)|\$[@*0-9])$/
+const WHOLE_EXPANSION = /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(…\)|\$[@*0-9#?])$/
 
 /** A heredoc body: data for the command it feeds, but an unquoted one still runs `$(…)`. */
 type Body = { text: string; quoted: boolean }
@@ -233,12 +233,13 @@ export function commandWords(command: string): Parsed {
         bodies.push({ text: text.join('\n'), quoted })
         i += consumed
       }
-    } else if (c === '$' && command.startsWith('((', i + 1)) {
-      // Arithmetic: `$((1 << 2))` is a number, not a heredoc.
-      const close = command.indexOf('))', i + 3)
+    } else if (c === '$' && command.startsWith('((', i + 1) && /^\(.*\)$/s.test(substitution(command, i + 1)[0])) {
+      // Arithmetic `$(( … ))` is a number (its `<<` is a shift), but a `$(…)` inside it still runs.
+      const [inner, next] = substitution(command, i + 1)
+      substitutions.push(...substitutionsIn(inner))
       word += '0'
       started = true
-      i = close < 0 ? command.length : close + 1
+      i = next - 1
     } else if (c === '$' && command[i + 1] === '(') {
       // An unquoted substitution: its own commands, and a dynamic word where it stood.
       const [inner, next] = substitution(command, i + 1)
@@ -293,18 +294,38 @@ export function commandWords(command: string): Parsed {
   return { commands, substitutions, bodies }
 }
 
+/**
+ * Most files one command may name before the hook refuses it: scanning them all would outlast the
+ * hook's time (one scan takes 3–9 s, two run at once).
+ */
+const MAX_EXPANSION = 2_000
+
+/** A shell glob component as a regular expression, or null when it is not a valid pattern. */
+function globPattern(part: string): RegExp | null {
+  try {
+    const source = part
+      .replace(/[.+^${}()|\\]/g, '\\$&')
+      .replace(/\[!/g, '[^')
+      .replace(/\*+/g, '[^/]*')
+      .replace(/\?/g, '[^/]')
+    return new RegExp(`^${source}$`)
+  } catch {
+    return null // `items[` and the like: a literal name, as the shell treats it
+  }
+}
+
 /** A word expanded the way the shell expands pathnames: a glob may stand in any component. */
 function expand(cwd: string, word: string): string[] | null {
   const path = resolve(cwd, home(word))
   if (!isGlob(path)) return [path]
-  const parts = path.split('/').slice(1)
-  let found = ['/']
-  for (const part of parts) {
-    if (!isGlob(part)) {
+  const root = parse(path).root
+  let found = [root]
+  for (const part of path.slice(root.length).split(sep).filter(Boolean)) {
+    const regex = isGlob(part) ? globPattern(part) : null
+    if (!regex) {
       found = found.map((dir) => join(dir, part))
       continue
     }
-    const regex = new RegExp(`^${part.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*+/g, '[^/]*').replace(/\?/g, '[^/]')}$`)
     found = found.flatMap((dir) => {
       try {
         return readdirSync(dir)
@@ -314,7 +335,7 @@ function expand(cwd: string, word: string): string[] | null {
         return []
       }
     })
-    if (found.length > 2_000) return null // too many to scan before the command runs
+    if (found.length > MAX_EXPANSION) return null
   }
   return found
 }
@@ -348,7 +369,6 @@ function unwrap(words: string[], start: number): number {
 
 export type Reads = { paths: string[]; unresolved: string[] }
 
-/** Options whose value is a file the command writes, never reads. */
 /** Options whose value is a file the command writes, per command. */
 const OUTPUT_OPTIONS: Record<string, string[]> = {
   curl: ['-o', '--output'],
@@ -370,11 +390,12 @@ const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n
  * Every command except a short list of ones that never print a file (named bare, as found on the
  * PATH) is assumed to read the files it names, so an option the parser does not know causes at
  * worst a needless scan. Known readers are held stricter: a variable, command substitution or brace
- * expansion among their operands is refused, and so is an in-scope name that does not exist yet
- * (an earlier command may create it), except where it is the reader's output. The operators
- * between commands are not parsed, so a relative name after a `cd` is looked up in every directory
- * the command may be in. This is a net under the Read hook, not a shell: forms it does not model
- * are listed in the README.
+ * expansion among their operands is refused. An in-scope name a reader is given that does not exist
+ * yet is refused (an earlier part of the command may download, copy or extract it), unless an
+ * earlier local command writes it with `>`; so is any in-scope file an earlier downloader or copier
+ * creates, whoever reads it. The operators between commands are not parsed, so a relative name
+ * after a `cd` is looked up in every directory the command may be in. This is a net under the Read
+ * hook, not a shell (D-12): forms it does not model are listed in the README.
  */
 export function readPaths(command: string, startCwd: string): Reads {
   const paths: string[] = []
@@ -385,8 +406,11 @@ export function readPaths(command: string, startCwd: string): Reads {
   const hasCd = commands.some((words) => ['cd', 'pushd'].includes(commandName(words[0])) || (words[0] === 'builtin' && words[1] === 'cd'))
   const hasRead = commands.some((words) => words.includes('read') || words.includes('mapfile') || words.includes('readarray'))
   const loopVars: Record<string, true> = {}
-  // Files an earlier part of the command downloads or copies: their bytes cannot be scanned first.
-  const fetched = fetchedFiles(commands, startCwd)
+  // In-scope files an earlier command downloads or copies (their bytes cannot be scanned first), and
+  // files an earlier local command writes with `>` (its own output, which the model sees anyway).
+  const fetched = new Set<string>()
+  const written = new Set<string>()
+  let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
   const operand = (word: string, strict: boolean, literal = false) => {
@@ -404,7 +428,8 @@ export function readPaths(command: string, startCwd: string): Reads {
       return
     }
     const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve(cwd, path))
-    if (candidates.some((candidate) => fetched.has(candidate))) {
+    const inScope = IN_SCOPE_EXTENSION.test(word)
+    if (inScope && candidates.some((candidate) => fetched.has(candidate))) {
       unresolved.push(`${word} (downloaded or copied earlier in the same command)`)
       return
     }
@@ -414,7 +439,56 @@ export function readPaths(command: string, startCwd: string): Reads {
       unresolved.push(`${word} (matches too many files)`)
       return
     }
-    paths.push(...expansions.flatMap((list) => list ?? []).filter(exists))
+    const found = expansions.flatMap((list) => list ?? []).filter(exists)
+    paths.push(...found)
+    const missing = !found.length && inScope && !isGlob(word) && !candidates.some((candidate) => written.has(candidate))
+    if (missing && (strict || fetchedUnknown)) unresolved.push(`${word} (not there before the command runs)`)
+  }
+
+  /** After a command runs: what it downloads, copies or writes, for the commands after it. */
+  const recordWrites = (words: string[], index: number, name: string) => {
+    const at = (word: string) => (isAbsolute(home(word)) ? [resolve(home(word))] : cwds.map((cwd) => resolve(cwd, home(word))))
+    const fetcher = FETCHERS[name] === true
+    for (let i = index + 1; i < words.length; i++) {
+      if (words[i] !== '>' || !words[i + 1] || isDynamic(words[i + 1] as string)) continue
+      for (const target of at(words[i + 1] as string)) (fetcher ? fetched : written).add(target)
+    }
+    if (!fetcher) return
+    const outputs = OUTPUT_OPTIONS[name] ?? []
+    const plain: string[] = []
+    for (let i = index + 1; i < words.length; i++) {
+      const word = words[i] as string
+      if (word === '>' || word === '<') {
+        i++
+        continue
+      }
+      // `-o x.pdf`, `--output=x.pdf`, and short flags bundled before it (`-sLo x.pdf`, `-qO x.pdf`).
+      const bundled = /^-[A-Za-z]+$/.test(word) && outputs.some((option) => option.length === 2 && word.endsWith(option[1] as string))
+      if (outputs.includes(word) || bundled) {
+        const value = words[++i]
+        if (value && !isDynamic(value) && value !== '-') for (const target of at(value)) fetched.add(target)
+        continue
+      }
+      if (outputs.some((option) => word.startsWith(`${option}=`))) {
+        for (const target of at(word.slice(word.indexOf('=') + 1))) fetched.add(target)
+        continue
+      }
+      if (/^-[A-Za-z]*O$/.test(word) && name === 'curl') fetchedUnknown = true // remote name
+      if (!word.startsWith('-')) plain.push(word)
+    }
+    if (name === 'wget' && !words.some((word) => /^-[A-Za-z]*O/.test(word) || word.startsWith('--output-document'))) fetchedUnknown = true
+    if (name === 'curl' || name === 'wget') return
+    // cp/mv/ln/install/rsync/scp: the last operand is the destination, a file or a directory.
+    if (plain.length < 2) return
+    const destination = plain[plain.length - 1] as string
+    if (isDynamic(destination)) {
+      fetchedUnknown = true
+      return
+    }
+    for (const target of at(destination)) {
+      fetched.add(target)
+      for (const source of plain.slice(0, -1)) fetched.add(join(target, basename(source)))
+    }
   }
 
   for (const original of commands) {
@@ -423,6 +497,8 @@ export function readPaths(command: string, startCwd: string): Reads {
     if (!words.length) continue
     if (words[0] === 'builtin') words.shift()
     const head = commandName(words[0])
+    const writer = unwrap(words, 0)
+    try {
 
     if (head === 'cd' || head === 'pushd') {
       const target = words.slice(1).find((word) => !word.startsWith('-') || word === '-')
@@ -562,6 +638,7 @@ export function readPaths(command: string, startCwd: string): Reads {
           const value = words[++i] as string
           if (outputs.includes(word)) continue
           if (PATTERN_FIRST[name] && (word === '-f' || word === '--file')) operand(value, strict)
+          else if (CODE_OPTIONS[word] && !PATTERN_FIRST[name]) for (const file of namesIn(value)) operand(file, false, true)
           // Code and patterns are not files; one that names an existing file is scanned anyway.
           else if (!isDynamic(value)) operand(value, false, true)
         }
@@ -580,13 +657,16 @@ export function readPaths(command: string, startCwd: string): Reads {
       operand(word, strict)
       inputSeen = true
     }
+    } finally {
+      recordWrites(words, writer, commandName(words[writer]))
+    }
   }
   // Substitutions and heredoc bodies, with every directory the command may have reached.
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text)
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      const nested = readPaths(inner, startCwd)
-      if (nested.paths.length || nested.unresolved.length) unresolved.push('a command substitution after a cd it cannot follow')
+      // Where it runs is unknown: refused only if it can name an in-scope file or a glob.
+      if (new RegExp(IN_SCOPE_TOKEN.source, 'i').test(inner) || isGlob(inner)) unresolved.push('a command substitution after a cd it cannot follow')
       continue
     }
     for (const cwd of cwds) {
@@ -596,12 +676,22 @@ export function readPaths(command: string, startCwd: string): Reads {
     }
   }
   // A heredoc that is a script (`python3 - <<EOF`) names its files in strings: scan the ones that exist.
-  for (const body of bodies) for (const match of body.text.matchAll(IN_SCOPE_TOKEN)) operand(match[0], false, true)
+  for (const body of bodies) for (const name of namesIn(body.text)) operand(name, false, true)
   return { paths: [...new Set(paths)], unresolved }
 }
 
+const EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, '')
 /** Path-like words with an in-scope extension, inside free text. */
-const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${IN_SCOPE_EXTENSION.source.replace(/\$$/, '')}(?![\\w.])`, 'gi')
+const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${EXTENSIONS}(?![\\w.])`, 'gi')
+/** Quoted strings ending in an in-scope extension, spaces allowed (`'Annual Report.pdf'`). */
+const IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]+${EXTENSIONS})\\1`, 'gi')
+
+/** In-scope file names written in code or a script (literal ones only: a built name is not known). */
+function namesIn(text: string): string[] {
+  const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2] as string)
+  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]))
+  return [...new Set(names)].filter((name) => !isDynamic(name))
+}
 
 /** The `$(…)` and backtick commands inside an unquoted heredoc body, which the shell runs. */
 function substitutionsIn(text: string): string[] {
@@ -618,45 +708,6 @@ function substitutionsIn(text: string): string[] {
     }
   }
   return found
-}
-
-/**
- * Destinations of downloads and copies in the command, resolved against the starting directory
- * and every `cd` target: `curl -o x.pdf`, `wget -O x.pdf`, `cp a.pdf dir/`, `mv a b.pdf`.
- */
-function fetchedFiles(commands: string[][], startCwd: string): Set<string> {
-  const dirs = [startCwd]
-  const out = new Set<string>()
-  for (const original of commands) {
-    const words = original.filter((word) => !KEYWORDS[word])
-    const index = unwrap(words, 0)
-    const name = commandName(words[index])
-    if (name === 'cd' || name === 'pushd') {
-      const target = words[index + 1]
-      if (target && !isDynamic(target)) dirs.push(...dirs.map((dir) => resolve(dir, home(target))))
-      continue
-    }
-    if (!FETCHERS[name]) continue
-    const add = (word: string | undefined, sources: string[] = []) => {
-      if (!word || isDynamic(word)) return
-      for (const dir of dirs) {
-        const target = resolve(dir, home(word))
-        out.add(target)
-        // A directory destination receives each source under its own name.
-        for (const source of sources) out.add(join(target, basename(source)))
-      }
-    }
-    const outputs = OUTPUT_OPTIONS[name] ?? []
-    for (let i = index + 1; i < words.length; i++) {
-      const word = words[i] as string
-      if (outputs.includes(word)) add(words[i + 1])
-      else if (outputs.some((option) => word.startsWith(`${option}=`))) add(word.slice(word.indexOf('=') + 1))
-    }
-    if (name === 'curl' || name === 'wget') continue
-    const positional = words.slice(index + 1).filter((word) => !word.startsWith('-'))
-    if (positional.length >= 2) add(positional[positional.length - 1], positional.slice(0, -1))
-  }
-  return out
 }
 
 /** Converters whose operand after the input is the output they write. */
@@ -767,7 +818,8 @@ async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[
   } catch {
     // exists() said it is there; keep the given path
   }
-  const named = extname(target) !== ''
+  // Named as some other type, by the link or by its target: not ours to upload.
+  const named = extname(target) !== '' || extname(path) !== ''
   if (work || named) {
     return claimed ? { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: 'pass' }
   }

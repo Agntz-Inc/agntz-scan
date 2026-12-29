@@ -162,6 +162,17 @@ describe('Read', () => {
     assert.equal(api.count('POST /s3'), 3)
   })
 
+  test('while the server runs an older engine again, repeat reads stop buying scans', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'original' }
+    const one = file('one.pdf', 'one')
+    await handle(read(one))
+    api.scripts[sha('two')] = { outcome: 'allow', recommended: 'original', engine: 'media-scan/2.0.0' }
+    await handle(read(file('two.pdf', 'two')))
+    const before = api.count('POST /s3')
+    for (let i = 0; i < 3; i++) assert.equal(await handle(read(one)), null)
+    assert.ok(api.count('POST /s3') - before <= 1, `uploads during rollback: ${api.count('POST /s3') - before}`)
+  })
+
   test('a revoked token denies even a cached read and starts a new sign-in (AC-6)', async () => {
     api.scripts.default = { outcome: 'allow', recommended: 'original' }
     const path = file('report.pdf')
@@ -370,7 +381,9 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('if grep -q x docs/a.pdf; then echo y; fi; { cat docs/b.pdf; }'), ['docs/a.pdf', 'docs/b.pdf'])
   assert.deepEqual(paths('bash build.sh < notes.txt'), ['notes.txt'])
   assert.deepEqual(paths("grep -A 3 'x$' notes.txt; awk -v n=1 -F , '{print $n}' notes.txt"), ['notes.txt'])
-  assert.deepEqual(readPaths('cat docs/missing.pdf 2>/dev/null || echo none', dir), { paths: [], unresolved: [] })
+  assert.deepEqual(paths("python3 -c \"import fitz; print(fitz.open('docs/a.pdf')[0].get_text())\""), ['docs/a.pdf'])
+  assert.deepEqual(paths("python3 - <<'EOF'\nopen('my report.pdf')\nEOF"), ['my report.pdf'])
+  assert.deepEqual(paths('echo $(( $(wc -c < docs/a.pdf) / 1024 ))'), ['docs/a.pdf'])
   assert.deepEqual(paths('cat */a.pdf'), ['docs/a.pdf'])
   assert.deepEqual(paths("python3 - <<'EOF'\nfrom pypdf import PdfReader\nprint(PdfReader('docs/a.pdf').pages[0])\nEOF"), ['docs/a.pdf'])
   assert.deepEqual(paths('cat <<EOF\n$(cat docs/b.pdf)\nEOF'), ['docs/b.pdf'])
@@ -385,6 +398,11 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "bash -lc 'cd \"$HOME/proj\" && npm test'",
     'cat packages/*/package.json',
     'git ls-files "**/*.md"',
+    'cp .env.example .env && cat .env',
+    'mkdir -p dist && cp src/a.ts dist/ && node dist/a.ts',
+    "cat > build.sh <<'EOF'\ntar czf \"dist/app-$VERSION.tar.gz\" build/\nEOF",
+    'grep -rn "\\[TODO" src',
+    'VERSION=$(node version.js); cd "$BUILD_DIR"; npm test',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -403,6 +421,12 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     "bash -c -- \"$CMD\"",
     "bash <<< 'cat docs/a.pdf'",
     'curl -sL https://example.com/y.pdf -o /tmp/zz9.pdf && python3 extract.py /tmp/zz9.pdf',
+    'curl -sL https://example.com/r.pdf > /tmp/zq1.pdf && pdftotext /tmp/zq1.pdf -',
+    'curl -sLo /tmp/zq2.pdf https://example.com/r.pdf && pdftotext /tmp/zq2.pdf -',
+    'wget -q https://example.com/zq4.pdf && pdftotext zq4.pdf -',
+    'unzip -o docs/a.pdf -d /tmp/agntz-out && cat /tmp/agntz-out/notes.md',
+    '${SHELL:-bash} -c "cat $F"',
+    'N=$((cat docs/a.pdf) | wc -l); cat "$X"',
     'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)

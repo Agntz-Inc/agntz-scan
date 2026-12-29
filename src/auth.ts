@@ -101,10 +101,12 @@ async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promi
       // An empty lock is one being written, unless it has stayed empty (its writer died).
       let stale = holder ? !alive(Number(holder.split(':')[0])) : false
       if (!holder) {
+        // A lock is written right after it is created; one still empty after 10 s lost its writer.
         try {
           stale = Date.now() - statSync(lockPath()).mtimeMs > 10_000
-        } catch {
-          continue
+        } catch (statError) {
+          if (statError instanceof Error && 'code' in statError && statError.code === 'ENOENT') continue
+          throw statError
         }
       }
       if (stale) {

@@ -314,8 +314,9 @@ async function exclusive(deadline, body) {
       if (!holder) {
         try {
           stale = Date.now() - statSync(lockPath()).mtimeMs > 1e4;
-        } catch {
-          continue;
+        } catch (statError) {
+          if (statError instanceof Error && "code" in statError && statError.code === "ENOENT") continue;
+          throw statError;
         }
       }
       if (stale) {
@@ -440,7 +441,7 @@ function ensureSignInStarted(client, deadline) {
 // src/hooks/claude.ts
 import { readdirSync as readdirSync2, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename4, extname as extname2, isAbsolute as isAbsolute2, join as join6, relative as relative2, resolve as resolve2 } from "node:path";
+import { basename as basename4, extname as extname2, isAbsolute as isAbsolute2, join as join6, parse as parse2, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
 
 // src/gate.ts
 import { basename as basename3 } from "node:path";
@@ -520,8 +521,9 @@ function askGit(path, env) {
 function tracked(path) {
   const asSet = askGit(path, process.env);
   if (asSet === true) return true;
-  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) return asSet;
-  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...plain } = process.env;
+  const overrides = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_CEILING_DIRECTORIES"];
+  if (!overrides.some((name) => process.env[name])) return asSet;
+  const plain = Object.fromEntries(Object.entries(process.env).filter(([name]) => !overrides.includes(name)));
   const discovered = askGit(path, plain);
   if (discovered === true) return true;
   return asSet === null || discovered === null ? null : false;
@@ -703,7 +705,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error);
       gone = true;
     }
-    const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
+    const stale = engine !== null && hit.accepted_under !== engine && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
     if (scan2 && scan2.status === "succeeded" && scan2.decision && scan2.sha256 === sha && !stale) {
       if (!wantsCopy(scan2)) {
         prune(dir);
@@ -751,6 +753,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         key = key === base ? `${base}-${newest}` : `${base}-${newest}-${Date.now()}`;
         continue;
       }
+      const acceptedUnder = version && newest && compareVersions(version, newest) < 0 ? newest : null;
       if (version) recordEngine(credential, version);
       let sanitized = null;
       if (wantsCopy(scan2)) {
@@ -764,7 +767,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
           throw error;
         }
       }
-      const entry = { scan_id: scan2.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version };
+      const entry = { scan_id: scan2.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version, accepted_under: acceptedUnder };
       writeAtomic(entryPath, JSON.stringify(entry));
       prune(dir);
       return verdict(scan2, sanitized, false);
@@ -989,7 +992,7 @@ var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--prin
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
-var WHOLE_EXPANSION = /^(\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|\$\(…\)|\$[@*0-9])$/;
+var WHOLE_EXPANSION = /^(\$[A-Za-z_][A-Za-z0-9_]*|\$\{[^}]*\}|\$\(…\)|\$[@*0-9#?])$/;
 function substitution(command, open) {
   let depth = 1;
   let quote = null;
@@ -1075,11 +1078,12 @@ function commandWords(command) {
         bodies.push({ text: text.join("\n"), quoted });
         i += consumed;
       }
-    } else if (c === "$" && command.startsWith("((", i + 1)) {
-      const close = command.indexOf("))", i + 3);
+    } else if (c === "$" && command.startsWith("((", i + 1) && /^\(.*\)$/s.test(substitution(command, i + 1)[0])) {
+      const [inner, next] = substitution(command, i + 1);
+      substitutions.push(...substitutionsIn(inner));
       word += "0";
       started = true;
-      i = close < 0 ? command.length : close + 1;
+      i = next - 1;
     } else if (c === "$" && command[i + 1] === "(") {
       const [inner, next] = substitution(command, i + 1);
       substitutions.push(inner);
@@ -1131,17 +1135,26 @@ function commandWords(command) {
   endCommand();
   return { commands, substitutions, bodies };
 }
+var MAX_EXPANSION = 2e3;
+function globPattern(part) {
+  try {
+    const source = part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\[!/g, "[^").replace(/\*+/g, "[^/]*").replace(/\?/g, "[^/]");
+    return new RegExp(`^${source}$`);
+  } catch {
+    return null;
+  }
+}
 function expand(cwd, word) {
   const path = resolve2(cwd, home(word));
   if (!isGlob(path)) return [path];
-  const parts = path.split("/").slice(1);
-  let found = ["/"];
-  for (const part of parts) {
-    if (!isGlob(part)) {
+  const root2 = parse2(path).root;
+  let found = [root2];
+  for (const part of path.slice(root2.length).split(sep2).filter(Boolean)) {
+    const regex = isGlob(part) ? globPattern(part) : null;
+    if (!regex) {
       found = found.map((dir) => join6(dir, part));
       continue;
     }
-    const regex = new RegExp(`^${part.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*+/g, "[^/]*").replace(/\?/g, "[^/]")}$`);
     found = found.flatMap((dir) => {
       try {
         return readdirSync2(dir).filter((entry) => regex.test(entry) && (part.startsWith(".") || !entry.startsWith("."))).map((entry) => join6(dir, entry));
@@ -1149,7 +1162,7 @@ function expand(cwd, word) {
         return [];
       }
     });
-    if (found.length > 2e3) return null;
+    if (found.length > MAX_EXPANSION) return null;
   }
   return found;
 }
@@ -1194,7 +1207,9 @@ function readPaths(command, startCwd) {
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
-  const fetched = fetchedFiles(commands, startCwd);
+  const fetched = /* @__PURE__ */ new Set();
+  const written = /* @__PURE__ */ new Set();
+  let fetchedUnknown = false;
   const operand = (word, strict, literal = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
@@ -1210,7 +1225,8 @@ function readPaths(command, startCwd) {
       return;
     }
     const candidates = (absolute ? [startCwd] : cwds).map((cwd) => resolve2(cwd, path));
-    if (candidates.some((candidate) => fetched.has(candidate))) {
+    const inScope = IN_SCOPE_EXTENSION.test(word);
+    if (inScope && candidates.some((candidate) => fetched.has(candidate))) {
       unresolved.push(`${word} (downloaded or copied earlier in the same command)`);
       return;
     }
@@ -1220,7 +1236,52 @@ function readPaths(command, startCwd) {
       unresolved.push(`${word} (matches too many files)`);
       return;
     }
-    paths.push(...expansions.flatMap((list) => list ?? []).filter(exists));
+    const found = expansions.flatMap((list) => list ?? []).filter(exists);
+    paths.push(...found);
+    const missing = !found.length && inScope && !isGlob(word) && !candidates.some((candidate) => written.has(candidate));
+    if (missing && (strict || fetchedUnknown)) unresolved.push(`${word} (not there before the command runs)`);
+  };
+  const recordWrites = (words, index, name) => {
+    const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
+    const fetcher = FETCHERS[name] === true;
+    for (let i = index + 1; i < words.length; i++) {
+      if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
+      for (const target of at(words[i + 1])) (fetcher ? fetched : written).add(target);
+    }
+    if (!fetcher) return;
+    const outputs = OUTPUT_OPTIONS[name] ?? [];
+    const plain = [];
+    for (let i = index + 1; i < words.length; i++) {
+      const word = words[i];
+      if (word === ">" || word === "<") {
+        i++;
+        continue;
+      }
+      const bundled = /^-[A-Za-z]+$/.test(word) && outputs.some((option) => option.length === 2 && word.endsWith(option[1]));
+      if (outputs.includes(word) || bundled) {
+        const value = words[++i];
+        if (value && !isDynamic(value) && value !== "-") for (const target of at(value)) fetched.add(target);
+        continue;
+      }
+      if (outputs.some((option) => word.startsWith(`${option}=`))) {
+        for (const target of at(word.slice(word.indexOf("=") + 1))) fetched.add(target);
+        continue;
+      }
+      if (/^-[A-Za-z]*O$/.test(word) && name === "curl") fetchedUnknown = true;
+      if (!word.startsWith("-")) plain.push(word);
+    }
+    if (name === "wget" && !words.some((word) => /^-[A-Za-z]*O/.test(word) || word.startsWith("--output-document"))) fetchedUnknown = true;
+    if (name === "curl" || name === "wget") return;
+    if (plain.length < 2) return;
+    const destination = plain[plain.length - 1];
+    if (isDynamic(destination)) {
+      fetchedUnknown = true;
+      return;
+    }
+    for (const target of at(destination)) {
+      fetched.add(target);
+      for (const source of plain.slice(0, -1)) fetched.add(join6(target, basename4(source)));
+    }
   };
   for (const original of commands) {
     const words = [...original];
@@ -1228,156 +1289,161 @@ function readPaths(command, startCwd) {
     if (!words.length) continue;
     if (words[0] === "builtin") words.shift();
     const head = commandName(words[0]);
-    if (head === "cd" || head === "pushd") {
-      const target = words.slice(1).find((word) => !word.startsWith("-") || word === "-");
-      if (!target || target === "-" || isDynamic(target) || isGlob(target) || /^~[^/]/.test(target)) {
-        cwdKnown = false;
-      } else {
-        const next = cwds.map((cwd) => resolve2(cwd, home(target))).filter((dir) => exists(dir));
-        if (!next.length) cwdKnown = false;
-        cwds = [.../* @__PURE__ */ new Set([...cwds, ...next])];
-      }
-      continue;
-    }
-    if (head === "for") {
-      const variable = words[1];
-      const list = words.indexOf("in");
-      if (list < 0) {
-        unresolved.push("a for loop over its arguments");
-        continue;
-      }
-      const before = unresolved.length;
-      for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
-      const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
-      if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
-      continue;
-    }
-    if (head === "eval") {
-      if (words.length > 1) unresolved.push("a command built by eval");
-      continue;
-    }
-    const index = unwrap(words, 0);
-    const word0 = words[index];
-    if (word0 === void 0) continue;
-    if (WHOLE_EXPANSION.test(word0)) {
-      unresolved.push(`a command named by ${word0}`);
-      continue;
-    }
-    const name = commandName(word0);
-    const toDevice = name === "cp" && words.slice(index + 1).some((word) => word.startsWith("/dev/"));
-    if (NON_READERS[name] && !word0.includes("/") && !toDevice) {
-      redirects(words, index, operand);
-      continue;
-    }
-    if (RUNNERS[name] || name === "find" || name === "fd") {
-      let at = -1;
-      if (RUNNERS[name]) {
-        for (let i = index + 1; i < words.length; i++) {
-          const word = words[i];
-          if (word === "-a" || word === "--arg-file") operand(words[++i] ?? "", true);
-          else if (RUNNER_VALUE_OPTIONS[word]) i++;
-          else if (!word.startsWith("-")) {
-            at = i;
-            break;
-          }
+    const writer = unwrap(words, 0);
+    try {
+      if (head === "cd" || head === "pushd") {
+        const target = words.slice(1).find((word) => !word.startsWith("-") || word === "-");
+        if (!target || target === "-" || isDynamic(target) || isGlob(target) || /^~[^/]/.test(target)) {
+          cwdKnown = false;
+        } else {
+          const next = cwds.map((cwd) => resolve2(cwd, home(target))).filter((dir) => exists(dir));
+          if (!next.length) cwdKnown = false;
+          cwds = [.../* @__PURE__ */ new Set([...cwds, ...next])];
         }
-      } else {
-        const exec = words.findIndex((word) => /^(-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(word));
-        at = exec >= 0 ? exec + 1 : -1;
-      }
-      const runs = at >= 0 && at < words.length ? words[unwrap(words, at)] : void 0;
-      if (runs !== void 0 && (isDynamic(runs) || !NON_READERS[commandName(runs)] || runs.includes("/"))) unresolved.push(`file names fed through ${name}`);
-      continue;
-    }
-    if (SHELLS[name]) {
-      let flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word));
-      if (flag >= 0 && words[flag + 1] === "--") flag++;
-      const code = flag >= 0 ? words[flag + 1] : void 0;
-      if (code !== void 0) {
-        if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
-        else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
-        else {
-          for (const cwd of cwds) {
-            const inner = readPaths(code, cwd);
-            paths.push(...inner.paths);
-            unresolved.push(...inner.unresolved);
-          }
-        }
-        redirects(words, index, operand, flag + 1);
         continue;
       }
-      const rest = words.slice(index + 1);
-      if (rest.includes("<<") || rest.includes("<<<") || !rest.some((word) => !word.startsWith("-") && word !== "<" && word !== ">")) {
-        unresolved.push("commands fed to a shell");
-        continue;
-      }
-    }
-    const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
-    const strict = READERS[name] === true && !creates;
-    const valueOptions = VALUE_OPTIONS[name] ?? [];
-    const outputs = OUTPUT_OPTIONS[name] ?? [];
-    let patternPending = PATTERN_FIRST[name] === true;
-    let options = true;
-    let inputSeen = false;
-    for (let i = index + 1; i < words.length; i++) {
-      const word = words[i];
-      if (word === ">") {
-        i++;
-        continue;
-      }
-      if (word === "<<" || word === "<<<") {
-        i++;
-        continue;
-      }
-      if (word === "<") {
-        const next = words[++i];
-        if (next) operand(next, true);
-        continue;
-      }
-      if (options && word === "--") {
-        options = false;
-        continue;
-      }
-      if (options && word.startsWith("-") && word !== "-") {
-        const equals = word.indexOf("=");
-        const option = equals > 0 ? word.slice(0, equals) : word;
-        if (PATTERN_FIRST[name] && PATTERN_OPTION.test(word)) patternPending = false;
-        const attachedFile = PATTERN_FIRST[name] && /^-f./.test(word) ? word.slice(2) : void 0;
-        if (attachedFile !== void 0) {
-          operand(attachedFile, strict);
+      if (head === "for") {
+        const variable = words[1];
+        const list = words.indexOf("in");
+        if (list < 0) {
+          unresolved.push("a for loop over its arguments");
           continue;
         }
-        if (equals > 0) {
-          if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
+        const before = unresolved.length;
+        for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
+        const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
+        if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
+        continue;
+      }
+      if (head === "eval") {
+        if (words.length > 1) unresolved.push("a command built by eval");
+        continue;
+      }
+      const index = unwrap(words, 0);
+      const word0 = words[index];
+      if (word0 === void 0) continue;
+      if (WHOLE_EXPANSION.test(word0)) {
+        unresolved.push(`a command named by ${word0}`);
+        continue;
+      }
+      const name = commandName(word0);
+      const toDevice = name === "cp" && words.slice(index + 1).some((word) => word.startsWith("/dev/"));
+      if (NON_READERS[name] && !word0.includes("/") && !toDevice) {
+        redirects(words, index, operand);
+        continue;
+      }
+      if (RUNNERS[name] || name === "find" || name === "fd") {
+        let at = -1;
+        if (RUNNERS[name]) {
+          for (let i = index + 1; i < words.length; i++) {
+            const word = words[i];
+            if (word === "-a" || word === "--arg-file") operand(words[++i] ?? "", true);
+            else if (RUNNER_VALUE_OPTIONS[word]) i++;
+            else if (!word.startsWith("-")) {
+              at = i;
+              break;
+            }
+          }
+        } else {
+          const exec = words.findIndex((word) => /^(-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(word));
+          at = exec >= 0 ? exec + 1 : -1;
+        }
+        const runs = at >= 0 && at < words.length ? words[unwrap(words, at)] : void 0;
+        if (runs !== void 0 && (isDynamic(runs) || !NON_READERS[commandName(runs)] || runs.includes("/"))) unresolved.push(`file names fed through ${name}`);
+        continue;
+      }
+      if (SHELLS[name]) {
+        let flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word));
+        if (flag >= 0 && words[flag + 1] === "--") flag++;
+        const code = flag >= 0 ? words[flag + 1] : void 0;
+        if (code !== void 0) {
+          if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
+          else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
+          else {
+            for (const cwd of cwds) {
+              const inner = readPaths(code, cwd);
+              paths.push(...inner.paths);
+              unresolved.push(...inner.unresolved);
+            }
+          }
+          redirects(words, index, operand, flag + 1);
           continue;
         }
-        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
-        if (takesValue && i + 1 < words.length) {
-          const value = words[++i];
-          if (outputs.includes(word)) continue;
-          if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-          else if (!isDynamic(value)) operand(value, false, true);
+        const rest = words.slice(index + 1);
+        if (rest.includes("<<") || rest.includes("<<<") || !rest.some((word) => !word.startsWith("-") && word !== "<" && word !== ">")) {
+          unresolved.push("commands fed to a shell");
+          continue;
         }
-        continue;
       }
-      if (patternPending) {
-        patternPending = false;
-        if (!isDynamic(word)) operand(word, false);
-        continue;
+      const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
+      const strict = READERS[name] === true && !creates;
+      const valueOptions = VALUE_OPTIONS[name] ?? [];
+      const outputs = OUTPUT_OPTIONS[name] ?? [];
+      let patternPending = PATTERN_FIRST[name] === true;
+      let options = true;
+      let inputSeen = false;
+      for (let i = index + 1; i < words.length; i++) {
+        const word = words[i];
+        if (word === ">") {
+          i++;
+          continue;
+        }
+        if (word === "<<" || word === "<<<") {
+          i++;
+          continue;
+        }
+        if (word === "<") {
+          const next = words[++i];
+          if (next) operand(next, true);
+          continue;
+        }
+        if (options && word === "--") {
+          options = false;
+          continue;
+        }
+        if (options && word.startsWith("-") && word !== "-") {
+          const equals = word.indexOf("=");
+          const option = equals > 0 ? word.slice(0, equals) : word;
+          if (PATTERN_FIRST[name] && PATTERN_OPTION.test(word)) patternPending = false;
+          const attachedFile = PATTERN_FIRST[name] && /^-f./.test(word) ? word.slice(2) : void 0;
+          if (attachedFile !== void 0) {
+            operand(attachedFile, strict);
+            continue;
+          }
+          if (equals > 0) {
+            if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
+            continue;
+          }
+          const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+          if (takesValue && i + 1 < words.length) {
+            const value = words[++i];
+            if (outputs.includes(word)) continue;
+            if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
+            else if (CODE_OPTIONS[word] && !PATTERN_FIRST[name]) for (const file of namesIn(value)) operand(file, false, true);
+            else if (!isDynamic(value)) operand(value, false, true);
+          }
+          continue;
+        }
+        if (patternPending) {
+          patternPending = false;
+          if (!isDynamic(word)) operand(word, false);
+          continue;
+        }
+        if (INPUT_THEN_OUTPUT[name] && inputSeen) {
+          operand(word, false);
+          continue;
+        }
+        operand(word, strict);
+        inputSeen = true;
       }
-      if (INPUT_THEN_OUTPUT[name] && inputSeen) {
-        operand(word, false);
-        continue;
-      }
-      operand(word, strict);
-      inputSeen = true;
+    } finally {
+      recordWrites(words, writer, commandName(words[writer]));
     }
   }
   const unquoted = bodies.filter((body) => !body.quoted).map((body) => body.text);
   for (const inner of [...substitutions, ...unquoted.flatMap(substitutionsIn)]) {
     if (!cwdKnown) {
-      const nested = readPaths(inner, startCwd);
-      if (nested.paths.length || nested.unresolved.length) unresolved.push("a command substitution after a cd it cannot follow");
+      if (new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner) || isGlob(inner)) unresolved.push("a command substitution after a cd it cannot follow");
       continue;
     }
     for (const cwd of cwds) {
@@ -1386,10 +1452,17 @@ function readPaths(command, startCwd) {
       unresolved.push(...nested.unresolved);
     }
   }
-  for (const body of bodies) for (const match of body.text.matchAll(IN_SCOPE_TOKEN)) operand(match[0], false, true);
+  for (const body of bodies) for (const name of namesIn(body.text)) operand(name, false, true);
   return { paths: [...new Set(paths)], unresolved };
 }
-var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${IN_SCOPE_EXTENSION.source.replace(/\$$/, "")}(?![\\w.])`, "gi");
+var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
+var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${EXTENSIONS}(?![\\w.])`, "gi");
+var IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]+${EXTENSIONS})\\1`, "gi");
+function namesIn(text) {
+  const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2]);
+  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]));
+  return [...new Set(names)].filter((name) => !isDynamic(name));
+}
 function substitutionsIn(text) {
   const found = [];
   for (let i = 0; i < text.length; i++) {
@@ -1404,39 +1477,6 @@ function substitutionsIn(text) {
     }
   }
   return found;
-}
-function fetchedFiles(commands, startCwd) {
-  const dirs = [startCwd];
-  const out = /* @__PURE__ */ new Set();
-  for (const original of commands) {
-    const words = original.filter((word) => !KEYWORDS[word]);
-    const index = unwrap(words, 0);
-    const name = commandName(words[index]);
-    if (name === "cd" || name === "pushd") {
-      const target = words[index + 1];
-      if (target && !isDynamic(target)) dirs.push(...dirs.map((dir) => resolve2(dir, home(target))));
-      continue;
-    }
-    if (!FETCHERS[name]) continue;
-    const add = (word, sources = []) => {
-      if (!word || isDynamic(word)) return;
-      for (const dir of dirs) {
-        const target = resolve2(dir, home(word));
-        out.add(target);
-        for (const source of sources) out.add(join6(target, basename4(source)));
-      }
-    };
-    const outputs = OUTPUT_OPTIONS[name] ?? [];
-    for (let i = index + 1; i < words.length; i++) {
-      const word = words[i];
-      if (outputs.includes(word)) add(words[i + 1]);
-      else if (outputs.some((option) => word.startsWith(`${option}=`))) add(word.slice(word.indexOf("=") + 1));
-    }
-    if (name === "curl" || name === "wget") continue;
-    const positional = words.slice(index + 1).filter((word) => !word.startsWith("-"));
-    if (positional.length >= 2) add(positional[positional.length - 1], positional.slice(0, -1));
-  }
-  return out;
 }
 var INPUT_THEN_OUTPUT = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, qpdf: true };
 function redirects(words, from, operand, skipTo = from) {
@@ -1526,7 +1566,7 @@ async function attachmentGate(attachment, root2, deadline) {
     target = realpathSync2(path);
   } catch {
   }
-  const named = extname2(target) !== "";
+  const named = extname2(target) !== "" || extname2(path) !== "";
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }

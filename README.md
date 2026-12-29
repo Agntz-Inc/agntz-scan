@@ -50,8 +50,9 @@ command line is refused, with a pointer to the Read tool:
 
 - a variable, command substitution or brace expansion among the files a reader (`cat`, `pdftotext`,
   `grep`…) is given;
-- a file an earlier part of the same command downloads or copies (`curl -o`, `wget -O`, `cp`, `mv`),
-  since its bytes cannot be scanned before the command runs;
+- a PDF, image, archive or outside text file that an earlier part of the same command downloads,
+  copies or extracts (`curl -o`, `curl … >`, `wget`, `cp`, `unzip`), since its bytes cannot be
+  scanned before the command runs;
 - file names fed through `xargs`, `parallel`, `find -exec` or `fd -x`;
 - commands piped or fed to a shell, built by `eval` or named by a variable;
 - a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob that
@@ -117,8 +118,13 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 
 - The shell check is a net under the Read hook, not a shell. It does not see files a program finds
   by itself (a script with the names inside it, `rg pattern ~/Downloads` over a directory, a
-  variable passed to a program that is not a known reader), and it does not model every shell
-  form. The Read tool, `@` mentions and pasted files are always checked.
+  variable passed to a program that is not a known reader, a name built in code such as
+  `glob.glob('*.pdf')` or `os.path.join(…)`), and it does not model every shell form (arithmetic
+  `(( … << … ))`, every glob pattern). Grep over a whole directory is not checked. The Read tool,
+  `@` mentions and pasted files are always checked.
+- Some ordinary commands are refused: a reader given files through a command substitution
+  (`wc -l $(git ls-files)`), or `xargs` running anything that may print a file.
+- Windows is not tested yet.
 - Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
   rule written for one file does not stop Claude reading that file's sanitized copy.
 - A file replaced on disk between the scan and the read is read as replaced.

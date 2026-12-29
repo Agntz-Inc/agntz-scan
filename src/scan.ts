@@ -50,7 +50,15 @@ export type Verdict = {
   cached: boolean
 }
 
-type Entry = { scan_id: string; sha256: string; cached_at: number; sanitized_path: string | null; engine_version: string | null }
+type Entry = {
+  scan_id: string
+  sha256: string
+  cached_at: number
+  sanitized_path: string | null
+  engine_version: string | null
+  /** Set when an older engine's result was accepted as the server's answer while this was the newest seen. */
+  accepted_under?: string | null
+}
 
 const RETENTION_MS = 30 * 24 * 3600 * 1000
 
@@ -204,7 +212,8 @@ export async function scanFile(credential: Credential, path: string, contentType
       gone = true
     }
     // A cached decision stands while the engine that made it is the newest one seen here (D-8).
-    const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
+    const stale =
+      engine !== null && hit.accepted_under !== engine && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
     if (scan && scan.status === 'succeeded' && scan.decision && scan.sha256 === sha && !stale) {
       if (!wantsCopy(scan)) {
         prune(dir)
@@ -253,15 +262,15 @@ export async function scanFile(credential: Credential, path: string, contentType
       }
       const version = await engineOf(token, scan.id, deadline)
       const newest = newestEngine(credential)
-      // A replay made by an older engine is scanned again under a key naming the newer one. A scan
-      // just uploaded is the server's current answer and is taken as is (one credit, no loop).
       // A replay made by an older engine is scanned again: first under a key naming the newer
-      // engine, and if that key too replays an old result (made during a rollback), under a fresh
-      // one. A scan just uploaded is the server's current answer and is taken as is.
+      // engine, then, if that too replays an old result, under a fresh key. A scan just uploaded is
+      // the server's current answer (a rollback) and is taken as is, and remembered as such so the
+      // next read does not buy another scan.
       if (version && newest && compareVersions(version, newest) < 0 && !uploaded && attempt < 3) {
         key = key === base ? `${base}-${newest}` : `${base}-${newest}-${Date.now()}`
         continue
       }
+      const acceptedUnder = version && newest && compareVersions(version, newest) < 0 ? newest : null
       if (version) recordEngine(credential, version)
       let sanitized: string | null = null
       if (wantsCopy(scan)) {
@@ -276,7 +285,7 @@ export async function scanFile(credential: Credential, path: string, contentType
           throw error
         }
       }
-      const entry: Entry = { scan_id: scan.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version }
+      const entry: Entry = { scan_id: scan.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version, accepted_under: acceptedUnder }
       writeAtomic(entryPath, JSON.stringify(entry))
       prune(dir)
       return verdict(scan, sanitized, false)

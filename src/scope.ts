@@ -87,8 +87,10 @@ function askGit(path: string, env: NodeJS.ProcessEnv): boolean | null {
 function tracked(path: string): boolean | null {
   const asSet = askGit(path, process.env)
   if (asSet === true) return true
-  if (!process.env.GIT_DIR && !process.env.GIT_WORK_TREE) return asSet
-  const { GIT_DIR: _dir, GIT_WORK_TREE: _tree, ...plain } = process.env
+  // Variables that point git at another repository or index than plain discovery would find.
+  const overrides = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_CEILING_DIRECTORIES']
+  if (!overrides.some((name) => process.env[name])) return asSet
+  const plain = Object.fromEntries(Object.entries(process.env).filter(([name]) => !overrides.includes(name)))
   const discovered = askGit(path, plain)
   if (discovered === true) return true
   return asSet === null || discovered === null ? null : false
