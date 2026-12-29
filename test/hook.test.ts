@@ -295,6 +295,15 @@ describe('UserPromptSubmit', () => {
     assert.equal(api.count('POST /scans/presign'), 0)
   })
 
+  test('a pasted nameless file holding an image or PDF is scanned', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const prompt = (path: string, type: string) => handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type, file_path: path }] })
+    assert.equal((await prompt(file('scan', '%PDF-1.7 x'), 'document'))?.decision, 'block')
+    const outside = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.shot')
+    writeFileSync(outside, Buffer.from('89504e470d0a1a0a', 'hex'))
+    assert.equal((await prompt(outside, 'file'))?.decision, 'block')
+  })
+
   test('a pasted nameless project file (Makefile) is not uploaded', async () => {
     const makefile = file('Makefile', 'all:\n\techo hi')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: makefile }] })
@@ -401,6 +410,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('cat -e "my report.pdf"; unzip -p "my report.pdf"'), ['my report.pdf'])
   assert.deepEqual(paths('N=$((cat docs/a.pdf) | (wc -l))'), ['docs/a.pdf'])
   assert.deepEqual(paths('cat docs/[^b].pdf'), ['docs/a.pdf'])
+  assert.deepEqual(paths(`uv run python -c "print(open('notes.txt').read())"`), ['notes.txt'])
+  assert.deepEqual(paths('tar -xOf docs/a.pdf guide.md'), ['docs/a.pdf'])
   assert.deepEqual(paths('cat */a.pdf'), ['docs/a.pdf'])
   assert.deepEqual(paths("python3 - <<'EOF'\nfrom pypdf import PdfReader\nprint(PdfReader('docs/a.pdf').pages[0])\nEOF"), ['docs/a.pdf'])
   assert.deepEqual(paths('cat <<EOF\n$(cat docs/b.pdf)\nEOF'), ['docs/b.pdf'])
@@ -455,6 +466,12 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cd "$D"; echo "$(cat "$F")"',
     'curl -OL https://example.com/r.pdf && python3 -c "import fitz; print(fitz.open(\'r.pdf\')[0].get_text())"',
     'curl -sL https://example.com/r.pdf -o /tmp/agntz-x/r.pdf && pdftotext /tmp/agntz-x/*.pdf -',
+    'F=/tmp/a.tar; tar -xOf "$F"',
+    'python3 fetch.py && tar -xOf /tmp/agntz-dl/new.tar',
+    'cd "$D"; echo "$(cat docs/*)"',
+    'curl -sL https://example.com/r.pdf | tee r.pdf >/dev/null; pdftotext r.pdf -',
+    'pandoc https://example.com/r.md -t plain',
+    'cp -r /tmp/agntz-src /tmp/agntz-dst && cat /tmp/agntz-dst/sub/notes.md',
     'cp docs/a.pdf /tmp/agntz-copy/ && cat /tmp/agntz-copy/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)

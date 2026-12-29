@@ -439,7 +439,7 @@ function ensureSignInStarted(client, deadline) {
 }
 
 // src/hooks/claude.ts
-import { readdirSync as readdirSync2, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
+import { closeSync, openSync, readdirSync as readdirSync2, readSync, realpathSync as realpathSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
 import { basename as basename4, extname as extname2, isAbsolute as isAbsolute2, join as join6, parse as parse2, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
 
@@ -1004,7 +1004,7 @@ var VALUE_OPTIONS = {
   python3: ["-m", "-W", "-X"]
 };
 var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--print": true };
-var INTERPRETERS = { python: true, python3: true, node: true, ruby: true, perl: true, deno: true, bun: true };
+var INTERPRETER = /^(python[\d.]*|pypy[\d.]*|node(js)?|ruby|perl|php|deno|bun|Rscript|osascript|lua|tclsh|swift)$/;
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
@@ -1246,14 +1246,18 @@ function readPaths(command, startCwd) {
   const written = /* @__PURE__ */ new Set();
   let fetchedUnknown = false;
   let writersSeen = 0;
-  const operand = (word, strict, literal = false) => {
+  let fetcherSeen = false;
+  const operand = (word, strict, literal = false, missingOk = false) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
     if (isDynamic(word)) {
       if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word.includes("$(\u2026)") ? `${word} (a command substitution)` : word);
       return;
     }
-    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) return;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(word)) {
+      if (strict && IN_SCOPE_EXTENSION.test(word.replace(/[?#].*$/, ""))) unresolved.push(`${word} (a URL the reader fetches itself)`);
+      return;
+    }
     const path = home(word);
     if (path.startsWith("/dev/")) return;
     const absolute = isAbsolute2(path);
@@ -1279,20 +1283,25 @@ function readPaths(command, startCwd) {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists);
     paths.push(...found);
-    const missing = !found.length && inScope && !isGlob(word) && writersSeen > 0 && !candidates.some((candidate) => written.has(candidate));
+    if (inScope && !found.length && candidates.some((candidate) => [...fetched].some((target) => candidate.startsWith(target + sep2)))) {
+      unresolved.push(`${word} (copied earlier in the same command)`);
+      return;
+    }
+    const missing = !missingOk && !found.length && inScope && !isGlob(word) && writersSeen > 0 && !candidates.some((candidate) => written.has(candidate));
     if (missing && (strict || fetchedUnknown)) unresolved.push(`${word} (not there before the command runs)`);
   };
   const recordWrites = (words, index, name) => {
     const at = (word) => isAbsolute2(home(word)) ? [resolve2(home(word))] : cwds.map((cwd) => resolve2(cwd, home(word)));
     const fetcher = FETCHERS[name] === true;
-    if (name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
+    if (fetcher || name && !NON_READERS[name] && name !== "cd" && name !== "pushd") writersSeen++;
+    if (fetcher) fetcherSeen = true;
     for (let i = index + 1; i < words.length; i++) {
       if (words[i] !== ">" || !words[i + 1] || isDynamic(words[i + 1])) continue;
-      for (const target of at(words[i + 1])) (fetcher ? fetched : written).add(target);
+      for (const target of at(words[i + 1])) (fetcher || fetcherSeen ? fetched : written).add(target);
     }
     if (!fetcher) {
       const local = (word) => {
-        if (word && !isDynamic(word)) for (const target of at(word)) written.add(target);
+        if (word && !isDynamic(word)) for (const target of at(word)) (fetcherSeen ? fetched : written).add(target);
       };
       const positional = words.slice(index + 1).filter((word, i, all) => !word.startsWith("-") && all[i - 1] !== ">" && word !== ">");
       if (name === "tee") positional.forEach(local);
@@ -1435,7 +1444,9 @@ function readPaths(command, startCwd) {
         }
       }
       const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || /^-[A-Za-z]*c[A-Za-z]*$/.test(word) || i === 0 && /^[A-Za-z]*c[A-Za-z]*$/.test(word));
-      const strict = READERS[name] === true && !creates && name !== "tar" && name !== "bsdtar";
+      const isTar = name === "tar" || name === "bsdtar";
+      const strict = READERS[name] === true && !creates;
+      let archiveNext = false;
       const valueOptions = VALUE_OPTIONS[name] ?? [];
       const outputs = OUTPUT_OPTIONS[name] ?? [];
       let patternPending = PATTERN_FIRST[name] === true;
@@ -1470,16 +1481,25 @@ function readPaths(command, startCwd) {
             continue;
           }
           if (equals > 0) {
-            if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
+            if (isTar && option === "--file") operand(word.slice(equals + 1), strict);
+            else if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true);
             continue;
           }
-          const takesValue = valueOptions.includes(word) || INTERPRETERS[name] && CODE_OPTIONS[word] || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+          if (isTar && (word === "--file" || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
+            archiveNext = true;
+            continue;
+          }
+          const code = CODE_OPTIONS[word] === true && !PATTERN_FIRST[name];
+          const takesValue = valueOptions.includes(word) || code || outputs.includes(word) || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
           if (takesValue && i + 1 < words.length) {
             const value = words[++i];
             if (outputs.includes(word)) continue;
             if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
-            else if (INTERPRETERS[name] && CODE_OPTIONS[word]) for (const file of namesIn(value)) operand(file, false, true);
-            else if (!isDynamic(value)) operand(value, false, true);
+            else if (code) {
+              if (isDynamic(value) && strict && !INTERPRETER.test(name)) unresolved.push(value);
+              else if (!isDynamic(value)) operand(value, false, true);
+              for (const file of namesIn(value)) operand(file, false, true);
+            } else if (!isDynamic(value)) operand(value, false, true);
           }
           continue;
         }
@@ -1490,6 +1510,11 @@ function readPaths(command, startCwd) {
         }
         if (INPUT_THEN_OUTPUT[name] && inputSeen) {
           operand(word, false);
+          continue;
+        }
+        if (isTar) {
+          operand(word, strict, false, !archiveNext);
+          archiveNext = false;
           continue;
         }
         operand(word, strict);
@@ -1504,7 +1529,8 @@ function readPaths(command, startCwd) {
     if (!cwdKnown) {
       const nested = readPaths(inner, startCwd);
       const refused = nested.unresolved.filter((reason) => !reason.includes("(not there before"));
-      if (refused.length || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
+      const named = nested.paths.some((path) => IN_SCOPE_EXTENSION.test(path));
+      if (refused.length || named || new RegExp(IN_SCOPE_TOKEN.source, "i").test(inner)) unresolved.push("a command substitution after a cd it cannot follow");
       continue;
     }
     for (const cwd of cwds) {
@@ -1608,6 +1634,25 @@ function problem(name, result) {
       return result.reason;
   }
 }
+function sniff(path) {
+  let head;
+  try {
+    const fd = openSync(path, "r");
+    head = Buffer.alloc(16);
+    readSync(fd, head, 0, 16, 0);
+    closeSync(fd);
+  } catch {
+    return null;
+  }
+  const hex = head.toString("hex");
+  if (head.subarray(0, 4).toString("latin1") === "%PDF") return "application/pdf";
+  if (hex.startsWith("89504e47")) return "image/png";
+  if (hex.startsWith("ffd8ff")) return "image/jpeg";
+  if (head.subarray(0, 4).toString("latin1") === "GIF8") return "image/gif";
+  if (head.subarray(0, 4).toString("latin1") === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  if (/^(504b0304|1f8b|425a68|fd377a585a00|377abcaf271c|526172211a07)/.test(hex)) return "application/octet-stream";
+  return null;
+}
 async function attachmentGate(attachment, root2, deadline) {
   const kind = attachment.type ?? "file";
   const label = `the pasted ${kind}`;
@@ -1634,7 +1679,10 @@ async function attachmentGate(attachment, root2, deadline) {
   } catch {
   }
   const inProject = inside2(target, realRoot);
-  if (inProject && !named && !claimed) return { kind: "pass" };
+  const sniffed = sniff(target);
+  if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
+  const dotfile = [target, path].every((name) => extname2(name) === "") && basename4(target).startsWith(".");
+  if (dotfile && !claimed && sniffed && !work) return gate(target, sniffed, CLIENT, deadline, label, basename4(path));
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }
