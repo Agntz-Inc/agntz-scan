@@ -13,7 +13,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 // src/config.ts
 import { homedir } from "node:os";
 import { join } from "node:path";
-var VERSION = "0.2.0";
+var VERSION = "0.2.1";
 var PROD_API = "https://app.agntz.io/api/public/v1";
 var MARKETPLACE = "Agntz-Inc/agntz-scan";
 var SUPPORT = "support@agntz.io";

@@ -1,7 +1,7 @@
 {
   "name": "agntz-scan",
   "displayName": "agntz scan",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Scans files with agntz before Claude reads them: PDFs, images, SVG and archives always, Markdown and text from outside the project. Blocked files are not read; files the scan cleans are read from their sanitized copy.",
   "author": { "name": "agntz", "email": "support@agntz.io", "url": "https://agntz.io" },
   "homepage": "https://github.com/Agntz-Inc/agntz-scan#readme",
