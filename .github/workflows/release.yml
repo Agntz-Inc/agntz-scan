@@ -1,0 +1,67 @@
+name: Release
+
+# Runs when a maintainer pushes a tag `v<version>` on a commit of main (README, "Releasing").
+# It stages the package on npm through trusted publishing (OIDC, no npm token in this repository,
+# provenance attached by npm). Nothing is public until a maintainer approves the staged version
+# with 2FA on npmjs.com. The trusted publisher on npm names this file and the `npm` environment.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    name: Stage on npm
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG points at a commit that is not on main"
+            exit 1
+          fi
+      - name: The tag names the package version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/check-version.mjs "$TAG"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      # `npm stage` needs npm 11.15 or later (trusted publishing 11.5.1); Node 22 ships npm 10.
+      - run: npm install --global npm@11.21.3
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run check:bundle
+      - run: npm test
+      # `prepack` builds dist/ as well; building it here makes the listing below show what is staged.
+      - run: npm run build -- --library
+      - run: npm pack --dry-run
+      - name: Stage the package
+        env:
+          TAG: ${{ github.ref_name }}
+        # A prerelease (v1.2.3-rc.1) goes to the `next` dist-tag so `npm install agntz-scan` keeps
+        # installing the last release.
+        run: |
+          case "$TAG" in
+            *-*) npm stage publish --tag next ;;
+            *) npm stage publish ;;
+          esac
