@@ -539,23 +539,23 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
 
   /**
    * File names written in code: each is scanned if it exists. Every quoted name is kept. A word
-   * found inside a quoted name is its tail (`Report.pdf` in `"Annual Report.pdf"`) and is dropped,
-   * unless the quoted text is a command (`'cat docs/a.pdf'` in `os.system(…)`) and not a file.
+   * found inside a quoted name that is a file is its tail (`Report.pdf` in `"Annual Report.pdf"`)
+   * and is dropped; inside quoted text that is not a file (`'gs -o - docs/a.pdf'` in `os.system`,
+   * or a new file's name) it is kept, since the text may be a command.
    */
   const scanNames = (text: string) => {
-    const spans: { from: number; to: number; tail: boolean }[] = []
+    const spans: { from: number; to: number }[] = []
     for (const match of text.matchAll(IN_SCOPE_STRING)) {
       const name = match[2] as string
       if (isDynamic(name)) continue
       operand(name, false, true)
-      const file = (isAbsolute(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve(cwd, home(name))))
-      const first = commandName(name.split(/\s+/)[0])
-      const command = READERS[first] || NON_READERS[first] || SHELLS[first] || INTERPRETER.test(first) || first in RUNNER_SUBCOMMAND
-      spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length, tail: file || !command })
+      if ((isAbsolute(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve(cwd, home(name))))) {
+        spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length })
+      }
     }
     for (const match of text.matchAll(IN_SCOPE_TOKEN)) {
       const at = match.index ?? 0
-      if (isDynamic(match[0]) || spans.some((span) => span.tail && at >= span.from && at < span.to)) continue
+      if (isDynamic(match[0]) || spans.some((span) => at >= span.from && at < span.to)) continue
       operand(match[0], false, true)
     }
   }
@@ -1004,7 +1004,7 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
   const dataOnly = (at: number) => {
     const owner = [...(commands[at] ?? [])]
     while (owner.length && KEYWORDS[owner[0] as string]) owner.shift()
-    return DATA_COMMANDS[commandName(owner[0])] === true
+    return DATA_COMMANDS[commandName(owner[unwrap(owner, 0)])] === true
   }
   const searched = (at: number) => {
     for (let k = at; ; k++) {
@@ -1027,9 +1027,17 @@ const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]{1,400}${EXTENSIONS}(?![\\
 /** Quoted strings ending in an in-scope extension, spaces allowed (`'Annual Report.pdf'`). */
 const IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]{1,400}${EXTENSIONS})\\1`, 'gi')
 
-/** Commands that treat a heredoc as text, never as code: what they are fed is not searched for names. */
+/**
+ * Commands that treat a heredoc as data, or run it away from this machine's files (a database,
+ * a server, a container, a remote host): what they are fed is not searched for local file names.
+ */
 const DATA_COMMANDS: Record<string, true> = Object.fromEntries(
-  ['cat', 'tee', 'git', 'gh', 'sed', 'awk', 'grep', 'sort', 'head', 'tail', 'tr', 'wc', 'cut', 'jq', 'column', 'fold', 'envsubst', 'mail', 'less', 'more'].map((name) => [name, true]),
+  [
+    'cat', 'tee', 'git', 'gh', 'sed', 'awk', 'grep', 'rg', 'sort', 'uniq', 'head', 'tail', 'tac', 'nl', 'paste', 'rev', 'tr', 'wc', 'cut',
+    'jq', 'yq', 'column', 'fold', 'envsubst', 'mail', 'less', 'more', 'base64', 'xxd', 'diff', 'patch',
+    'psql', 'mysql', 'sqlite3', 'redis-cli', 'mongosh', 'curl', 'http', 'kubectl', 'docker', 'podman', 'ssh',
+    'pbcopy', 'xclip', 'xsel', 'wl-copy',
+  ].map((name) => [name, true]),
 )
 
 /**

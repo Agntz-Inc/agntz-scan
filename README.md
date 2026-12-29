@@ -136,7 +136,10 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 - Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
   becomes a file and is not scanned.
 - Some ordinary commands are refused: a reader given files through a command substitution
-  (`wc -l $(git ls-files)`), or `xargs` running anything that may print a file.
+  (`wc -l $(git ls-files)`), `xargs` running anything that may print a file, or `fish`/`pwsh` code
+  that is a single variable (`pwsh -Command '$PSVersionTable'`).
+- Files named in code or in a heredoc fed to a program the hook does not know as a data tool are
+  scanned even when the code only writes them (`open('out.pdf', 'wb')`, the target of a copy).
 - Windows is not tested yet.
 - Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
   rule written for one file does not stop Claude reading that file's sanitized copy.

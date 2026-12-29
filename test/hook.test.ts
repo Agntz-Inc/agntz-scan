@@ -473,6 +473,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   // else (a commit message, release notes) is not read as file names.
   assert.deepEqual(paths("cat <<'E' | python3 -\nopen('docs/a.pdf')\nE"), ['docs/a.pdf'])
   assert.deepEqual(paths(`git commit -m "$(cat <<'EOF'\nAdd docs/a.pdf\nEOF\n)"; cat > notes.md <<'EOF'\nSee docs/b.pdf\nEOF`), [])
+  assert.deepEqual(paths("LC_ALL=C cat <<'NOTES'\nSee docs/a.pdf\nNOTES"), [])
+  assert.deepEqual(paths("SKIP=ruff git commit -F - <<'EOF'\nExport docs/a.pdf\nEOF\npsql -U app <<'EOF'\nSELECT 'docs/b.pdf';\nEOF"), [])
   // A name inside a quoted shell command in code is still found.
   assert.deepEqual(paths(`python3 -c "import os; os.system('cat docs/a.pdf')"`), ['docs/a.pdf'])
   // pwsh: what follows -Command is more of the command; fish: what follows the code is $argv.
@@ -485,9 +487,10 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   const spaced = mkdtempSync(join(tmpdir(), 'agntz-spaced-'))
   for (const name of ['Annual Report.pdf', 'Report.pdf']) writeFileSync(join(spaced, name), 'x')
   assert.deepEqual(readPaths(`python3 -c "open('Annual Report.pdf')"`, spaced).paths, [join(spaced, 'Annual Report.pdf')])
-  // Also when the quoted file is new; and two quoted names that share a tail are both kept.
-  assert.deepEqual(readPaths(`python3 -c "open('New Report.pdf', 'wb')"`, spaced).paths, [])
+  // Two quoted names that share a tail are both kept.
   assert.deepEqual(readPaths(`python3 -c "open('Report.pdf'); open('Annual Report.pdf')"`, spaced).paths.sort(), [join(spaced, 'Annual Report.pdf'), join(spaced, 'Report.pdf')])
+  // A quoted command run from code keeps the names in it, whatever its first word.
+  assert.deepEqual(paths(`python3 -c "import subprocess; subprocess.run('gs -q -o - docs/a.pdf', shell=True)"`), ['docs/a.pdf'])
   // A heredoc fed to a runner the hook does not know, or through more than one pipe, is searched.
   assert.deepEqual(paths("uv run --with pypdf - <<'EOF'\nopen('docs/a.pdf')\nEOF"), ['docs/a.pdf'])
   assert.deepEqual(paths("cat <<'EOF' | sed 's/^ *//' | python3 -\n  open('docs/b.pdf')\nEOF"), ['docs/b.pdf'])

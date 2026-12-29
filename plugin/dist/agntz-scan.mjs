@@ -1340,14 +1340,13 @@ function readPaths(command, startCwd, startKnown = true) {
       const name = match[2];
       if (isDynamic(name)) continue;
       operand(name, false, true);
-      const file = (isAbsolute2(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve2(cwd, home(name))));
-      const first = commandName(name.split(/\s+/)[0]);
-      const command2 = READERS[first] || NON_READERS[first] || SHELLS[first] || INTERPRETER.test(first) || first in RUNNER_SUBCOMMAND;
-      spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length, tail: file || !command2 });
+      if ((isAbsolute2(home(name)) ? [startCwd] : cwds).some((cwd) => exists(resolve2(cwd, home(name))))) {
+        spans.push({ from: (match.index ?? 0) + 1, to: (match.index ?? 0) + 1 + name.length });
+      }
     }
     for (const match of text.matchAll(IN_SCOPE_TOKEN)) {
       const at = match.index ?? 0;
-      if (isDynamic(match[0]) || spans.some((span) => span.tail && at >= span.from && at < span.to)) continue;
+      if (isDynamic(match[0]) || spans.some((span) => at >= span.from && at < span.to)) continue;
       operand(match[0], false, true);
     }
   };
@@ -1730,7 +1729,7 @@ function readPaths(command, startCwd, startKnown = true) {
   const dataOnly = (at) => {
     const owner = [...commands[at] ?? []];
     while (owner.length && KEYWORDS[owner[0]]) owner.shift();
-    return DATA_COMMANDS[commandName(owner[0])] === true;
+    return DATA_COMMANDS[commandName(owner[unwrap(owner, 0)])] === true;
   };
   const searched = (at) => {
     for (let k = at; ; k++) {
@@ -1749,7 +1748,54 @@ var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
 var IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]{1,400}${EXTENSIONS}(?![\\w.])`, "gi");
 var IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]{1,400}${EXTENSIONS})\\1`, "gi");
 var DATA_COMMANDS = Object.fromEntries(
-  ["cat", "tee", "git", "gh", "sed", "awk", "grep", "sort", "head", "tail", "tr", "wc", "cut", "jq", "column", "fold", "envsubst", "mail", "less", "more"].map((name) => [name, true])
+  [
+    "cat",
+    "tee",
+    "git",
+    "gh",
+    "sed",
+    "awk",
+    "grep",
+    "rg",
+    "sort",
+    "uniq",
+    "head",
+    "tail",
+    "tac",
+    "nl",
+    "paste",
+    "rev",
+    "tr",
+    "wc",
+    "cut",
+    "jq",
+    "yq",
+    "column",
+    "fold",
+    "envsubst",
+    "mail",
+    "less",
+    "more",
+    "base64",
+    "xxd",
+    "diff",
+    "patch",
+    "psql",
+    "mysql",
+    "sqlite3",
+    "redis-cli",
+    "mongosh",
+    "curl",
+    "http",
+    "kubectl",
+    "docker",
+    "podman",
+    "ssh",
+    "pbcopy",
+    "xclip",
+    "xsel",
+    "wl-copy"
+  ].map((name) => [name, true])
 );
 function tarDirectory(current, value, cwdKnown) {
   if (value === void 0 || isDynamic(value)) return null;
