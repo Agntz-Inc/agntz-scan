@@ -156,7 +156,7 @@ async function downloadReleased(token, scanId, deadline) {
 // src/auth.ts
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
+import { linkSync, mkdirSync as mkdirSync2, readFileSync as readFileSync2, renameSync as renameSync2, rmSync, writeFileSync as writeFileSync2 } from "node:fs";
 import { hostname } from "node:os";
 import { join as join3 } from "node:path";
 import { setTimeout as sleep2 } from "node:timers/promises";
@@ -306,17 +306,18 @@ async function exclusive(deadline, body) {
       let holder = "";
       try {
         holder = readFileSync2(lockPath(), "utf8");
-      } catch {
-        continue;
+      } catch (readError) {
+        if (readError instanceof Error && "code" in readError && readError.code === "ENOENT") continue;
+        throw readError;
       }
-      if (!alive(Number(holder.split(":")[0]))) {
+      if (holder && !alive(Number(holder.split(":")[0]))) {
         const aside = `${lockPath()}.${randomUUID()}`;
         try {
           renameSync2(lockPath(), aside);
-          if (readFileSync2(aside, "utf8") !== holder) renameSync2(aside, lockPath());
-          else rmSync(aside, { force: true });
+          if (readFileSync2(aside, "utf8") !== holder) linkSync(aside, lockPath());
         } catch {
         }
+        rmSync(aside, { force: true });
         continue;
       }
       if (Date.now() + 100 > deadline) throw new Error("another agntz-scan process is starting a sign-in");
@@ -495,12 +496,12 @@ function tracked(path) {
     stdio: ["ignore", "ignore", "pipe"],
     encoding: "utf8",
     timeout: 5e3,
-    // English messages whatever the user's locale, and no GIT_DIR from the agent's environment.
-    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C", GIT_DIR: void 0, GIT_WORK_TREE: void 0 }
+    // English messages whatever the user's locale; GIT_DIR and GIT_WORK_TREE, when set, are honoured.
+    env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" }
   });
   if (result.status === 0) return true;
   if (result.status === 1) return false;
-  if (result.status === 128 && /not a git repository \(or any of the parent directories\)/.test(result.stderr ?? "")) return false;
+  if (result.status === 128 && /not a git repository \(or any (of the parent directories|parent up to mount point)/.test(result.stderr ?? "")) return false;
   return null;
 }
 function projectWork(path, projectDir2) {
@@ -670,6 +671,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
   const entryPath = join5(dir, "scans", `${identity}.json`);
   const engine = newestEngine(credential);
   const hit = readJson(entryPath);
+  let gone = false;
   if (hit && hit.sha256 === sha && Date.now() - hit.cached_at < RETENTION_MS) {
     let scan2 = null;
     try {
@@ -677,6 +679,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) throw error;
       if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error);
+      gone = true;
     }
     const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0);
     if (scan2 && scan2.status === "succeeded" && scan2.decision && scan2.sha256 === sha && !stale) {
@@ -691,7 +694,7 @@ async function scanFile(credential, path, contentType, deadline, name = basename
     }
   }
   const base = `agntz-scan-${identity}`;
-  let key = base;
+  let key = gone ? `${base}-${Date.now()}` : base;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const ref = await json("POST", "/scans/presign", {
       token,
@@ -707,14 +710,22 @@ async function scanFile(credential, path, contentType, deadline, name = basename
       }
       const uploaded = ref.status === "awaiting_upload" && Boolean(ref.upload);
       if (uploaded && ref.upload) await upload(ref.upload, data, name, contentType, deadline);
-      const scan2 = await finish(token, ref.id, deadline);
+      let scan2;
+      try {
+        scan2 = await finish(token, ref.id, deadline);
+      } catch (error) {
+        if (error instanceof ApiError && (error.status === 404 || error.status === 410) && attempt < 3) {
+          key = `${base}-${Date.now()}`;
+          continue;
+        }
+        throw error;
+      }
       if (scan2.status !== "succeeded" || !scan2.decision) {
         throw new ScanFailed(scan2.id, scan2.error?.code ?? (scan2.status === "succeeded" ? "no_decision" : scan2.status));
       }
       const version = await engineOf(token, scan2.id, deadline);
       const newest = newestEngine(credential);
-      if (version && newest && compareVersions(version, newest) < 0 && !uploaded) {
-        if (key === `${base}-${newest}`) throw new ScanFailed(scan2.id, "stale_engine");
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && key !== `${base}-${newest}`) {
         key = `${base}-${newest}`;
         continue;
       }
@@ -919,13 +930,11 @@ var READERS = Object.fromEntries(
     "markitdown",
     "pandoc",
     "jq",
-    "python",
-    "python3",
-    "node",
-    "ruby",
-    "perl",
-    "deno",
-    "bun"
+    "diff",
+    "paste",
+    "iconv",
+    "fold",
+    "rev"
   ].map((name) => [name, true])
 );
 var WRAPPERS = Object.fromEntries(
@@ -958,8 +967,27 @@ var CODE_OPTIONS = { "-c": true, "-e": true, "--eval": true, "-p": true, "--prin
 var commandName = (word) => (word ?? "").split("/").pop() ?? "";
 var isGlob = (word) => /[*?[]/.test(word);
 var isDynamic = (word) => /[$`{}]/.test(word);
+function substitution(command, open) {
+  let depth = 1;
+  let quote = null;
+  for (let i = open + 1; i < command.length; i++) {
+    const c = command[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else if (c === "\\" && quote === '"') i++;
+      continue;
+    }
+    if (c === "'" || c === '"') quote = c;
+    else if (c === "\\") i++;
+    else if (c === "(") depth++;
+    else if (c === ")" && --depth === 0) return [command.slice(open + 1, i), i + 1];
+  }
+  return [command.slice(open + 1), command.length];
+}
 function commandWords(command) {
   const commands = [];
+  const substitutions = [];
+  const heredocs = [];
   let words = [];
   let word = "";
   let quote = null;
@@ -976,10 +1004,29 @@ function commandWords(command) {
   };
   for (let i = 0; i < command.length; i++) {
     const c = command[i];
-    if (quote) {
-      if (c === quote) quote = null;
-      else if (c === "\\" && quote === '"' && i + 1 < command.length) word += command[++i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
       else word += c;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '"') quote = null;
+      else if (c === "\\" && i + 1 < command.length) word += command[++i];
+      else if (c === "$" && command[i + 1] === "(") {
+        const [inner, next] = substitution(command, i + 1);
+        substitutions.push(inner);
+        word += "$(\u2026)";
+        i = next - 1;
+      } else if (c === "`") {
+        const close = command.indexOf("`", i + 1);
+        substitutions.push(command.slice(i + 1, close < 0 ? command.length : close));
+        word += "$(\u2026)";
+        i = close < 0 ? command.length : close;
+      } else word += c;
+      continue;
+    }
+    if (c === "#" && !started) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
       continue;
     }
     if (c === "'" || c === '"') {
@@ -990,18 +1037,56 @@ function commandWords(command) {
       started = true;
     } else if (c === " " || c === "	") {
       endWord();
-    } else if ("|;&\n()`".includes(c)) {
+    } else if (c === "\n") {
       endCommand();
+      for (const delimiter of heredocs.splice(0)) {
+        const lines = command.slice(i + 1).split("\n");
+        let consumed = 0;
+        for (const line of lines) {
+          consumed += line.length + 1;
+          if (line.replace(/^\t+/, "") === delimiter) break;
+        }
+        i += consumed;
+      }
+    } else if (c === "$" && command[i + 1] === "(" && command[i + 2] !== "(") {
+      const [inner, next] = substitution(command, i + 1);
+      substitutions.push(inner);
+      word += "$(\u2026)";
+      started = true;
+      i = next - 1;
+    } else if ("|;&()`".includes(c)) {
+      endCommand();
+    } else if (c === "<" && command.startsWith("<<<", i)) {
+      endWord();
+      words.push("<<<");
+      i += 2;
+    } else if (c === "<" && command[i + 1] === "<") {
+      endWord();
+      words.push("<<");
+      i += command[i + 2] === "-" ? 2 : 1;
+      let j = i + 1;
+      while (command[j] === " " || command[j] === "	") j++;
+      let delimiter = "";
+      while (j < command.length && !" 	\n;|&<>".includes(command[j])) {
+        if (command[j] !== "'" && command[j] !== '"' && command[j] !== "\\") delimiter += command[j];
+        j++;
+      }
+      if (delimiter) {
+        heredocs.push(delimiter);
+        words.push(delimiter);
+      }
+      i = j - 1;
     } else if (c === "<" || c === ">") {
       endWord();
       words.push(c);
+      if (command[i + 1] === ">" || command[i + 1] === "&") i++;
     } else {
       word += c;
       started = true;
     }
   }
   endCommand();
-  return commands;
+  return { commands, substitutions };
 }
 function expand(cwd, word) {
   const path = resolve2(cwd, home(word));
@@ -1039,27 +1124,43 @@ function unwrap(words, start2) {
   }
   return index;
 }
+var OUTPUT_OPTIONS = { "-o": true, "--output": true, "--out": true, "-O": true };
+var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-a": true, "-j": true };
 function readPaths(command, startCwd) {
   const paths = [];
   const unresolved = [];
-  const commands = commandWords(command);
+  const { commands, substitutions } = commandWords(command);
+  for (const inner of substitutions) {
+    const nested = readPaths(inner, startCwd);
+    paths.push(...nested.paths);
+    unresolved.push(...nested.unresolved);
+  }
   let cwds = [startCwd];
   let cwdKnown = true;
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
+  const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
   const operand = (word, strict) => {
     const variable = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(word);
     if (variable && loopVars[variable[1]]) return;
     if (isDynamic(word)) {
-      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word);
+      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(word.includes("$(\u2026)") ? `${word} (a command substitution)` : word);
       return;
     }
-    const absolute = isAbsolute2(home(word));
+    const path = home(word);
+    if (path.startsWith("/dev/")) return;
+    const absolute = isAbsolute2(path);
     if (!absolute && !cwdKnown) {
       if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a cd it cannot follow)`);
       return;
     }
-    paths.push(...(absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists));
+    if (isGlob(dirname2(path))) {
+      if (strict || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (a glob in a directory name)`);
+      return;
+    }
+    const found = (absolute ? [startCwd] : cwds).flatMap((cwd) => expand(cwd, word)).filter(exists);
+    paths.push(...found);
+    if (!found.length && strict && !isGlob(word) && IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (not there before the command runs)`);
   };
   for (const original of commands) {
     const words = [...original];
@@ -1088,7 +1189,7 @@ function readPaths(command, startCwd) {
       const before = unresolved.length;
       for (const word of words.slice(list + 1)) if (word !== "do") operand(word, true);
       const assigned = commands.some((other) => other.some((word) => word.startsWith(`${variable}=`)));
-      if (variable && unresolved.length === before && !hasCd && !assigned) loopVars[variable] = true;
+      if (variable && unresolved.length === before && !hasCd && !hasRead && !assigned) loopVars[variable] = true;
       continue;
     }
     if (head === "eval") {
@@ -1096,26 +1197,44 @@ function readPaths(command, startCwd) {
       continue;
     }
     const index = unwrap(words, 0);
-    const name = commandName(words[index]);
-    if (!name || NON_READERS[name]) {
+    const word0 = words[index];
+    if (word0 === void 0) continue;
+    if (isDynamic(word0)) {
+      unresolved.push(`a command named by ${word0}`);
+      continue;
+    }
+    const name = commandName(word0);
+    const toDevice = name === "cp" && words.slice(index + 1).some((word) => word.startsWith("/dev/"));
+    if (NON_READERS[name] && !word0.includes("/") && !toDevice) {
       redirects(words, index, operand);
       continue;
     }
     if (RUNNERS[name] || name === "find" || name === "fd") {
       let at = -1;
-      if (RUNNERS[name]) at = words.findIndex((word, i) => i > index && !word.startsWith("-") && !/^\d+$/.test(word));
-      else {
+      if (RUNNERS[name]) {
+        for (let i = index + 1; i < words.length; i++) {
+          const word = words[i];
+          if (RUNNER_VALUE_OPTIONS[word]) i++;
+          else if (!word.startsWith("-")) {
+            at = i;
+            break;
+          }
+        }
+      } else {
         const exec = words.findIndex((word) => /^(-exec|-execdir|-ok|-okdir|-x|-X|--exec|--exec-batch)$/.test(word));
         at = exec >= 0 ? exec + 1 : -1;
       }
-      if (at >= 0 && at < words.length && !NON_READERS[commandName(words[unwrap(words, at)])]) unresolved.push(`file names fed through ${name}`);
+      const runs = at >= 0 && at < words.length ? words[unwrap(words, at)] : void 0;
+      if (runs !== void 0 && (isDynamic(runs) || !NON_READERS[commandName(runs)] || runs.includes("/"))) unresolved.push(`file names fed through ${name}`);
       continue;
     }
     if (SHELLS[name]) {
-      const flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word));
+      let flag = words.findIndex((word, i) => i > index && /^-[a-z]*c[a-z]*$/.test(word));
+      if (flag >= 0 && words[flag + 1] === "--") flag++;
       const code = flag >= 0 ? words[flag + 1] : void 0;
       if (code !== void 0) {
-        if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
+        if (isDynamic(code)) unresolved.push("sh -c with code built at run time");
+        else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
         else {
           for (const cwd of cwds) {
             const inner = readPaths(code, cwd);
@@ -1126,17 +1245,25 @@ function readPaths(command, startCwd) {
         redirects(words, index, operand, flag + 1);
         continue;
       }
-      if (!words.slice(index + 1).some((word) => !word.startsWith("-") && word !== "<" && word !== ">")) {
-        unresolved.push("commands piped into a shell");
+      const rest = words.slice(index + 1);
+      if (rest.includes("<<") || rest.includes("<<<") || !rest.some((word) => !word.startsWith("-") && word !== "<" && word !== ">")) {
+        unresolved.push("commands fed to a shell");
         continue;
       }
     }
-    const strict = READERS[name] === true;
+    const creates = (name === "tar" || name === "bsdtar") && words.slice(index + 1).some((word, i) => word === "--create" || i === 0 && /^-?[A-Za-z]*c[A-Za-z]*$/.test(word));
+    const strict = READERS[name] === true && !creates;
     const valueOptions = VALUE_OPTIONS[name] ?? [];
     let patternPending = PATTERN_FIRST[name] === true;
+    let options = true;
+    let inputSeen = false;
     for (let i = index + 1; i < words.length; i++) {
       const word = words[i];
       if (word === ">") {
+        i++;
+        continue;
+      }
+      if (word === "<<" || word === "<<<") {
         i++;
         continue;
       }
@@ -1145,17 +1272,29 @@ function readPaths(command, startCwd) {
         if (next) operand(next, true);
         continue;
       }
-      if (word.startsWith("-") && word !== "-") {
-        if (PATTERN_FIRST[name] && PATTERN_OPTION.test(word)) patternPending = false;
+      if (options && word === "--") {
+        options = false;
+        continue;
+      }
+      if (options && word.startsWith("-") && word !== "-") {
         const equals = word.indexOf("=");
-        if (equals > 0) {
-          operand(word.slice(equals + 1), false);
+        const option = equals > 0 ? word.slice(0, equals) : word;
+        if (PATTERN_FIRST[name] && PATTERN_OPTION.test(word)) patternPending = false;
+        const attachedFile = PATTERN_FIRST[name] && /^-f./.test(word) ? word.slice(2) : void 0;
+        if (attachedFile !== void 0) {
+          operand(attachedFile, strict);
           continue;
         }
-        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
+        if (equals > 0) {
+          if (!OUTPUT_OPTIONS[option]) operand(word.slice(equals + 1), false);
+          continue;
+        }
+        const takesValue = valueOptions.includes(word) || CODE_OPTIONS[word] || OUTPUT_OPTIONS[word] || PATTERN_FIRST[name] && /^(-e|-f|--regexp|--expression|--file)$/.test(word);
         if (takesValue && i + 1 < words.length) {
           const value = words[++i];
-          if (!isDynamic(value)) operand(value, false);
+          if (OUTPUT_OPTIONS[word]) continue;
+          if (PATTERN_FIRST[name] && (word === "-f" || word === "--file")) operand(value, strict);
+          else if (!isDynamic(value)) operand(value, false);
         }
         continue;
       }
@@ -1164,11 +1303,17 @@ function readPaths(command, startCwd) {
         if (!isDynamic(word)) operand(word, false);
         continue;
       }
+      if (INPUT_THEN_OUTPUT[name] && inputSeen) {
+        operand(word, false);
+        continue;
+      }
       operand(word, strict);
+      inputSeen = true;
     }
   }
   return { paths: [...new Set(paths)], unresolved };
 }
+var INPUT_THEN_OUTPUT = { pdftotext: true, pdftohtml: true, pdftoppm: true, tesseract: true, pandoc: true };
 function redirects(words, from, operand, skipTo = from) {
   for (let i = Math.max(from, skipTo) + 1; i < words.length; i++) {
     if (words[i] === ">") i++;
@@ -1246,14 +1391,17 @@ async function attachmentGate(attachment, root2, deadline) {
   }
   const found = scope(path, root2);
   if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan ${label}: ${found.problem}.` };
-  if (found) return gate(found.path, found.type, CLIENT, deadline, label);
+  if (found) return gate(found.path, found.type, CLIENT, deadline, label, basename4(path));
   const work = projectWork(path, root2);
   if (work === null) return { kind: "deny", reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` };
   if (work) return { kind: "pass" };
   const media = attachment.media_type;
-  if (media && ACCEPTED[media] && (media.startsWith("image/") || media === "application/pdf")) return gate(path, media, CLIENT, deadline, label);
-  if (extname2(path)) return { kind: "pass" };
-  return gate(path, "application/octet-stream", CLIENT, deadline, label);
+  const document = Boolean(media && ACCEPTED[media] && (media.startsWith("image/") || media === "application/pdf"));
+  if (extname2(path)) {
+    if (document) return { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` };
+    return { kind: "pass" };
+  }
+  return gate(path, document && media ? media : "application/octet-stream", CLIENT, deadline, label, basename4(path));
 }
 async function onPrompt(event, deadline) {
   const cwd = event.cwd || process.cwd();
@@ -1443,8 +1591,9 @@ async function login(args) {
       if (!credential) throw error;
     }
   } else {
-    while (!(credential = fresh()) && Date.now() < value.expires_at) await sleep4(1e3);
-    if (!credential) throw new ApiError(400, "expired_token", "the code expired before it was approved");
+    while (!(credential = fresh()) && Date.now() < value.expires_at && pending()?.device_code === value.device_code) await sleep4(1e3);
+    credential ??= fresh();
+    if (!credential) throw new Error("the sign-in ended without a token (denied, expired or not stored). Run: agntz-scan login");
   }
   console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? "never"}).`);
   return 0;

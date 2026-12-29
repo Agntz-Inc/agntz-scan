@@ -247,6 +247,12 @@ describe('UserPromptSubmit', () => {
     assert.equal((await prompt({ type: 'image', media_type: 'image/png', file_path: file('shot.heic', 'png') }))?.decision, 'block')
   })
 
+  test('a pasted file whose name and type disagree is refused without uploading', async () => {
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/png', file_path: file('notes.py', 'x = 1') }] })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 0)
+  })
+
   test('a pasted source file is not uploaded', async () => {
     const source = file('paste.ts', 'export const key = 1')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: source }] })
@@ -340,8 +346,23 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('if grep -q x docs/a.pdf; then echo y; fi; { cat docs/b.pdf; }'), ['docs/a.pdf', 'docs/b.pdf'])
   assert.deepEqual(paths('bash build.sh < notes.txt'), ['notes.txt'])
   assert.deepEqual(paths("grep -A 3 'x$' notes.txt; awk -v n=1 -F , '{print $n}' notes.txt"), ['notes.txt'])
-  assert.deepEqual(readPaths('cat docs/missing.pdf', dir), { paths: [], unresolved: [] })
-  for (const command of ["echo 'cat docs/a.pdf' | sh", 'eval "cat docs/a.pdf"', 'ls docs | parallel cat', 'cd "$(git rev-parse --show-toplevel)" && cat *.pdf']) {
+  assert.deepEqual(readPaths('cat docs/missing.pdf', dir).unresolved, ['docs/missing.pdf (not there before the command runs)'])
+  assert.deepEqual(paths("# the report's text\npdftotext docs/a.pdf -"), ['docs/a.pdf'])
+  assert.deepEqual(paths("cat > n.md <<'EOF'\nit's done; python3 \"$SCRIPT\"\nfor now\nEOF\ncat docs/b.pdf"), ['docs/b.pdf'])
+  assert.deepEqual(paths('echo "$(cat docs/a.pdf)"; T="`pdftotext docs/b.pdf -`"'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('cp docs/a.pdf /dev/stdout'), ['docs/a.pdf'])
+  assert.deepEqual(readPaths('git ls-files | xargs -I {} echo {}; python3 gen.py --out "$OUT"; node "$PWD/build.js"', dir).unresolved, [])
+  for (const command of [
+    "echo 'cat docs/a.pdf' | sh",
+    'eval "cat docs/a.pdf"',
+    'ls docs | parallel cat',
+    'cd "$(git rev-parse --show-toplevel)" && cat *.pdf',
+    'curl -sL https://example.com/p.pdf -o /tmp/zz-new.pdf && pdftotext /tmp/zz-new.pdf -',
+    "X='cat docs/a.pdf'; $X",
+    "bash -c -- \"$CMD\"",
+    "bash <<< 'cat docs/a.pdf'",
+    'cat */a.pdf',
+  ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }
   assert.deepEqual(readPaths('cd "$(git rev-parse --show-toplevel)" && grep -rn foo src && cat package.json', dir).unresolved, [])

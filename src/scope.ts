@@ -69,14 +69,14 @@ function tracked(path: string): boolean | null {
     stdio: ['ignore', 'ignore', 'pipe'],
     encoding: 'utf8',
     timeout: 5_000,
-    // English messages whatever the user's locale, and no GIT_DIR from the agent's environment.
-    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C', GIT_DIR: undefined, GIT_WORK_TREE: undefined },
+    // English messages whatever the user's locale; GIT_DIR and GIT_WORK_TREE, when set, are honoured.
+    env: { ...process.env, LC_ALL: 'C', LANGUAGE: 'C' },
   })
   if (result.status === 0) return true
   if (result.status === 1) return false
   // Only ordinary discovery finding no repository means nothing tracks it; a repository git
   // cannot open (a broken index or .git) leaves the answer unknown.
-  if (result.status === 128 && /not a git repository \(or any of the parent directories\)/.test(result.stderr ?? '')) return false
+  if (result.status === 128 && /not a git repository \(or any (of the parent directories|parent up to mount point)/.test(result.stderr ?? '')) return false
   return null
 }
 

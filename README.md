@@ -44,10 +44,18 @@ npx agntz-scan init
 Files are scanned when Claude reads them with the Read or Grep tool, when you mention them with `@`
 or paste them into the prompt, and when a shell command names them: every existing file a command
 names is scanned before it runs, unless the command is one that never prints a file (`cp`, `mv`,
-`rm`, `ls`, `mkdir`, `echo` and a few others). A command whose files cannot be told from the command
-line is refused, with a pointer to the Read tool: a variable or brace expansion among a reader's
-operands, file names fed through `xargs`, `find -exec` or `parallel`, commands piped into a shell or
-built by `eval`, and a glob or PDF name after a `cd` into a directory that cannot be worked out.
+`rm`, `ls`, `mkdir`, `echo` and a few others). Commands inside `$(…)`, backticks, `sh -c` and `for`
+loops count; comments and heredoc bodies do not. A command whose files cannot be told from the
+command line is refused, with a pointer to the Read tool:
+
+- a variable, command substitution or brace expansion among the files a reader (`cat`, `pdftotext`,
+  `grep`…) is given;
+- a PDF, image, archive or text name a reader is given that does not exist yet (an earlier part of
+  the command may download or copy it), except a converter's output;
+- file names fed through `xargs`, `parallel`, `find -exec` or `fd -x`;
+- commands piped or fed to a shell, built by `eval` or named by a variable;
+- a glob or in-scope name after a `cd` into a directory that cannot be worked out, or a glob in a
+  directory name.
 
 A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
 and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one
@@ -107,9 +115,10 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
 
 ## Known limits
 
-- The shell check is a best effort beyond the cases above: a program that finds files by itself
-  (a script with the names inside it, `rg pattern ~/Downloads` over a directory) is not seen. The
-  Read tool, `@` mentions and pasted files are.
+- The shell check is a net under the Read hook, not a shell. It does not see files a program finds
+  by itself (a script with the names inside it, `rg pattern ~/Downloads` over a directory, a
+  variable passed to a program that is not a known reader), and it does not model every shell
+  form. The Read tool, `@` mentions and pasted files are always checked.
 - Claude Code checks permission rules against the sanitized copy's path, not the original's: a deny
   rule written for one file does not stop Claude reading that file's sanitized copy.
 - A file replaced on disk between the scan and the read is read as replaced.

@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ApiError, describe, json } from './api.ts'
-import { beginLogin, openBrowser, type Pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
+import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runtime, StoreFailed, waitForApproval } from './auth.ts'
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
@@ -60,8 +60,10 @@ async function login(args: string[]): Promise<number> {
       if (!credential) throw error
     }
   } else {
-    while (!(credential = fresh()) && Date.now() < value.expires_at) await sleep(1_000)
-    if (!credential) throw new ApiError(400, 'expired_token', 'the code expired before it was approved')
+    // Another process polls; this one watches for the token it stores, or for the sign-in to end.
+    while (!(credential = fresh()) && Date.now() < value.expires_at && pending()?.device_code === value.device_code) await sleep(1_000)
+    credential ??= fresh()
+    if (!credential) throw new Error('the sign-in ended without a token (denied, expired or not stored). Run: agntz-scan login')
   }
   console.log(`Connected as ${credential.account_email} ("${credential.token_name}", expires ${credential.expires_at ?? 'never'}).`)
   return 0

@@ -189,6 +189,7 @@ export async function scanFile(credential: Credential, path: string, contentType
   const engine = newestEngine(credential)
 
   const hit = readJson<Entry>(entryPath)
+  let gone = false
   if (hit && hit.sha256 === sha && Date.now() - hit.cached_at < RETENTION_MS) {
     // One small authenticated request: a revoked token or an unreachable API still denies (D-2),
     // and the decision applied is the one the API holds, not the local copy of it.
@@ -197,8 +198,10 @@ export async function scanFile(credential: Credential, path: string, contentType
       scan = await json<Scan>('GET', `/scans/${encodeURIComponent(hit.scan_id)}`, { token, deadline })
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) throw error
-      // A scan deleted or expired since is not an answer: the file is scanned again below.
+      // A scan deleted or expired since is not an answer: the file is scanned again below, under
+      // a fresh key, since its old key may still name the deleted scan.
       if (!(error instanceof ApiError && (error.status === 404 || error.status === 410))) throw new ScanRequestFailed(hit.scan_id, error)
+      gone = true
     }
     // A cached decision stands while the engine that made it is the newest one seen here (D-8).
     const stale = engine !== null && (hit.engine_version === null || compareVersions(hit.engine_version, engine) < 0)
@@ -218,7 +221,7 @@ export async function scanFile(credential: Credential, path: string, contentType
   // made by an older engine than this machine has seen, or one that can no longer finish, is
   // scanned anew under a key that names the newer engine.
   const base = `agntz-scan-${identity}`
-  let key = base
+  let key = gone ? `${base}-${Date.now()}` : base
   for (let attempt = 1; attempt <= 3; attempt++) {
     const ref = await json<Scan>('POST', '/scans/presign', {
       token,
@@ -234,7 +237,17 @@ export async function scanFile(credential: Credential, path: string, contentType
       }
       const uploaded = ref.status === 'awaiting_upload' && Boolean(ref.upload)
       if (uploaded && ref.upload) await upload(ref.upload, data, name, contentType, deadline)
-      const scan = await finish(token, ref.id, deadline)
+      let scan: Scan
+      try {
+        scan = await finish(token, ref.id, deadline)
+      } catch (error) {
+        // The key named a scan deleted since: scan the file anew.
+        if (error instanceof ApiError && (error.status === 404 || error.status === 410) && attempt < 3) {
+          key = `${base}-${Date.now()}`
+          continue
+        }
+        throw error
+      }
       if (scan.status !== 'succeeded' || !scan.decision) {
         throw new ScanFailed(scan.id, scan.error?.code ?? (scan.status === 'succeeded' ? 'no_decision' : scan.status))
       }
@@ -242,8 +255,8 @@ export async function scanFile(credential: Credential, path: string, contentType
       const newest = newestEngine(credential)
       // A replay made by an older engine is scanned again under a key naming the newer one. A scan
       // just uploaded is the server's current answer and is taken as is (one credit, no loop).
-      if (version && newest && compareVersions(version, newest) < 0 && !uploaded) {
-        if (key === `${base}-${newest}`) throw new ScanFailed(scan.id, 'stale_engine')
+      // Once replayed under the newer engine's key, the answer is the server's own (a rollback).
+      if (version && newest && compareVersions(version, newest) < 0 && !uploaded && key !== `${base}-${newest}`) {
         key = `${base}-${newest}`
         continue
       }

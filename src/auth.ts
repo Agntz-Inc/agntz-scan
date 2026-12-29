@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -94,19 +94,21 @@ async function exclusive<T>(deadline: number, body: () => Promise<T> | T): Promi
       let holder = ''
       try {
         holder = readFileSync(lockPath(), 'utf8')
-      } catch {
-        continue // released meanwhile: try again at once
+      } catch (readError) {
+        if (readError instanceof Error && 'code' in readError && readError.code === 'ENOENT') continue // released meanwhile
+        throw readError
       }
-      if (!alive(Number(holder.split(':')[0]))) {
+      // An empty lock is one being written: its owner is alive.
+      if (holder && !alive(Number(holder.split(':')[0]))) {
         const aside = `${lockPath()}.${randomUUID()}`
         try {
           renameSync(lockPath(), aside)
-          // Renamed someone else's fresh lock after all (it changed since it was read): put it back.
-          if (readFileSync(aside, 'utf8') !== holder) renameSync(aside, lockPath())
-          else rmSync(aside, { force: true })
+          // Moved a fresh lock after all: put it back without replacing a newer one.
+          if (readFileSync(aside, 'utf8') !== holder) linkSync(aside, lockPath())
         } catch {
-          // another waiter took it over first
+          // another waiter took it over first, or a newer lock is in place
         }
+        rmSync(aside, { force: true })
         continue
       }
       if (Date.now() + 100 > deadline) throw new Error('another agntz-scan process is starting a sign-in')
