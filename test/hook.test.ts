@@ -317,9 +317,12 @@ describe('UserPromptSubmit', () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const vector = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.vector')
     writeFileSync(vector, '<?xml version="1.0"?>\n<?xml-stylesheet href="a.css"?>\n<!DOCTYPE svg [<!ELEMENT svg ANY>]>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
-    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/svg+xml', file_path: vector }] })
+    // A doctype whose quoted system id holds a bracket.
+    const legacy = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.legacy')
+    writeFileSync(legacy, '<!DOCTYPE svg SYSTEM "assets[legacy.dtd">\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [vector, legacy].map((file_path) => ({ type: 'image', media_type: 'image/svg+xml', file_path })) })
     assert.equal(out?.decision, 'block')
-    assert.equal(api.count('POST /scans/presign'), 1)
+    assert.equal(api.count('POST /scans/presign'), 2)
   })
 
   test('a pasted nameless file opening with many comments is classified at once', async () => {
@@ -459,10 +462,19 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('tar -rf docs/a.pdf notes.txt'), ['docs/a.pdf', 'notes.txt'])
   assert.deepEqual(paths('tar --delete -f docs/a.pdf notes.txt; tar -rf docs/a.pdf --exclude notes.txt src'), ['docs/a.pdf'])
   assert.deepEqual(paths('tar -rf docs/a.pdf -C docs b.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  assert.deepEqual(paths('tar -cf - --directory=docs a.pdf; tar -cf - -Cdocs b.pdf; tar -cf - --exclude=notes.txt src'), ['docs/a.pdf', 'docs/b.pdf'])
+  // The shell expands a glob where it runs; tar reads each name under its -C (none here).
+  assert.deepEqual(paths('tar -cf /tmp/agntz-o.tar -C docs *.pdf'), [])
+  // fish and pwsh code is searched for names, bundled and long code flags included.
+  assert.deepEqual(paths("fish -lc 'cat docs/a.pdf'; pwsh -command 'Get-Content docs/b.pdf'"), ['docs/a.pdf', 'docs/b.pdf'])
   // pandoc's --css is a link it writes, not a file it reads.
   assert.deepEqual(paths('pandoc -s -c docs/*.pdf --css=docs/*.pdf notes.txt'), ['notes.txt'])
-  // A heredoc that is data for a command, not a script, is not searched for file names.
-  assert.deepEqual(paths("cat <<'END'\nnotes.txt\nEND"), [])
+  // A heredoc piped into an interpreter is a script: the names in it are scanned.
+  assert.deepEqual(paths("cat <<'E' | python3 -\nopen('docs/a.pdf')\nE"), ['docs/a.pdf'])
+  // A quoted name in code is taken whole, not also by its tail.
+  const spaced = mkdtempSync(join(tmpdir(), 'agntz-spaced-'))
+  for (const name of ['Annual Report.pdf', 'Report.pdf']) writeFileSync(join(spaced, name), 'x')
+  assert.deepEqual(readPaths(`python3 -c "open('Annual Report.pdf')"`, spaced).paths, [join(spaced, 'Annual Report.pdf')])
   // A file-valued pandoc option is resolved like an operand.
   assert.deepEqual(paths('pandoc notes.txt -s -H docs/*.pdf'), ['notes.txt', 'docs/a.pdf', 'docs/b.pdf'])
   // After the script, -p/-c belong to the script: the glob is the script's input.
@@ -510,7 +522,6 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cp /dev/null /dev/stdout; printf done > status.txt; cat status.txt',
     'cat <<EOF; cd "$DIR"; true\n$(wc -l docs/*.pdf)\nEOF',
     'rsync docs/a.pdf /tmp/agntz-o/ > /dev/stdout; printf done > status.txt; cat status.txt',
-    'cp -R src docs/ && cat docs/a.pdf',
     'fish --version; pwsh -Version',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
@@ -561,6 +572,10 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cp -R --parents deep/trees docs/ && cat docs/a.pdf',
     'cp "$F" /dev/stdout | tee /tmp/agntz-dl/b.pdf; pdftotext /tmp/agntz-dl/b.pdf -',
     'tar -cf /tmp/agntz-o.tar -C "$D" docs/*.pdf',
+    "echo 'cat docs/a.pdf' | fish",
+    "printf 'Get-Content docs/a.pdf' | pwsh -",
+    'pwsh -EncodedCommand ZwBjACAAYQAuAHAAZABmAA==',
+    'cp -r "$SRC" docs && cat docs/a.pdf',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }

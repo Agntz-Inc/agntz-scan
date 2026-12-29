@@ -100,6 +100,16 @@ const KEYWORDS: Record<string, true> = Object.fromEntries(
 
 const SHELLS: Record<string, true> = { sh: true, bash: true, zsh: true, dash: true, ksh: true }
 
+/**
+ * Shells whose code is not sh: it is searched for the file names written in it, not parsed. Read
+ * from stdin, or encoded, it is refused like any shell fed its commands.
+ */
+const FOREIGN_SHELLS: Record<string, true> = { fish: true, pwsh: true, powershell: true }
+const FISH_CODE = /^(-[a-z]*c[a-z]*|--command)$/
+const PWSH_CODE = /^-c(o(m(m(a(n(d)?)?)?)?)?)?$/i
+const PWSH_ENCODED = /^-(e|ec|en(c(o(d(e(d(c(o(m(m(a(n(d)?)?)?)?)?)?)?)?)?)?)?)?)$/i
+const SHELL_INFO = /^(--version|-v|-version|--help|-h|-\?|-help)$/i
+
 /** Commands that build other commands from their input; refused when what they run may read. */
 const RUNNERS: Record<string, true> = { xargs: true, parallel: true }
 
@@ -120,7 +130,7 @@ const VALUE_OPTIONS: Record<string, string[]> = {
   sort: ['-k', '-t', '-o'],
   // `-c`/`--css` is a link written into the output, not a file pandoc reads.
   pandoc: ['-f', '--from', '-r', '--read', '-t', '--to', '-w', '--write', '--resource-path', '-M', '--metadata', '-V', '--variable', '--data-dir', '-c', '--css'],
-  tar: ['--exclude', '-b', '--blocking-factor', '--format', '-H', '--transform', '--strip-components', '--owner', '--group', '--mode', '--mtime'],
+  tar: ['--exclude', '-b', '--blocking-factor', '--format', '--transform', '--strip-components', '--owner', '--group', '--mode', '--mtime'],
   bsdtar: ['--exclude', '-b', '--format', '--strip-components', '--include', '-s'],
   pdftotext: ['-f', '-l', '-r', '-x', '-y', '-W', '-H', '-enc', '-opw', '-upw'],
   pdftoppm: ['-f', '-l', '-r', '-scale-to'],
@@ -156,7 +166,7 @@ const NOT_CODE: Record<string, true> = { git: true, docker: true, podman: true, 
  * Interpreters: their `-c`/`-e` value is code, which may name files in strings. For any other
  * command these are flags (`cat -e`, `xxd -p`, `unzip -p`), and the next word is an operand.
  */
-const INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift|pwsh|powershell|fish)$/
+const INTERPRETER = /^(python[\d.]*|pypy[\d.]*|ipython[\d.]*|node(js)?|tsx|ts-node|ruby|perl|php|deno|bun|Rscript|R|julia|osascript|lua|tclsh|swift)$/
 
 /** Runners that start the program named after them (and their subcommand): `uv run python -c …`. */
 const RUNNER_SUBCOMMAND: Record<string, string | null> = {
@@ -520,7 +530,6 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
   const copiedTrees = new Set<string>()
   let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
   let writersSeen = 0 // earlier commands that may create files
-  const named = new Set<string>() // paths an earlier command names: it may have removed or changed them
   let streamerSeen = false // an earlier curl or wget: a later local output may hold what it fetched
 
   /** `strict`: the word is a reader's input. `literal`: an option value, not expanded as a glob. */
@@ -581,7 +590,7 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     if (fetcher || (name && !NON_READERS[name] && name !== 'cd' && name !== 'pushd')) writersSeen++
     // scp or rsync can stream remote bytes too, when an operand (not a redirection) is stdout; so
     // can cp, when what it copies is not known (`cp "$F" /dev/stdout`).
-    const operands = words.slice(index + 1).filter((word, i, all) => word !== '>' && all[i - 1] !== '>')
+    const operands = words.slice(index + 1).filter((word, i, all) => word !== '>' && word !== '<' && all[i - 1] !== '>' && all[i - 1] !== '<')
     const toStdout = operands.some((word) => STDOUT.test(word))
     if (STREAMERS[name] || (toStdout && (name === 'scp' || name === 'rsync' || (name === 'cp' && operands.some(isDynamic))))) streamerSeen = true
     for (let i = index + 1; i < words.length; i++) {
@@ -642,18 +651,13 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     const sources = plain.slice(0, -1)
     const recursive = words.slice(index + 1).some((word) => /^-[A-Za-z]*[rRa][A-Za-z]*$/.test(word) || word === '--recursive' || word === '--archive')
     // A copy that brings names the command line does not give (a tree, a glob, a directory's
-    // contents) may create or overwrite anything under where it lands. Into a directory that exists
-    // and that no earlier command names, a source lands as `destination/name`; otherwise (a glob,
-    // `src/`, `--parents`, `-T`, a destination removed or made earlier) the whole destination counts.
-    const tree = recursive || sources.some((source) => isGlob(source) || /\/\.?$/.test(source) || at(source).some(isDirectory))
-    const layoutKnown = !words.some((word) => /^(-T|--parents|--no-target-directory|--relative|-[A-Za-z]*R[A-Za-z]*)$/.test(word) && (word !== '-R' || name !== 'cp'))
+    // contents, an unknown source) may create or overwrite anything under its destination: where
+    // exactly it lands (`--parents`, `-T`, a destination removed earlier) is not modelled.
+    const tree = recursive || sources.some((source) => isGlob(source) || isDynamic(source) || /\/\.?$/.test(source) || at(source).some(isDirectory))
     for (const target of at(destination)) {
       fetched.add(target)
-      const settled = layoutKnown && isDirectory(target) && !named.has(target)
-      for (const source of sources) {
-        fetched.add(join(target, basename(source)))
-        if (tree) copiedTrees.add(settled && !isGlob(source) && !/\/\.?$/.test(source) ? join(target, basename(source)) : target)
-      }
+      for (const source of sources) fetched.add(join(target, basename(source)))
+      if (tree) copiedTrees.add(target)
     }
   }
 
@@ -762,6 +766,28 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
         continue
       }
     }
+    if (FOREIGN_SHELLS[name]) {
+      const rest = words.slice(index + 1)
+      const flag = rest.findIndex((word) => (name === 'fish' ? FISH_CODE : PWSH_CODE).test(word))
+      const code = flag >= 0 ? rest[flag + 1] : undefined
+      if (name !== 'fish' && rest.some((word) => PWSH_ENCODED.test(word))) {
+        unresolved.push('an encoded PowerShell command')
+        continue
+      }
+      if (code !== undefined && code !== '-') {
+        if (WHOLE_EXPANSION.test(code)) unresolved.push(`${name} -c with code built at run time`)
+        else for (const file of namesIn(code)) operand(file, false, true)
+        redirects(words, index, operand, index + flag + 2)
+        continue
+      }
+      // No code given, or `-` / a pipe / a heredoc: it reads its commands from stdin.
+      const info = rest.length > 0 && rest.every((word) => SHELL_INFO.test(word))
+      const script = rest.some((word) => !word.startsWith('-') && word !== '<' && word !== '>' && word !== '<<' && word !== '<<<')
+      if (!info && (flag >= 0 || rest.includes('<<') || rest.includes('<<<') || rest.includes('-') || !script)) {
+        unresolved.push('commands fed to a shell')
+        continue
+      }
+    }
 
     // `tar c…` writes the archive it names; it reads the other operands, which are still scanned.
     const creates =
@@ -819,18 +845,21 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
           continue
         }
         if (equals > 0) {
-          if (isTar && option === '--file') operand(word.slice(equals + 1), strict)
-          else if (fileOptions.includes(option)) operand(word.slice(equals + 1), false)
-          else if (!outputs.includes(option)) operand(word.slice(equals + 1), false, true)
+          const value = word.slice(equals + 1)
+          if (isTar && option === '--file') operand(value, strict)
+          else if (isTar && option === '--directory') tarDir = tarDirectory(tarDir, value)
+          else if (fileOptions.includes(option)) operand(value, false)
+          else if (isTar && valueOptions.includes(option)) {
+            // A pattern or a format, never read.
+          } else if (!outputs.includes(option)) operand(value, false, true)
           continue
         }
         if (fileOptions.includes(word)) {
           if (i + 1 < words.length) operand(words[++i] as string, false)
           continue
         }
-        if (isTar && (word === '-C' || word === '--directory')) {
-          const dir = words[++i]
-          tarDir = dir === undefined || isDynamic(dir) || !cwdKnown ? null : dir
+        if (isTar && (word === '-C' || word === '--directory' || /^-C./.test(word))) {
+          tarDir = tarDirectory(tarDir, word.length > 2 && word.startsWith('-C') ? word.slice(2) : words[++i])
           continue
         }
         if (isTar && (word === '--file' || /^-[A-Za-z]*f[A-Za-z]*$/.test(word))) {
@@ -892,6 +921,11 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
           const local = home(word)
           if (tarDir === null && !isAbsolute(local)) {
             if (isGlob(word) || IN_SCOPE_EXTENSION.test(word)) unresolved.push(`${word} (after a tar -C it cannot follow)`)
+          } else if (tarDir && !isAbsolute(local) && isGlob(word) && !isDynamic(word)) {
+            // The shell expands the glob where it runs; tar then reads each name under its -C.
+            const lists = cwds.map((cwd) => ({ cwd, list: expand(cwd, word) }))
+            if (lists.some(({ list }) => list === null)) unresolved.push(`${word} (matches too many files)`)
+            for (const { cwd, list } of lists) for (const match of (list ?? []).filter(exists)) operand(join(tarDir, relative(cwd, match)), false)
           } else operand(tarDir && !isAbsolute(local) ? join(tarDir, word) : word, false)
         }
         archiveNext = false
@@ -903,10 +937,6 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     }
     } finally {
       recordWrites(words, writer, commandName(words[writer]))
-      for (const word of words) {
-        if (word.startsWith('-') || isDynamic(word)) continue
-        for (const cwd of isAbsolute(home(word)) ? [startCwd] : cwds) named.add(resolve(cwd, home(word)))
-      }
     }
   }
   // Substitutions and heredoc bodies, with the directories the command may be in where they run.
@@ -930,16 +960,10 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       unresolved.push(...nested.unresolved)
     }
   }
-  // A heredoc that is a script (`python3 - <<EOF`, `bash <<EOF`) names its files in strings: scan the
-  // ones that exist. Data for any other command (`cat <<EOF`) is not read as file names. Checked
-  // with the directory state of the command that owns the heredoc (the last use of these).
-  const script = (at: number) => {
-    const owner = [...(commands[at] ?? [])]
-    while (owner.length && KEYWORDS[owner[0] as string]) owner.shift()
-    const start = unwrap(owner, 0)
-    return interpreterAt(owner, start) >= 0 || SHELLS[commandName(owner[start])] === true
-  }
-  for (const body of bodies.filter((body) => script(body.at))) {
+  // A heredoc may be a script (`python3 - <<EOF`, `cat <<EOF | python3 -`, `cat > x.py <<EOF`) that
+  // names its files in strings: scan the ones that exist. Checked with the directory state of the
+  // command that owns the heredoc (the last use of these).
+  for (const body of bodies) {
     cwds = cwdsAt[body.at] ?? cwds
     cwdKnown = knownAt[body.at] ?? cwdKnown
     for (const name of namesIn(body.text)) operand(name, false, true)
@@ -953,11 +977,25 @@ const IN_SCOPE_TOKEN = new RegExp(`[^\\s'"\`;|&<>()=,]+${EXTENSIONS}(?![\\w.])`,
 /** Quoted strings ending in an in-scope extension, spaces allowed (`'Annual Report.pdf'`). */
 const IN_SCOPE_STRING = new RegExp(`(['"])([^'"\\n]+${EXTENSIONS})\\1`, 'gi')
 
-/** In-scope file names written in code or a script (literal ones only: a built name is not known). */
+/**
+ * In-scope file names written in code or a script (literal ones only: a built name is not known).
+ * A quoted name is taken whole; the rest of the text is then searched for unquoted ones, so the
+ * tail of `"Annual Report.pdf"` is not also taken for `Report.pdf`.
+ */
 function namesIn(text: string): string[] {
   const names = [...text.matchAll(IN_SCOPE_STRING)].map((match) => match[2] as string)
-  names.push(...[...text.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]))
+  const rest = text.replace(IN_SCOPE_STRING, ' ')
+  names.push(...[...rest.matchAll(IN_SCOPE_TOKEN)].map((match) => match[0]))
   return [...new Set(names)].filter((name) => !isDynamic(name))
+}
+
+/** tar's directory after a `-C value`: relative values chain, an unknown one stays unknown (null). */
+function tarDirectory(current: string | null | undefined, value: string | undefined): string | null {
+  if (value === undefined || isDynamic(value)) return null
+  const dir = home(value)
+  if (isAbsolute(dir)) return dir
+  if (current === null) return null
+  return current ? join(current, value) : value
 }
 
 /** The `$(…)` and backtick commands inside an unquoted heredoc body, which the shell runs. */
@@ -1086,6 +1124,29 @@ function sniff(path: string): string | null {
 }
 
 /**
+ * The index after a doctype's closing `>`, scanning from `from`: quoted literals and comments are
+ * skipped, and a `>` inside the internal subset (`[ … ]`) does not end it. -1 when it does not end.
+ */
+function doctypeEnd(text: string, from: number): number {
+  let subset = false
+  for (let i = from; i < text.length; i++) {
+    const c = text[i]
+    if (c === '"' || c === "'") {
+      const close = text.indexOf(c, i + 1)
+      if (close < 0) return -1
+      i = close
+    } else if (text.startsWith('<!--', i)) {
+      const close = text.indexOf('-->', i + 4)
+      if (close < 0) return -1
+      i = close + 2
+    } else if (c === '[') subset = true
+    else if (c === ']') subset = false
+    else if (c === '>' && !subset) return i + 1
+  }
+  return -1
+}
+
+/**
  * Whether the text opens with an `<svg>` root, after processing instructions (`<?xml …?>`),
  * comments and a doctype. One linear pass: each prolog item is skipped by searching for its end.
  */
@@ -1096,18 +1157,13 @@ function svgRoot(text: string): boolean {
     const ends: [string, string][] = [['<?', '?>'], ['<!--', '-->'], ['<!DOCTYPE', '>']]
     const item = ends.find(([open]) => text.startsWith(open, at) || (open === '<!DOCTYPE' && text.slice(at, at + 9).toUpperCase() === open))
     if (!item) return /^<svg[\s>]/i.test(text.slice(at, at + 5))
-    let from = at + item[0].length
     if (item[0] === '<!DOCTYPE') {
-      // An internal subset (`<!DOCTYPE svg [ … ]>`) holds `>` of its own: skip past its `]` first.
-      const close = text.indexOf('>', from)
-      const open = text.indexOf('[', from)
-      if (open >= 0 && (close < 0 || open < close)) {
-        const subset = text.indexOf(']', open)
-        if (subset < 0) return false
-        from = subset
-      }
+      const end = doctypeEnd(text, at + item[0].length)
+      if (end < 0) return false
+      at = end
+      continue
     }
-    const end = text.indexOf(item[1], from)
+    const end = text.indexOf(item[1], at + item[0].length)
     if (end < 0) return false
     at = end + item[1].length
   }

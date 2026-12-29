@@ -128,9 +128,11 @@ agntz-scan mcp              MCP server on stdio: scan_file, get_scan
   functions are read once, in order: a substitution in a loop body is checked with the directory
   the loop starts in, even when a later `cd` in the body changes it. Code given to `fish -c`,
   `pwsh -c` or `npm exec -c` is searched for the file names written in it, not parsed as a shell
-  (a glob or a `cd` inside it is not followed). The words of a command are read without their
-  quotes, so a quoted glob given to a program (`node x.js '*.txt'`) is expanded as if the shell
-  had. The Read tool, `@` mentions and pasted files are always checked.
+  (a glob or a `cd` inside it is not followed). After a copy of a tree, a glob or a directory,
+  reading anything under its destination in the same command is refused, also files the copy
+  does not touch. The words of a command are read without their quotes, so a quoted glob given
+  to a program (`node x.js '*.txt'`) is expanded as if the shell had. The Read tool, `@` mentions
+  and pasted files are always checked.
 - Content piped from the network straight into a reader (`curl -sL URL | pdftotext - -`) never
   becomes a file and is not scanned.
 - Some ordinary commands are refused: a reader given files through a command substitution
