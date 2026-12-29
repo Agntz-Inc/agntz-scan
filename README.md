@@ -109,8 +109,9 @@ plugin is listed by relative path and needs no packages installed. See Claude Co
 
 ## For your own agent
 
-> Not yet published on npm: until it is, install from a tarball built with `npm pack` in this
-> repository.
+```sh
+npm install agntz-scan
+```
 
 An agent you build reads files from outside: uploads, attachments, downloads. Pass each one through
 `scanned()` before the model sees it, and give the model what it returns:
