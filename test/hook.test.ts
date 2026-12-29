@@ -313,6 +313,15 @@ describe('UserPromptSubmit', () => {
     assert.equal(api.count('POST /scans/presign'), 1)
   })
 
+  test('a pasted dot-named SVG declared as one is scanned', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const vector = join(mkdtempSync(join(tmpdir(), 'agntz-paste-')), '.vector')
+    writeFileSync(vector, '<?xml version="1.0"?>\n<!-- drawn -->\n<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'image', media_type: 'image/svg+xml', file_path: vector }] })
+    assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 1)
+  })
+
   test('a pasted nameless project file (Makefile) is not uploaded', async () => {
     const prompt = (path: string) => handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt: 'look', attachments: [{ type: 'document', file_path: path }] })
     assert.equal(await prompt(file('Makefile', 'all:\n\techo hi')), null)
@@ -431,6 +440,14 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
   assert.deepEqual(paths('echo $((1<<2))\ncat docs/b.pdf'), ['docs/b.pdf'])
   // `-c`/`-e`/`-p` are flags outside interpreters: a glob after them is expanded and scanned.
   assert.deepEqual(paths('cat -e docs/*.pdf; xxd -p docs/*.pdf; od -c docs/*.pdf'), ['docs/a.pdf', 'docs/b.pdf'])
+  // File names written in code are scanned for any -c/-e, not only for known interpreters.
+  assert.deepEqual(paths(`npx tsx -e "require('fs').readFileSync('docs/a.pdf')"; fish -c "cat docs/b.pdf"`), ['docs/a.pdf', 'docs/b.pdf'])
+  // A search pattern that mentions an interpreter does not make the next pattern code.
+  assert.deepEqual(paths('grep -e python -e "see notes.txt" docs/a.pdf'), ['docs/a.pdf'])
+  // Tar member names select inside the archive: a local file of that name is not read.
+  assert.deepEqual(paths('tar -tf - notes.txt'), [])
+  // After a cd it cannot follow, an absolute glob in a substitution is still scanned.
+  assert.deepEqual(paths(`cd "$D" && T="$(pdftotext ${dir}/docs/a* -)"`), ['docs/a.pdf'])
   for (const ordinary of [
     'npm test > /tmp/agntz-out.txt 2>&1; tail -50 /tmp/agntz-out.txt',
     '"$VENV/bin/python" script.py',
@@ -458,6 +475,13 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'cp input.json settings.bak && printf done > status.txt && cat status.txt',
     'MEMBER=notes.txt; tar -cf - notes.txt | tar -tf - "$MEMBER"',
     'for url in https://example.test/guide.pdf; do echo "$url"; done',
+    'cp notes.txt docs/ && cat docs/a.pdf',
+    'pandoc -s -c https://cdn.example.com/style.css notes.txt -o /tmp/agntz-out.html',
+    "jq -n '$url' --arg url https://example.test",
+    'printf "%s\\n" "$(wc -l docs/*.pdf)"; cd "$BUILD_DIR"',
+    "cd \"$BUILD_DIR\" && count=$(grep -c '[a-z]' src/a.ts) && echo \"$count\"",
+    'MEMBER=README; tar -cf - notes.txt | tar -tf - "$MEMBER.md"',
+    'cd "$(git rev-parse --show-toplevel)" && NAME=$(echo "$X" | tr "[:upper:]" "[:lower:]")',
   ]) {
     assert.deepEqual(readPaths(ordinary, dir).unresolved, [], ordinary)
   }
@@ -499,7 +523,8 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
     'python3 fetch.py && tar -x -p -f /tmp/agntz-dl/new.tar',
     'for u in https://example.com/r.pdf; do pandoc "$u" -t plain; done',
     'pandoc "https://example.com/download?id=5" -t plain',
-    'cp -r /tmp/agntz-src docs && cat docs/a.pdf',
+    'cp -r /tmp/agntz-src/. docs && cat docs/a.pdf',
+    'scp host:/r.pdf /dev/stdout | tee /tmp/agntz-dl/r2.pdf; pdftotext /tmp/agntz-dl/r2.pdf -',
   ]) {
     assert.notDeepEqual(readPaths(command, dir).unresolved, [], command)
   }
