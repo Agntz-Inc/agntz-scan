@@ -14,7 +14,11 @@ const found = {
 }
 
 const tag = process.argv[2]
-if (tag !== undefined && !/^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(tag)) {
+// SemVer 2.0.0 without build metadata: no leading zeros, no empty prerelease identifiers.
+const number = '(?:0|[1-9]\\d*)'
+const identifier = `(?:${number}|\\d*[A-Za-z-][0-9A-Za-z-]*)`
+const releaseTag = new RegExp(`^v${number}\\.${number}\\.${number}(?:-${identifier}(?:\\.${identifier})*)?$`)
+if (tag !== undefined && !releaseTag.test(tag)) {
   console.error(`${tag} is not a release tag: expected v<major>.<minor>.<patch>[-<prerelease>]`)
   process.exit(1)
 }
