@@ -68,6 +68,22 @@ and Claude Code its own. What differs from Claude Code:
 - Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
   with the refusal instead.
 
+### Cursor and Grok Build, through the Claude Code plugin
+
+Cursor's desktop app and Grok Build's terminal agent (`grok`) load the Claude Code plugins enabled
+in `~/.claude/settings.json` and run their hooks. With the plugin installed in Claude Code, reads,
+searches and shell commands in those agents are scanned too, with their own tool names. What
+differs from Claude Code:
+
+- Cursor cannot ask you to confirm a read, so a file flagged for review is refused there; `grok`
+  asks.
+- Cursor does not apply the plugin's `onFailure` setting: a hook it times out lets the call
+  through. Under Cursor the hook answers within its own deadline (at most 120 s, against the
+  plugin's 180 s) and starts no new check after it, so a slow or unreachable API is refused; only a
+  hook process that freezes is not. A crash still refuses.
+- `grok` puts an `@` file into the prompt without reading it, so a mentioned file of a type we scan
+  that cannot be found stops the prompt.
+
 ## What is scanned, and what is never sent
 
 | File | Scanned |
@@ -299,7 +315,8 @@ scanned and nothing is cached.
   1.0.129 is not supported: `doctor` says so and `init` skips it.
 - Under Copilot, give the MCP tool `scan_file` an absolute path: its server may start in the plugin's
   directory, where a relative path does not point into the project.
-- Codex, Cursor and other coding agents are not supported yet.
+- Codex and other coding agents are not supported yet. Cursor and `grok` are scanned only through
+  the Claude Code plugin, when it is installed in Claude Code on the same machine.
 
 ## Development
 

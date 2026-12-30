@@ -413,6 +413,77 @@ describe('Bash', () => {
   })
 })
 
+// Recorded shapes (2026-12-30): Cursor 3.36.19 and grok 2.0.31 running the Claude plugin's hooks.
+describe('the Claude plugin run by Cursor and grok', () => {
+  const cursor = (tool_name: string, tool_input: Record<string, unknown>): HookEvent => ({
+    hook_event_name: 'preToolUse',
+    cursor_version: '3.36.19',
+    workspace_roots: [project],
+    tool_name,
+    tool_input,
+  })
+  const grok = (tool_name: string, tool_input: Record<string, unknown>): HookEvent => ({
+    hook_event_name: 'PreToolUse',
+    hookEventName: 'pre_tool_use',
+    cwd: project,
+    tool_name,
+    tool_input,
+  })
+  let saved: string | undefined
+  before(() => {
+    saved = process.env.CLAUDE_PROJECT_DIR
+  })
+  beforeEach(() => {
+    delete process.env.CLAUDE_PROJECT_DIR
+  })
+  after(() => {
+    if (saved !== undefined) process.env.CLAUDE_PROJECT_DIR = saved
+  })
+
+  test("grok's read_file of a blocked file is denied, and of a cleaned one reads the copy", async () => {
+    api.scripts[sha('bad')] = { outcome: 'block', reasons: ['finding:x'] }
+    api.scripts[sha('dirty')] = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+    assert.equal(decision(await handle(grok('read_file', { target_file: file('bad.pdf', 'bad') }))).permissionDecision, 'deny')
+    const out = decision(await handle(grok('read_file', { target_file: file('dirty.pdf', 'dirty'), offset: 1 }))) as { updatedInput?: Record<string, unknown> }
+    assert.equal(readFileSync(String(out.updatedInput?.target_file), 'utf8'), 'CLEAN COPY')
+    assert.equal(out.updatedInput?.offset, 1)
+  })
+
+  test("grok's grep and shell calls are gated", async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const path = file('docs/brief.pdf')
+    assert.equal(decision(await handle(grok('grep', { pattern: 'x', path }))).permissionDecision, 'deny')
+    assert.equal(decision(await handle(grok('run_terminal_command', { command: 'strings docs/brief.pdf' }))).permissionDecision, 'deny')
+  })
+
+  test("Cursor's Shell with an empty cwd resolves names in the project, and its single-file Grep is gated", async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    const path = file('docs/brief.pdf')
+    assert.equal(decision(await handle(cursor('Shell', { command: 'cat docs/brief.pdf', cwd: '' }))).permissionDecision, 'deny')
+    assert.equal(decision(await handle(cursor('Grep', { pattern: 'x', file_path: path }))).permissionDecision, 'deny')
+  })
+
+  test('Cursor, which does not ask on a read, refuses a file to review; grok asks', async () => {
+    api.scripts.default = { outcome: 'review', reasons: ['finding:pii.email'] }
+    const path = file('a.pdf')
+    assert.equal(decision(await handle(cursor('Read', { file_path: path }))).permissionDecision, 'deny')
+    assert.equal(decision(await handle(grok('read_file', { target_file: path }))).permissionDecision, 'ask')
+  })
+
+  test('a selected tool or a call the hook cannot make out is refused outside Claude Code', async () => {
+    assert.equal(decision(await handle(grok('read_notebook', { path: 'x' }))).permissionDecision, 'deny')
+    assert.equal(decision(await handle(cursor('Read', {}))).permissionDecision, 'deny')
+    assert.equal(await handle({ hook_event_name: 'PreToolUse', tool_name: 'Task', cwd: project, tool_input: {} }), null)
+  })
+
+  test('grok inlines @ files, so a mention it cannot check stops the prompt there only', async () => {
+    const prompt = 'summarise @docs/missing.pdf'
+    const out = await handle({ hook_event_name: 'UserPromptSubmit', hookEventName: 'user_prompt_submit', cwd: project, prompt })
+    assert.equal(out?.decision, 'block')
+    assert.equal(await handle({ hook_event_name: 'UserPromptSubmit', cwd: project, prompt }), null)
+  })
+})
+
 test('a hook that crashes exits 2, which Claude Code treats as a block', () => {
   const result = spawnSync(process.execPath, ['plugin/dist/agntz-scan.mjs', 'hook', 'claude'], { input: 'not json', encoding: 'utf8' })
   assert.equal(result.status, 2)

@@ -1,12 +1,18 @@
 // What a coding agent should do with a read, a search, a shell command or an `@` mention, whatever
 // the agent. Each adapter (claude.ts, copilot.ts) turns a verdict into its agent's hook output.
 import { extname, isAbsolute, relative, resolve } from 'node:path'
+import { describe } from '../api.ts'
+import { ensureSignInStarted } from '../auth.ts'
+import { load } from '../credentials.ts'
 import { type Gate, gateFile } from '../gate.ts'
 import { IN_SCOPE_EXTENSION, scope, typeForExtension } from '../scope.ts'
 import { exists, home, readPaths } from '../shell.ts'
 
-/** The agent an adapter serves: its name for sign-in and messages, and the name of its read tool. */
-export type Host = { client: string; agent: string; readTool: string }
+/**
+ * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, and
+ * how its user signs in (default: the CLI).
+ */
+export type Host = { client: string; agent: string; readTool: string; login?: string }
 
 /**
  * `readFrom`: read this path instead (the sanitized copy). `allow` with no `readFrom` never occurs:
@@ -151,6 +157,25 @@ export function unparsedVerdict(host: Host, code: string, cwd: string, root: str
   return {
     decision: 'deny',
     reason: `agntz cannot check files named in this code (${[...refused].join(', ')}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? 'them' : 'it'} with the ${host.readTool} tool, which scans first.`,
+  }
+}
+
+/**
+ * What a session should tell the user when it starts: the token expires within a week, or this
+ * machine is not signed in (a sign-in is started and its code given). Null when all is well.
+ */
+export async function sessionNotice(host: Host, deadline: number): Promise<string | null> {
+  const credential = load()
+  const now = Date.now()
+  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
+    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
+    return left < 7 * 24 * 3600 * 1000 ? `agntz-scan: this machine's token expires ${credential.expires_at}. Run: ${host.login ?? 'npx agntz-scan login'}` : null
+  }
+  try {
+    const pending = await ensureSignInStarted(host.client, deadline)
+    return `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before ${host.agent} reads them. Until then, PDFs, images and archives are not read.`
+  } catch (error) {
+    return `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: ${host.login ?? 'npx agntz-scan login'}`
   }
 }
 
