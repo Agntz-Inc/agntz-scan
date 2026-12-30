@@ -288,6 +288,16 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
+// An error outside the command's own promise (a stray rejection, a throw in a callback) would end
+// the process with code 1, which Cursor and Copilot take as a hook failure that lets the call
+// through. Exit 2, which both read as a denial, as for an error the command throws.
+const fail = (error: unknown) => {
+  console.error(`agntz-scan: ${describe(error)}`)
+  process.exit(2)
+}
+process.on('uncaughtException', fail)
+process.on('unhandledRejection', fail)
+
 main(process.argv.slice(2)).then(
   (code) => {
     process.exitCode = code

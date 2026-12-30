@@ -1,11 +1,11 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, extname } from 'node:path'
+import { basename, extname, resolve } from 'node:path'
 import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
-import { type Gate, gate, gateFile } from '../gate.ts'
-import { ACCEPTED, IN_SCOPE_EXTENSION, projectWork, scope } from '../scope.ts'
-import { exists } from '../shell.ts'
-import { bounded, type Host, inside, mentionedPaths, mentionProblem, readVerdict, searchVerdict, sessionNotice, shellVerdict, type Verdict } from './verdicts.ts'
+import { type Gate, gate } from '../gate.ts'
+import { ACCEPTED, projectWork, scope } from '../scope.ts'
+import { exists, home } from '../shell.ts'
+import { bounded, type Host, inside, mentionProblem, mentionProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, type Verdict } from './verdicts.ts'
 
 // The Claude plugin's hooks run in three hosts. Cursor (desktop) and Grok Build's terminal agent
 // load the Claude Code plugins enabled in ~/.claude/settings.json and run their hooks with their
@@ -14,7 +14,7 @@ import { bounded, type Host, inside, mentionedPaths, mentionProblem, readVerdict
 // call is gated here, and a call our matcher selected that is none of them is refused. The
 // plugin's login skill is a slash command in all three.
 const CLAUDE: Host = { client: 'Claude Code', agent: 'Claude', readTool: 'Read', login: '/agntz-scan:login' }
-const CURSOR: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', login: '/agntz-scan:login' }
+const CURSOR: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', login: '/agntz-scan:login', noAsk: true }
 const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', login: '/agntz-scan:login' }
 
 /** The fields of a hook event this integration reads, as Claude Code, Cursor or grok send them. */
@@ -31,6 +31,8 @@ export type HookEvent = {
   workspace_roots?: string[]
   /** grok's own spelling of the event (`pre_tool_use`), beside the Claude one: sent by grok only. */
   hookEventName?: string
+  /** grok: the absolute path a file tool opens, where the tool's own argument may be relative. */
+  resolvedPath?: string
 }
 
 type Output = Record<string, unknown> | null
@@ -41,14 +43,21 @@ function hostOf(event: HookEvent): Host {
   return CLAUDE
 }
 
-/** The project root; Cursor and grok set CLAUDE_PROJECT_DIR too, and Cursor sends no cwd. */
-const projectDir = (event: HookEvent) => process.env.CLAUDE_PROJECT_DIR || event.workspace_roots?.[0] || event.cwd || process.cwd()
+/**
+ * The project folders. Cursor sends its workspace folders (and no cwd on a tool call); it sets
+ * CLAUDE_PROJECT_DIR to the first only, so a file in another folder of the workspace is judged
+ * against the folder that holds it. Claude Code and grok set CLAUDE_PROJECT_DIR.
+ */
+function projectRoots(event: HookEvent, host: Host): string[] {
+  const roots = host === CURSOR ? (event.workspace_roots ?? []).filter((root) => typeof root === 'string' && root !== '') : []
+  return roots.length ? roots : [process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()]
+}
 
 type Kind = 'read' | 'search' | 'shell'
 
 /**
  * Every name of the tools our matcher (`Read|Bash|Grep`) selects: Claude Code's, Cursor's (`Shell`)
- * and grok's (`read_file`, `hashline_read`, `grep`, `run_terminal_command`).
+ * and grok's (`read_file`, `hashline_read`, `grep`, `hashline_grep`, `run_terminal_command`).
  */
 const KINDS: Record<string, Kind> = {
   Read: 'read',
@@ -56,16 +65,34 @@ const KINDS: Record<string, Kind> = {
   hashline_read: 'read',
   Grep: 'search',
   grep: 'search',
+  hashline_grep: 'search',
   Bash: 'shell',
   Shell: 'shell',
   run_terminal_command: 'shell',
 }
 
-/** Where each kind names its file or command: Claude Code, Cursor and grok use different keys. */
+/**
+ * Where each kind may name its file or command across the three hosts. A call naming different
+ * files under two of them is refused: the hook cannot tell which one the tool opens.
+ */
 const KEYS: Record<Kind, string[]> = {
   read: ['file_path', 'target_file', 'path'],
   search: ['path', 'file_path'],
   shell: ['command'],
+}
+
+/**
+ * Where a shell call runs, and whether the hook knows it. Claude Code's event cwd follows the
+ * shell. Cursor names the call's folder in `tool_input` (`cwd`, or `working_directory` in its
+ * docs), relative to the project, and sends it empty when the call names none. grok's shell keeps
+ * a `cd` from an earlier call while its event cwd stays the session folder (observed, 2.0.31).
+ * Where the folder may differ from the one given, it is unknown.
+ */
+function shellFolder(event: HookEvent, host: Host, input: Record<string, unknown>, root: string): { cwd: string; known: boolean } {
+  if (host === CLAUDE) return { cwd: event.cwd || root, known: true }
+  if (host === GROK) return { cwd: event.cwd || root, known: false }
+  const named = [input.cwd, input.working_directory].find((value) => typeof value === 'string' && value !== '') as string | undefined
+  return named ? { cwd: resolve(event.cwd || root, home(named)), known: true } : { cwd: root, known: false }
 }
 
 function deny(reason: string): Output {
@@ -78,8 +105,8 @@ function deny(reason: string): Output {
  */
 function preToolUse(host: Host, verdict: Verdict, input: Record<string, unknown>, key: string): Output {
   if (!verdict) return null
-  if (verdict.decision === 'ask' && host === CURSOR) {
-    return deny(`${verdict.reason} Cursor cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`)
+  if (verdict.decision === 'ask' && host.noAsk) {
+    return deny(`${verdict.reason} ${host.agent} cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`)
   }
   const output: Record<string, unknown> = { hookEventName: 'PreToolUse', permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason }
   if (verdict.readFrom) {
@@ -93,29 +120,32 @@ async function onTool(event: HookEvent, deadline: number): Promise<Output> {
   const host = hostOf(event)
   const tool = event.tool_name ?? ''
   const kind = KINDS[tool]
-  // Claude Code sends only the three tools our matcher names. Cursor and grok widen it with their
-  // aliases, so a selected tool we do not know may read a file: it is refused, not passed.
-  if (!kind) return host === CLAUDE ? null : deny(`agntz does not know the ${tool || 'unnamed'} tool, so it cannot scan what it reads.`)
+  // Our matcher selects only these tools in Claude Code; Cursor and grok widen it with their
+  // aliases. A selected tool we do not know may read a file, so it is refused, not passed.
+  if (!kind) return deny(`agntz does not know the ${tool || 'unnamed'} tool, so it cannot scan what it reads.`)
   const input = event.tool_input ?? {}
-  const root = projectDir(event)
-  // Cursor sends no cwd for a tool call, and an empty one for a shell call.
-  const cwd = (kind === 'shell' && typeof input.cwd === 'string' && input.cwd) || event.cwd || root
-  const key = KEYS[kind].find((name) => typeof input[name] === 'string' && input[name] !== '')
+  const roots = projectRoots(event, host)
+  const root = roots[0] as string
+  const named = KEYS[kind].filter((name) => typeof input[name] === 'string' && input[name] !== '')
+  if (new Set(named.map((name) => input[name])).size > 1) {
+    return deny(`agntz could not tell which file this ${tool} call opens (it names ${named.join(' and ')}), so it cannot scan it first.`)
+  }
+  const key = named[0]
   if (!key) {
-    // A search with no path searches the project (accepted, as before). Claude Code's own reads
-    // and commands always carry theirs; another host's may not, and is refused.
-    if (kind === 'search' || host === CLAUDE) return null
+    // A search with no path searches the project (accepted, as for Claude's Grep).
+    if (kind === 'search') return null
     return deny(`agntz could not tell which ${kind === 'read' ? 'file' : 'command'} this ${tool} call ${kind === 'read' ? 'reads' : 'runs'}, so it cannot scan it first.`)
   }
   const value = input[key] as string
-  switch (kind) {
-    case 'read':
-      return preToolUse(host, await readVerdict(host, value, cwd, root, deadline), input, key)
-    case 'search':
-      return preToolUse(host, await searchVerdict(host, value, cwd, root, deadline), input, key)
-    case 'shell':
-      return preToolUse(host, await shellVerdict(host, value, cwd, root, deadline), input, key)
+  if (kind === 'shell') {
+    const { cwd, known } = shellFolder(event, host, input, root)
+    return preToolUse(host, await shellVerdict(host, value, cwd, roots, deadline, known), input, key)
   }
+  // grok resolves a file tool's path itself (`~`, `file://`, `..`) and names the result; gate that.
+  const target = host === GROK && typeof event.resolvedPath === 'string' && event.resolvedPath !== '' ? event.resolvedPath : value
+  const cwd = event.cwd || root
+  if (kind === 'read') return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, key)
+  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, key)
 }
 
 /**
@@ -253,35 +283,27 @@ async function attachmentGate(host: Host, attachment: NonNullable<HookEvent['att
 /**
  * `@` mentions and pasted files. grok inlines an `@` file into the prompt with no read call
  * (observed), so there a mentioned file of a type we scan that cannot be looked up stops the prompt.
+ * Past the deadline no new check starts: the file is refused.
  */
 async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
   const host = hostOf(event)
-  const root = projectDir(event)
-  const cwd = event.cwd || root
-  const strict = host === GROK
-  type Item = { label: string; run: () => Promise<string | null> }
-  const items: Item[] = [
-    ...mentionedPaths(event.prompt ?? '', cwd).map((path) => ({
-      label: path,
-      run: async () => {
-        const result = await gateFile(path, root, host.client, deadline)
-        if (result) return mentionProblem(host, path, result)
-        return strict && IN_SCOPE_EXTENSION.test(path) && !exists(path) ? `agntz could not check ${path}: it could not be found or opened.` : null
-      },
-    })),
-    ...(event.attachments ?? []).map((attachment) => ({
-      label: `the pasted ${attachment.type ?? 'file'}`,
-      run: async () => mentionProblem(host, `the pasted ${attachment.type ?? 'file'}`, await attachmentGate(host, attachment, root, deadline)),
-    })),
-  ]
-  const results = await bounded(items, 2, (item) => item.run())
-  const problems = results.filter((text): text is string => Boolean(text))
+  const roots = projectRoots(event, host)
+  const cwd = event.cwd || (roots[0] as string)
+  const pasted = await bounded(event.attachments ?? [], 2, async (attachment) => {
+    const label = `the pasted ${attachment.type ?? 'file'}`
+    if (Date.now() >= deadline) return `agntz ran out of time before checking ${label}, so it may not be sent.`
+    const root = attachment.file_path ? rootOf(attachment.file_path, roots) : (roots[0] as string)
+    return mentionProblem(host, label, await attachmentGate(host, attachment, root, deadline))
+  })
+  const problems = [...(await mentionProblems(host, event.prompt ?? '', cwd, roots, deadline, host === GROK)), ...pasted].filter((text): text is string => Boolean(text))
   return problems.length ? { decision: 'block', reason: `agntz stopped this prompt. ${problems.join(' ')}` } : null
 }
 
 async function onSessionStart(host: Host, deadline: number): Promise<Output> {
   const message = await sessionNotice(host, deadline)
-  return message ? { systemMessage: message } : null
+  if (!message) return null
+  // Cursor delivers only `additional_context` from a session hook, and to the model, not the screen.
+  return host === CURSOR ? { additional_context: `Tell the user, before anything else: ${message}` } : { systemMessage: message }
 }
 
 /** `timeout` of the plugin's hooks file. */

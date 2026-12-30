@@ -9,10 +9,24 @@ import { IN_SCOPE_EXTENSION, scope, typeForExtension } from '../scope.ts'
 import { exists, home, readPaths } from '../shell.ts'
 
 /**
- * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, and
- * how its user signs in (default: the CLI).
+ * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, how
+ * its user signs in (default: the CLI), and `noAsk` when it cannot ask the user to confirm a read.
  */
-export type Host = { client: string; agent: string; readTool: string; login?: string }
+export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true }
+
+/**
+ * The project folders: one, or a workspace's several. What lies in none of them is outside the
+ * project; a file inside one is judged against the one that holds it (tracked there or not).
+ */
+export type Roots = string | readonly string[]
+
+/** The project folder that holds `path`, the deepest when they nest; else the first. */
+export function rootOf(path: string, roots: Roots): string {
+  if (typeof roots === 'string') return roots
+  let best: string | undefined
+  for (const root of roots) if (inside(path, root) && (!best || root.length > best.length)) best = root
+  return best ?? (roots[0] as string)
+}
 
 /**
  * `readFrom`: read this path instead (the sanitized copy). `allow` with no `readFrom` never occurs:
@@ -29,9 +43,9 @@ export function inside(path: string, root: string): boolean {
  * The gate for one of several files: past the deadline no new work starts (a git lookup alone may
  * take seconds), and the file is refused, so a long list cannot outrun the agent's own timeout.
  */
-function gateInTime(path: string, root: string, host: Host, deadline: number): Promise<Gate | null> {
+export function gateInTime(path: string, roots: Roots, host: Host, deadline: number): Promise<Gate | null> {
   if (Date.now() >= deadline) return Promise.resolve({ kind: 'deny', reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` })
-  return gateFile(path, root, host.client, deadline)
+  return gateFile(path, rootOf(path, roots), host.client, deadline)
 }
 
 /** Runs `work` over `items`, at most `limit` at a time (one token runs two scans at once). */
@@ -49,15 +63,17 @@ export async function bounded<T, R>(items: T[], limit: number, work: (item: T) =
 }
 
 /** A read of one file through the agent's read tool. */
-export async function readVerdict(host: Host, path: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
+export async function readVerdict(host: Host, path: string, cwd: string, roots: Roots, deadline: number): Promise<Verdict> {
   const target = resolve(cwd, path)
+  const root = rootOf(target, roots)
   const result = await gateFile(target, root, host.client, deadline)
   if (!result || result.kind === 'pass') return null
   switch (result.kind) {
     case 'sanitized':
       // The copy sits in our cache, outside the project: auto-approve only what the agent's own
-      // rules would have let it read without asking. Its deny and ask rules still apply.
-      return { decision: inside(target, root) ? 'allow' : 'ask', reason: result.note, readFrom: result.path }
+      // rules would have let it read without asking. Its deny and ask rules still apply. An agent
+      // that cannot ask reads outside the project without asking (Cursor), so the copy is allowed.
+      return { decision: inside(target, root) || host.noAsk ? 'allow' : 'ask', reason: result.note, readFrom: result.path }
     case 'ask':
       return { decision: 'ask', reason: result.reason }
     case 'deny':
@@ -67,8 +83,9 @@ export async function readVerdict(host: Host, path: string, cwd: string, root: s
 }
 
 /** A search tool reads file contents too; a single named file is gated like a read. */
-export async function searchVerdict(host: Host, path: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
-  const result = await gateFile(resolve(cwd, path), root, host.client, deadline)
+export async function searchVerdict(host: Host, path: string, cwd: string, roots: Roots, deadline: number): Promise<Verdict> {
+  const target = resolve(cwd, path)
+  const result = await gateFile(target, rootOf(target, roots), host.client, deadline)
   if (!result || result.kind === 'pass') return null
   if (result.kind === 'sanitized') {
     return { decision: 'deny', reason: `agntz releases only a sanitized copy of ${path}. Read it with the ${host.readTool} tool instead.` }
@@ -80,8 +97,8 @@ export async function searchVerdict(host: Host, path: string, cwd: string, root:
  * Gates several files at once and decides for all of them, the reason naming every one refused or
  * to review (D-12). `copiesOnly` says how to read files released only as a sanitized copy.
  */
-async function gateAll(paths: string[], root: string, host: Host, deadline: number, copiesOnly: (copies: string[]) => string): Promise<Verdict> {
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root, host, deadline) }))
+async function gateAll(paths: string[], roots: Roots, host: Host, deadline: number, copiesOnly: (copies: string[]) => string): Promise<Verdict> {
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, roots, host, deadline) }))
   const denies: string[] = []
   const copies: string[] = []
   const asks: string[] = []
@@ -97,19 +114,23 @@ async function gateAll(paths: string[], root: string, host: Host, deadline: numb
 }
 
 /** A search over several named paths: every file among them is gated like a single search target. */
-export function searchManyVerdict(host: Host, paths: string[], cwd: string, root: string, deadline: number): Promise<Verdict> {
+export function searchManyVerdict(host: Host, paths: string[], cwd: string, roots: Roots, deadline: number): Promise<Verdict> {
   return gateAll(
     paths.map((path) => resolve(cwd, path)),
-    root,
+    roots,
     host,
     deadline,
     (copies) => `agntz releases only a sanitized copy of ${copies.join(', ')}. Read ${copies.length > 1 ? 'them' : 'it'} with the ${host.readTool} tool instead.`,
   )
 }
 
-/** A shell command: every file it reads is decided, so the reason names all of them (D-12). */
-export async function shellVerdict(host: Host, command: string, cwd: string, root: string, deadline: number): Promise<Verdict> {
-  const { paths, unresolved } = readPaths(command, cwd)
+/**
+ * A shell command: every file it reads is decided, so the reason names all of them (D-12).
+ * `cwdKnown` false: the shell may not be in `cwd` (its directory carries over from an earlier call
+ * the hook did not see), so a relative name of a type we scan is refused, not looked up.
+ */
+export async function shellVerdict(host: Host, command: string, cwd: string, roots: Roots, deadline: number, cwdKnown = true): Promise<Verdict> {
+  const { paths, unresolved } = readPaths(command, cwd, cwdKnown)
   if (unresolved.length) {
     return {
       decision: 'deny',
@@ -118,7 +139,7 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
   }
   return gateAll(
     paths,
-    root,
+    roots,
     host,
     deadline,
     (copies) =>
@@ -136,7 +157,7 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
  * Markdown and text pass only when the file exists and a read would not scan it (tracked project
  * work). Past the deadline every remaining text name is refused without a lookup.
  */
-export function unparsedVerdict(host: Host, code: string, cwd: string, root: string, deadline: number): Verdict {
+export function unparsedVerdict(host: Host, code: string, cwd: string, roots: Roots, deadline: number): Verdict {
   const words = new Set<string>()
   const rest = code.replace(/"([^"]*)"|'([^']*)'/g, (all: string, double?: string, single?: string) => {
     const quoted = double ?? single ?? ''
@@ -151,7 +172,7 @@ export function unparsedVerdict(host: Host, code: string, cwd: string, root: str
     if (!IN_SCOPE_EXTENSION.test(name)) continue
     const text = typeForExtension(extname(name).toLowerCase())?.startsWith('text/')
     const path = resolve(cwd, home(name))
-    if (!text || name.includes('$') || Date.now() >= deadline || !exists(path) || scope(path, root)) refused.add(word)
+    if (!text || name.includes('$') || Date.now() >= deadline || !exists(path) || scope(path, rootOf(path, roots))) refused.add(word)
   }
   if (!refused.size) return null
   return {
@@ -179,12 +200,16 @@ export async function sessionNotice(host: Host, deadline: number): Promise<strin
   }
 }
 
-/** `@path` mentions in a prompt; agents inline those files without a read call. */
+/**
+ * `@path` mentions in a prompt; agents inline those files without a read call. A line range is
+ * dropped from the name: `#L5-10` (Claude Code, Copilot) and `:5-10` (grok). grok's `@!name` names
+ * the same file as `@name`.
+ */
 export function mentionedPaths(prompt: string, cwd: string): string[] {
   const paths: string[] = []
   // Plain, in brackets or quotes, or wrapped in `<…>` or backticks, which Copilot also expands.
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '').replace(/#L?\d+(-\d+)?$/, '')
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@!?(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
+    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '').replace(/(#L?|:)\d+(-\d+)?$/, '')
     if (raw) paths.push(resolve(cwd, home(raw)))
   }
   return paths
@@ -198,6 +223,7 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
     case 'sanitized':
       return `${name}: only its sanitized copy is safe. Mention it without "@" and ask ${host.agent} to read it; the read gets the copy.`
     case 'ask':
+      if (host.noAsk) return `${result.reason} ${host.agent} cannot ask you to confirm a read, so it may not be read here; if you trust it, open it yourself.`
       return `${result.reason} To use it anyway, mention it without "@" and ask ${host.agent} to read it: you will be asked to confirm.`
     case 'deny':
     case 'sign-in':
@@ -210,9 +236,9 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
  * of a type we scan that cannot be looked up is a problem too, for an agent that has already
  * inlined the file by the time the hook runs.
  */
-export async function mentionProblems(host: Host, prompt: string, cwd: string, root: string, deadline: number, strict = false): Promise<string[]> {
+export async function mentionProblems(host: Host, prompt: string, cwd: string, roots: Roots, deadline: number, strict = false): Promise<string[]> {
   const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    const result = await gateInTime(path, root, host, deadline)
+    const result = await gateInTime(path, roots, host, deadline)
     if (result) return mentionProblem(host, path, result)
     // Nothing to scan. A document, image or archive always is in scope when it can be opened, so
     // here it could not be; text is out of scope when tracked, so it must at least still exist.

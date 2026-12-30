@@ -77,12 +77,17 @@ differs from Claude Code:
 
 - Cursor cannot ask you to confirm a read, so a file flagged for review is refused there; `grok`
   asks.
-- Cursor does not apply the plugin's `onFailure` setting: a hook it times out lets the call
-  through. Under Cursor the hook answers within its own deadline (at most 120 s, against the
-  plugin's 180 s) and starts no new check after it, so a slow or unreachable API is refused; only a
-  hook process that freezes is not. A crash still refuses.
+- Cursor does not apply the plugin's `onFailure` setting. It lets a call through when the hook
+  cannot start (no `node` on `PATH`), is killed, or times out; only a refusal or exit code 2 stops
+  it. Under Cursor the hook answers within its own deadline (at most 120 s, against the plugin's
+  180 s), starts no new check after it, and exits 2 on any error of its own, so a slow or
+  unreachable API is refused.
+- A shell command that names a PDF, image, archive or outside text file by a relative path is
+  refused in `grok`, whose shell keeps the folder of an earlier `cd` that the hook cannot see, and
+  in Cursor when the call names no folder. Absolute paths, and the read tool, are scanned.
 - `grok` puts an `@` file into the prompt without reading it, so a mentioned file of a type we scan
   that cannot be found stops the prompt.
+- Neither shows a pasted image to the hook, so pasted images are not scanned there.
 
 ## What is scanned, and what is never sent
 
