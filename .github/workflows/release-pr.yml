@@ -1,0 +1,136 @@
+name: Release PR
+
+# After each merge to main (README, "Releasing"):
+# - when package.json names a version that has no `v<version>` tag yet (the release pull request
+#   was just merged), tags that commit and starts `Release` on the tag;
+# - otherwise keeps `release/next` one commit ahead of main: the version bumped, the bundle
+#   rebuilt, and a message listing what was merged since the last release, which GitHub fills
+#   into the pull request a maintainer opens from it. A patch by default; the `release:minor` or
+#   `release:major` label on that pull request asks for more, and labelling it runs this again.
+#
+# It runs with GITHUB_TOKEN, which the organization does not let open pull requests, so a person
+# opens it. A push or tag made with that token starts no workflow, so it starts `CI` on the
+# release branch and `Release` on the tag itself (workflow_dispatch is exempt). The `v*` tag
+# ruleset lets the GitHub Actions app create release tags (README, "One-time setup").
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled, unlabeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-pr
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Tag a merged release, or update the release pull request
+    # A label change matters only on our own release pull request.
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.ref == 'release/next' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    # The token goes only to the steps that push or call the API: `npm ci` and the build run
+    # third-party code and never see it.
+    env:
+      GH_REPO: ${{ github.repository }}
+      # The open release pull request: from this repository's release/next, not a fork's branch.
+      RELEASE_PR: --head release/next --state open --json number,labels,isCrossRepository
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Released version
+        id: version
+        run: |
+          version=$(jq -r .version package.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then echo "tagged=true" >> "$GITHUB_OUTPUT"; else echo "tagged=false" >> "$GITHUB_OUTPUT"; fi
+
+      # The release pull request was merged: tag main's head and release it.
+      - name: Tag and start Release
+        if: steps.version.outputs.tagged == 'false' && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node scripts/check-version.mjs "v$VERSION"
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA" >/dev/null
+          gh workflow run release.yml --ref "v$VERSION"
+          echo "Tagged $GITHUB_SHA v$VERSION and started Release." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Plan the release pull request
+        id: plan
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # shellcheck disable=SC2086 # RELEASE_PR is several arguments
+          labels=$(gh pr list $RELEASE_PR --jq 'map(select(.isCrossRepository | not))[0].labels // [] | map(.name) | join(" ")')
+          # shellcheck disable=SC2086 # one argument per label
+          node --experimental-strip-types scripts/release-plan.ts "$VERSION" $labels
+      - name: Close a release pull request with nothing left to release
+        if: steps.plan.outputs.skip == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # shellcheck disable=SC2086 # RELEASE_PR is several arguments
+          number=$(gh pr list $RELEASE_PR --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          if [ -n "$number" ]; then gh pr close "$number" --comment "Nothing merged since the last release."; fi
+          if git ls-remote --exit-code --heads "https://github.com/$GH_REPO" release/next >/dev/null; then
+            gh api -X DELETE "repos/$GH_REPO/git/refs/heads/release/next"
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.plan.outputs.skip == 'false'
+        with:
+          node-version: 22
+          cache: npm
+      - name: Bump and rebuild
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          NEXT: ${{ steps.plan.outputs.next }}
+          TITLE: ${{ steps.plan.outputs.title }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -C release/next
+          npm ci --ignore-scripts
+          node scripts/bump-version.mjs "$NEXT"
+          npm run build
+          node scripts/check-version.mjs "v$NEXT"
+          git add -A -- package.json package-lock.json plugin src
+          # GitHub fills a one-commit pull request's title and description from this message.
+          { printf '%s\n\n' "$TITLE"; cat release-pr-body.md; } > release-commit-message.txt
+          git commit -F release-commit-message.txt
+      - name: Push release/next
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push --force "https://github.com/$GH_REPO" release/next
+      - name: Update the release pull request, or say where to open it, and run CI
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TITLE: ${{ steps.plan.outputs.title }}
+        run: |
+          # shellcheck disable=SC2086 # RELEASE_PR is several arguments
+          number=$(gh pr list $RELEASE_PR --jq 'map(select(.isCrossRepository | not))[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$TITLE" --body-file release-pr-body.md
+            echo "Updated the release pull request #$number: $TITLE" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "release/next is ready: open the pull request at https://github.com/$GH_REPO/compare/main...release/next?expand=1 (label it \`infra\`)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          gh workflow run ci.yml --ref release/next

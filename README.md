@@ -382,20 +382,26 @@ node scripts/check-version.mjs
 ### Releasing
 
 A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer approves it there.
+Two people act: whoever merges the release pull request, and a maintainer who approves on npm.
 
-1. On a branch, set the new version in `package.json` and `package-lock.json`
-   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json`,
-   `plugin/plugin.json`, `plugin/.cursor-plugin/plugin.json` and `src/config.ts`, then run
-   `npm run build` and commit the rebuilt bundle. Merge the pull request.
-2. Tag the merge commit on `main` and push the tag:
-   `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
-3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
+1. After each merge to `main`, the `Release PR` workflow keeps the branch `release/next` one
+   commit ahead of `main`: "Release x.y.z", with the version set in every place that carries it
+   (`node scripts/bump-version.mjs`), the bundle rebuilt, and a message listing what was merged
+   since the last release. Do not push to `release/next` yourself: the workflow replaces it.
+2. When you want to release, open the pull request from `release/next` (the run's summary links
+   it; GitHub fills in the title and description from the commit) and label it `infra`. The
+   organization does not let workflows open pull requests, so this is a person's click. Once it is
+   open, the workflow keeps its title and description current. The next version is a patch; add
+   the label `release:minor` or `release:major` for a larger step and the branch is redone.
+3. Merge it. The workflow tags the merge commit `v<x.y.z>` and starts the `Release` workflow on
+   that tag.
+4. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
    the checks and packs the tarball in a job with no npm credential, then stages that tarball with
    `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
    npm token is stored here) and npm attaches provenance. A version with a prerelease suffix
    (`v0.3.0-rc.1`) is staged under the `next` dist-tag; a stable version lower than the highest one
    already published (a backport) is refused, since it would need an explicit dist-tag.
-4. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
+5. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
    - the file list and the SHASUM printed by the workflow's "Pack" step;
@@ -404,14 +410,22 @@ A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer a
    Then they approve with 2FA. Nothing is installable before that. After a stable release, move
    `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).
 
+A prerelease, or a release outside this flow, still works by hand: set the version with
+`node scripts/bump-version.mjs <x.y.z>`, run `npm run build`, merge, then a maintainer pushes the
+tag `v<x.y.z>` on the merge commit. Any pull request that changes the version releases it when
+merged, since the workflow tags a version on `main` that has no tag yet.
+
 #### One-time setup
 
 The workflow's checks run inside the workflow, so they hold only if nobody else can push a
 release tag or use its environment:
 
 - GitHub, repository settings:
-  - a tag ruleset on `v*` that restricts creating, updating and deleting those tags to
-    maintainers;
+  - a tag ruleset on `v*` that restricts updating and deleting those tags to maintainers, and a
+    second one restricting their creation to maintainers and the GitHub Actions app, so the
+    `Release PR` workflow can tag a merged release but not move or delete a tag. Any workflow
+    running on `main` with `contents: write` can then create a release tag, which only stages a
+    version for approval;
   - the `npm` environment, with deployment limited to tags matching `v*`.
 - npm, package settings → Trusted publishing: GitHub Actions with organization `Agntz-Inc`,
   repository `agntz-scan`, workflow `release.yml`, environment `npm`, and `npm stage publish` as
