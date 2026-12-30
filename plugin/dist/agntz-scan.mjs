@@ -478,8 +478,8 @@ function ensureSignInStarted(client, deadline) {
 }
 
 // src/hooks/claude.ts
-import { closeSync, openSync, readSync, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
-import { basename as basename5, extname as extname3 } from "node:path";
+import { closeSync, openSync, readSync, realpathSync as realpathSync3, statSync as statSync5 } from "node:fs";
+import { basename as basename6, extname as extname3 } from "node:path";
 
 // src/gate.ts
 import { basename as basename3 } from "node:path";
@@ -569,26 +569,26 @@ function tracked(path) {
   if (discovered === true) return true;
   return asSet === null || discovered === null ? null : false;
 }
-function projectWork(path, projectDir2) {
+function projectWork(path, projectDir) {
   let target = path;
   try {
     target = realpathSync(path);
   } catch {
     return false;
   }
-  return inside(target, projectDir2) ? tracked(target) : false;
+  return inside(target, projectDir) ? tracked(target) : false;
 }
-function typeOf(path, projectDir2) {
+function typeOf(path, projectDir) {
   const extension = extname(path).toLowerCase();
   const media = MEDIA[extension];
   if (media) return media;
   const text = TEXT[extension];
-  if (!text || !inside(path, projectDir2)) return text ?? null;
+  if (!text || !inside(path, projectDir)) return text ?? null;
   const isTracked = tracked(path);
   if (isTracked === null) return { problem: `could not tell whether ${path} is tracked by git` };
   return isTracked ? null : text;
 }
-function scope(path, projectDir2) {
+function scope(path, projectDir) {
   let target;
   let named;
   try {
@@ -598,10 +598,10 @@ function scope(path, projectDir2) {
   } catch {
     return null;
   }
-  const byTarget = typeOf(target, projectDir2);
+  const byTarget = typeOf(target, projectDir);
   if (byTarget !== null && typeof byTarget === "object") return byTarget;
   if (target !== named) {
-    const byName = typeOf(named, projectDir2);
+    const byName = typeOf(named, projectDir);
     if (byName !== null && typeof byName === "object") return byName;
     if (byName !== byTarget) return { problem: `${path} is a link to ${target}, and the two names call for different handling` };
   }
@@ -931,8 +931,8 @@ async function gate(path, contentType, client, deadline, name = basename3(path),
     return failure(name, describe(error));
   }
 }
-async function gateFile(path, projectDir2, client, deadline) {
-  const found = scope(path, projectDir2);
+async function gateFile(path, projectDir, client, deadline) {
+  const found = scope(path, projectDir);
   if (!found) return null;
   if ("problem" in found) return { kind: "deny", reason: `agntz did not scan ${basename3(path)}: ${found.problem}, so it may not be read.` };
   return gate(found.path, found.type, client, deadline, basename3(path), basename3(path));
@@ -1344,7 +1344,7 @@ var FETCHERS = { curl: true, wget: true, cp: true, mv: true, ln: true, install: 
 var STREAMERS = { curl: true, wget: true };
 var STDOUT = /^\/dev\/(stdout|fd\/1)$/;
 var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-j": true };
-function readPaths(command, startCwd, startKnown = true) {
+function readPaths(command, startCwd, startKnown = true, outer) {
   const paths = [];
   const unresolved = [];
   const { commands, substitutions, substitutionAt, bodies, pipes } = commandWords(command);
@@ -1355,12 +1355,12 @@ function readPaths(command, startCwd, startKnown = true) {
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
-  const fetched = /* @__PURE__ */ new Set();
-  const written = /* @__PURE__ */ new Set();
-  const copiedTrees = /* @__PURE__ */ new Set();
-  let fetchedUnknown = false;
-  let writersSeen = 0;
-  let streamerSeen = false;
+  const fetched = outer?.fetched ?? /* @__PURE__ */ new Set();
+  const written = outer?.written ?? /* @__PURE__ */ new Set();
+  const copiedTrees = outer?.copiedTrees ?? /* @__PURE__ */ new Set();
+  let fetchedUnknown = outer?.fetchedUnknown ?? false;
+  let writersSeen = outer?.writersSeen ?? 0;
+  let streamerSeen = outer?.streamerSeen ?? false;
   const scanNames = (text) => {
     const spans = [];
     for (const match of text.matchAll(IN_SCOPE_STRING)) {
@@ -1399,6 +1399,10 @@ function readPaths(command, startCwd, startKnown = true) {
     const inScope = IN_SCOPE_EXTENSION.test(word);
     if (inScope && candidates.some((candidate) => fetched.has(candidate))) {
       unresolved.push(`${word} (downloaded or copied earlier in the same command)`);
+      return;
+    }
+    if (inScope && fetchedUnknown) {
+      unresolved.push(`${word} (a download earlier in the same command may replace it)`);
       return;
     }
     if (literal && isGlob(word)) return;
@@ -1569,12 +1573,19 @@ function readPaths(command, startCwd, startKnown = true) {
         const code = flag >= 0 ? words[flag + 1] : void 0;
         if (code !== void 0) {
           if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
-          else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
           else {
+            const before = { fetched: new Set(fetched), written: new Set(written), copiedTrees: new Set(copiedTrees), fetchedUnknown, writersSeen, streamerSeen };
             for (const cwd of cwds) {
-              const inner = readPaths(code, cwd);
+              const state = { ...before, fetched: new Set(before.fetched), written: new Set(before.written), copiedTrees: new Set(before.copiedTrees) };
+              const inner = readPaths(code, cwd, cwdKnown, state);
               paths.push(...inner.paths);
               unresolved.push(...inner.unresolved);
+              for (const target of state.fetched) fetched.add(target);
+              for (const target of state.written) written.add(target);
+              for (const tree of state.copiedTrees) copiedTrees.add(tree);
+              fetchedUnknown ||= state.fetchedUnknown;
+              writersSeen = Math.max(writersSeen, state.writersSeen);
+              streamerSeen ||= state.streamerSeen;
             }
           }
           redirects(words, index, operand, flag + 1);
@@ -1769,6 +1780,7 @@ function readPaths(command, startCwd, startKnown = true) {
     cwdKnown = knownAt[body.at] ?? cwdKnown;
     scanNames(body.text);
   }
+  if (outer) Object.assign(outer, { fetchedUnknown, writersSeen, streamerSeen });
   return { paths: [...new Set(paths)], unresolved };
 }
 var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
@@ -1856,14 +1868,46 @@ function redirects(words, from, operand, skipTo = from) {
 }
 
 // src/hooks/verdicts.ts
-import { extname as extname2, isAbsolute as isAbsolute3, relative as relative3, resolve as resolve3 } from "node:path";
+import { realpathSync as realpathSync2 } from "node:fs";
+import { basename as basename5, dirname as dirname3, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep3 } from "node:path";
+function canonical(path) {
+  try {
+    return realpathSync2(path);
+  } catch {
+    try {
+      return join7(realpathSync2(dirname3(path)), basename5(path));
+    } catch {
+      return resolve3(path);
+    }
+  }
+}
+function rootOf(path, roots) {
+  if (typeof roots === "string") return roots;
+  const deepest = (holds) => {
+    let best;
+    let depth = -1;
+    for (const root2 of roots) {
+      const at = holds(root2);
+      if (at !== null && at.length > depth) {
+        best = root2;
+        depth = at.length;
+      }
+    }
+    return best;
+  };
+  const real = canonical(path);
+  return deepest((root2) => {
+    const realRoot = canonical(root2);
+    return inside2(real, realRoot) ? realRoot : null;
+  }) ?? deepest((root2) => inside2(path, root2) ? root2 : null) ?? roots[0];
+}
 function inside2(path, root2) {
   const rel = relative3(root2, path);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
+  return rel !== "" && rel.split(sep3)[0] !== ".." && !isAbsolute3(rel);
 }
-function gateInTime(path, root2, host, deadline) {
+function gateInTime(path, roots, host, deadline) {
   if (Date.now() >= deadline) return Promise.resolve({ kind: "deny", reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` });
-  return gateFile(path, root2, host.client, deadline);
+  return gateFile(path, rootOf(path, roots), host.client, deadline);
 }
 async function bounded(items, limit, work) {
   const results = new Array(items.length);
@@ -1877,13 +1921,14 @@ async function bounded(items, limit, work) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, lane));
   return results;
 }
-async function readVerdict(host, path, cwd, root2, deadline) {
+async function readVerdict(host, path, cwd, roots, deadline) {
   const target = resolve3(cwd, path);
+  const root2 = rootOf(target, roots);
   const result = await gateFile(target, root2, host.client, deadline);
   if (!result || result.kind === "pass") return null;
   switch (result.kind) {
     case "sanitized":
-      return { decision: inside2(target, root2) ? "allow" : "ask", reason: result.note, readFrom: result.path };
+      return { decision: inside2(target, root2) || host.noAsk ? "allow" : "ask", reason: result.note, readFrom: result.path };
     case "ask":
       return { decision: "ask", reason: result.reason };
     case "deny":
@@ -1891,16 +1936,17 @@ async function readVerdict(host, path, cwd, root2, deadline) {
       return { decision: "deny", reason: result.reason };
   }
 }
-async function searchVerdict(host, path, cwd, root2, deadline) {
-  const result = await gateFile(resolve3(cwd, path), root2, host.client, deadline);
+async function searchVerdict(host, path, cwd, roots, deadline) {
+  const target = resolve3(cwd, path);
+  const result = await gateFile(target, rootOf(target, roots), host.client, deadline);
   if (!result || result.kind === "pass") return null;
   if (result.kind === "sanitized") {
     return { decision: "deny", reason: `agntz releases only a sanitized copy of ${path}. Read it with the ${host.readTool} tool instead.` };
   }
   return { decision: result.kind === "ask" ? "ask" : "deny", reason: result.reason };
 }
-async function gateAll(paths, root2, host, deadline, copiesOnly) {
-  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, root2, host, deadline) }));
+async function gateAll(paths, roots, host, deadline, copiesOnly) {
+  const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, roots, host, deadline) }));
   const denies = [];
   const copies = [];
   const asks = [];
@@ -1914,17 +1960,17 @@ async function gateAll(paths, root2, host, deadline, copiesOnly) {
   if (denies.length) return { decision: "deny", reason: [...denies, ...asks].join(" ") };
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
 }
-function searchManyVerdict(host, paths, cwd, root2, deadline) {
+function searchManyVerdict(host, paths, cwd, roots, deadline) {
   return gateAll(
     paths.map((path) => resolve3(cwd, path)),
-    root2,
+    roots,
     host,
     deadline,
     (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Read ${copies.length > 1 ? "them" : "it"} with the ${host.readTool} tool instead.`
   );
 }
-async function shellVerdict(host, command, cwd, root2, deadline) {
-  const { paths, unresolved } = readPaths(command, cwd);
+async function shellVerdict(host, command, cwd, roots, deadline, cwdKnown = true) {
+  const { paths, unresolved } = readPaths(command, cwd, cwdKnown);
   if (unresolved.length) {
     return {
       decision: "deny",
@@ -1933,13 +1979,13 @@ async function shellVerdict(host, command, cwd, root2, deadline) {
   }
   return gateAll(
     paths,
-    root2,
+    roots,
     host,
     deadline,
     (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Use the ${host.readTool} tool on ${copies.length > 1 ? "them" : "it"} instead of a shell command: the read is redirected to the copy.`
   );
 }
-function unparsedVerdict(host, code, cwd, root2, deadline) {
+function unparsedVerdict(host, code, cwd, roots, deadline) {
   const words = /* @__PURE__ */ new Set();
   const rest = code.replace(/"([^"]*)"|'([^']*)'/g, (all, double, single) => {
     const quoted = double ?? single ?? "";
@@ -1954,7 +2000,7 @@ function unparsedVerdict(host, code, cwd, root2, deadline) {
     if (!IN_SCOPE_EXTENSION.test(name)) continue;
     const text = typeForExtension(extname2(name).toLowerCase())?.startsWith("text/");
     const path = resolve3(cwd, home(name));
-    if (!text || name.includes("$") || Date.now() >= deadline || !exists(path) || scope(path, root2)) refused.add(word);
+    if (!text || name.includes("$") || Date.now() >= deadline || !exists(path) || scope(path, rootOf(path, roots))) refused.add(word);
   }
   if (!refused.size) return null;
   return {
@@ -1962,11 +2008,27 @@ function unparsedVerdict(host, code, cwd, root2, deadline) {
     reason: `agntz cannot check files named in this code (${[...refused].join(", ")}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? "them" : "it"} with the ${host.readTool} tool, which scans first.`
   };
 }
-function mentionedPaths(prompt, cwd) {
+async function sessionNotice(host, deadline) {
+  const credential = load();
+  const now = Date.now();
+  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
+    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity;
+    return left < 7 * 24 * 3600 * 1e3 ? `agntz-scan: this machine's token expires ${credential.expires_at}. Run: ${host.login ?? "npx agntz-scan login"}` : null;
+  }
+  try {
+    const pending2 = await ensureSignInStarted(host.client, deadline);
+    return `agntz-scan: approve code ${pending2.user_code} at ${pending2.verification_uri_complete} to scan files before ${host.agent} reads them. Until then, PDFs, images and archives are not read.`;
+  } catch (error) {
+    return `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: ${host.login ?? "npx agntz-scan login"}`;
+  }
+}
+function mentionedPaths(prompt, cwd, syntax) {
   const paths = [];
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? "").replace(/[.,;:!?]+$/, "").replace(/#L?\d+(-\d+)?$/, "");
-    if (raw) paths.push(resolve3(cwd, home(raw)));
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(!?)(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
+    const bang = syntax === "grok" ? "" : match[1] ?? "";
+    const name = (bang + (match[2] ?? match[3] ?? "")).replace(/[.,;:!?]+$/, "");
+    const raw = name.replace(syntax === "grok" ? /:\d+(-\d+)?$/ : /#L?\d+(-\d+)?$/, "");
+    if (raw && raw !== "!") paths.push(resolve3(cwd, home(raw)));
   }
   return paths;
 }
@@ -1977,15 +2039,16 @@ function mentionProblem(host, name, result) {
     case "sanitized":
       return `${name}: only its sanitized copy is safe. Mention it without "@" and ask ${host.agent} to read it; the read gets the copy.`;
     case "ask":
+      if (host.noAsk) return `${result.reason} ${host.agent} cannot ask you to confirm a read, so it may not be read here; if you trust it, open it yourself.`;
       return `${result.reason} To use it anyway, mention it without "@" and ask ${host.agent} to read it: you will be asked to confirm.`;
     case "deny":
     case "sign-in":
       return result.reason;
   }
 }
-async function mentionProblems(host, prompt, cwd, root2, deadline, strict = false) {
-  const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
-    const result = await gateInTime(path, root2, host, deadline);
+async function mentionProblems(host, prompt, cwd, roots, deadline, strict = false) {
+  const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
+    const result = await gateInTime(path, roots, host, deadline);
     if (result) return mentionProblem(host, path, result);
     const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
     if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`;
@@ -1995,32 +2058,82 @@ async function mentionProblems(host, prompt, cwd, root2, deadline, strict = fals
 }
 
 // src/hooks/claude.ts
-var HOST = { client: "Claude Code", agent: "Claude", readTool: "Read" };
-var CLIENT = HOST.client;
-var projectDir = (event) => process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd();
-function preToolUse(verdict2, input, key) {
+var CLAUDE = { client: "Claude Code", agent: "Claude", readTool: "Read", login: "/agntz-scan:login" };
+var CURSOR = { client: "Cursor", agent: "Cursor", readTool: "Read", login: "/agntz-scan:login", noAsk: true };
+var GROK = { client: "Grok Build", agent: "Grok", readTool: "read_file", login: "/agntz-scan:login", mentions: "grok" };
+function hostOf(event) {
+  if (typeof event.cursor_version === "string") return CURSOR;
+  if (typeof event.hookEventName === "string") return GROK;
+  return CLAUDE;
+}
+function projectRoots(event, host) {
+  const roots = host === CURSOR ? (event.workspace_roots ?? []).filter((root2) => typeof root2 === "string" && root2 !== "") : [];
+  return roots.length ? roots : [process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()];
+}
+var KINDS = {
+  Read: "read",
+  read_file: "read",
+  hashline_read: "read",
+  Grep: "search",
+  grep: "search",
+  hashline_grep: "search",
+  Bash: "shell",
+  Shell: "shell",
+  run_terminal_command: "shell"
+};
+var KEYS = {
+  read: ["file_path", "target_file", "path"],
+  search: ["path", "file_path"],
+  shell: ["command"]
+};
+function shellFolder(event, host, root2) {
+  return { cwd: event.cwd || root2, known: host === CLAUDE };
+}
+function deny(reason) {
+  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
+}
+function preToolUse(host, verdict2, input, keys) {
   if (!verdict2) return null;
+  if (verdict2.decision === "ask" && host.noAsk) {
+    return deny(`${verdict2.reason} ${host.agent} cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`);
+  }
   const output = { hookEventName: "PreToolUse", permissionDecision: verdict2.decision, permissionDecisionReason: verdict2.reason };
   if (verdict2.readFrom) {
-    output.updatedInput = { ...input, [key]: verdict2.readFrom };
+    const copy = verdict2.readFrom;
+    output.updatedInput = { ...input, ...Object.fromEntries(keys.map((key) => [key, copy])) };
     output.additionalContext = verdict2.reason;
   }
   return { hookSpecificOutput: output };
 }
 async function onTool(event, deadline) {
+  const host = hostOf(event);
+  const tool = event.tool_name ?? "";
+  const kind = KINDS[tool];
+  if (!kind) return deny(`agntz does not know the ${tool || "unnamed"} tool, so it cannot scan what it reads.`);
   const input = event.tool_input ?? {};
-  const cwd = event.cwd || process.cwd();
-  const root2 = projectDir(event);
-  switch (event.tool_name) {
-    case "Read":
-      return typeof input.file_path === "string" ? preToolUse(await readVerdict(HOST, input.file_path, cwd, root2, deadline), input, "file_path") : null;
-    case "Grep":
-      return typeof input.path === "string" ? preToolUse(await searchVerdict(HOST, input.path, cwd, root2, deadline), input, "path") : null;
-    case "Bash":
-      return typeof input.command === "string" ? preToolUse(await shellVerdict(HOST, input.command, cwd, root2, deadline), input, "command") : null;
-    default:
-      return null;
+  const roots = projectRoots(event, host);
+  const root2 = roots[0];
+  const named = KEYS[kind].filter((name) => typeof input[name] === "string" && input[name] !== "");
+  if (new Set(named.map((name) => input[name])).size > 1) {
+    return deny(`agntz could not tell which file this ${tool} call opens (it names ${named.join(" and ")}), so it cannot scan it first.`);
   }
+  const resolved = host === GROK && kind !== "shell" && typeof event.resolvedPath === "string" && event.resolvedPath !== "" ? event.resolvedPath : void 0;
+  const key = named[0];
+  if (!key && !resolved) {
+    if (kind === "search") return null;
+    return deny(`agntz could not tell which ${kind === "read" ? "file" : "command"} this ${tool} call ${kind === "read" ? "reads" : "runs"}, so it cannot scan it first.`);
+  }
+  if (kind === "shell") {
+    const { cwd: cwd2, known } = shellFolder(event, host, root2);
+    return preToolUse(host, await shellVerdict(host, input[key], cwd2, roots, deadline, known), input, named);
+  }
+  const target = resolved ?? input[key];
+  const cwd = event.cwd || root2;
+  if (kind === "read") {
+    if (!key) return deny(`agntz could not tell which argument of this ${tool} call names its file, so it cannot redirect it to the copy.`);
+    return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, named);
+  }
+  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, named);
 }
 function sniff(path) {
   if (!statSync5(path).isFile()) return null;
@@ -2079,29 +2192,29 @@ function svgRoot(text) {
     at = end + item[1].length;
   }
 }
-async function attachmentGate(attachment, root2, deadline) {
+async function attachmentGate(host, attachment, root2, deadline) {
   const kind = attachment.type ?? "file";
   const label = `the pasted ${kind}`;
   const path = attachment.file_path;
   if (!path || !exists(path)) {
-    return { kind: "deny", reason: `agntz could not check a pasted ${kind}: Claude Code did not leave it on disk. Save it as a file and mention it instead.` };
+    return { kind: "deny", reason: `agntz could not check a pasted ${kind}: ${host.client} did not leave it on disk. Save it as a file and mention it instead.` };
   }
   const found = scope(path, root2);
   if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan ${label}: ${found.problem}.` };
-  if (found) return gate(found.path, found.type, CLIENT, deadline, label, basename5(path));
+  if (found) return gate(found.path, found.type, host.client, deadline, label, basename6(path));
   const media = attachment.media_type;
   const claimed = attachment.type === "image" || Boolean(media && (media.startsWith("image/") || media === "application/pdf"));
   const work = projectWork(path, root2);
   if (work === null) return { kind: "deny", reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` };
   let target = path;
   try {
-    target = realpathSync2(path);
+    target = realpathSync3(path);
   } catch {
   }
-  const named = [target, path].some((name) => extname3(name) !== "" || basename5(name).startsWith("."));
+  const named = [target, path].some((name) => extname3(name) !== "" || basename6(name).startsWith("."));
   let realRoot = root2;
   try {
-    realRoot = realpathSync2(root2);
+    realRoot = realpathSync3(root2);
   } catch {
   }
   const inProject = inside2(target, realRoot);
@@ -2112,65 +2225,55 @@ async function attachmentGate(attachment, root2, deadline) {
     return { kind: "deny", reason: `agntz could not check ${label}: it could not be read.` };
   }
   if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
-  const dotfile = [target, path].every((name) => extname3(name) === "") && basename5(target).startsWith(".");
+  const dotfile = [target, path].every((name) => extname3(name) === "") && basename6(target).startsWith(".");
   const agrees = sniffed !== null && sniffed !== "application/octet-stream" && (!media || media === sniffed) && (attachment.type !== "image" || sniffed.startsWith("image/"));
-  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename5(path));
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, host.client, deadline, label, basename6(path));
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }
   const type = sniffed ?? (media && ACCEPTED[media] ? media : "application/octet-stream");
-  return gate(target, type, CLIENT, deadline, label, basename5(path));
+  return gate(target, type, host.client, deadline, label, basename6(path));
 }
 async function onPrompt(event, deadline) {
-  const cwd = event.cwd || process.cwd();
-  const root2 = projectDir(event);
-  const items = [
-    ...mentionedPaths(event.prompt ?? "", cwd).map((path) => ({ label: path, run: () => gateFile(path, root2, CLIENT, deadline) })),
-    ...(event.attachments ?? []).map((attachment) => ({ label: `the pasted ${attachment.type ?? "file"}`, run: () => attachmentGate(attachment, root2, deadline) }))
-  ];
-  const results = await bounded(items, 2, async (item) => {
-    const result = await item.run();
-    return result && mentionProblem(HOST, item.label, result);
+  const host = hostOf(event);
+  const roots = projectRoots(event, host);
+  const cwd = event.cwd || roots[0];
+  const pasted = await bounded(event.attachments ?? [], 2, async (attachment) => {
+    const label = `the pasted ${attachment.type ?? "file"}`;
+    if (Date.now() >= deadline) return `agntz ran out of time before checking ${label}, so it may not be sent.`;
+    const root2 = attachment.file_path ? rootOf(attachment.file_path, roots) : roots[0];
+    return mentionProblem(host, label, await attachmentGate(host, attachment, root2, deadline));
   });
-  const problems = results.filter((text) => Boolean(text));
+  const problems = [...await mentionProblems(host, event.prompt ?? "", cwd, roots, deadline, host === GROK), ...pasted].filter((text) => Boolean(text));
   return problems.length ? { decision: "block", reason: `agntz stopped this prompt. ${problems.join(" ")}` } : null;
 }
-async function onSessionStart(deadline) {
-  const credential = load();
-  const now = Date.now();
-  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
-    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity;
-    if (left < 7 * 24 * 3600 * 1e3) {
-      return { systemMessage: `agntz-scan: this machine's token expires ${credential.expires_at}. Run /agntz-scan:login to renew it.` };
-    }
-    return null;
-  }
-  try {
-    const pending2 = await ensureSignInStarted(CLIENT, deadline);
-    return {
-      systemMessage: `agntz-scan: approve code ${pending2.user_code} at ${pending2.verification_uri_complete} to scan files before Claude reads them. Until then, PDFs, images and archives are not read.`
-    };
-  } catch (error) {
-    return { systemMessage: `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run /agntz-scan:login.` };
-  }
+async function onSessionStart(host, deadline) {
+  const message = await sessionNotice(host, deadline);
+  if (!message) return null;
+  return host === CURSOR ? { additional_context: `Tell the user, before anything else: ${message}` } : { systemMessage: message };
 }
+var HOOK_TIMEOUT_MS = 18e4;
 async function handle(event) {
-  const deadline = Date.now() + scanDeadlineMs();
+  const host = hostOf(event);
+  const deadline = Date.now() + (host === CURSOR ? Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 6e4) : scanDeadlineMs());
   switch (event.hook_event_name) {
     case "PreToolUse":
+    case "preToolUse":
       return onTool(event, deadline);
     case "UserPromptSubmit":
+    case "beforeSubmitPrompt":
       return onPrompt(event, deadline);
     case "SessionStart":
-      return onSessionStart(Date.now() + 15e3);
+    case "sessionStart":
+      return onSessionStart(host, Date.now() + 15e3);
     default:
       return null;
   }
 }
 
 // src/hooks/copilot.ts
-var HOST2 = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
-var HOOK_TIMEOUT_MS = 18e4;
+var HOST = { client: "GitHub Copilot", agent: "Copilot", readTool: "view" };
+var HOOK_TIMEOUT_MS2 = 18e4;
 var MARGIN_MS = 6e4;
 var READ_TOOLS = { view: true, Read: true };
 var EDITOR_TOOLS = { str_replace_editor: true, Edit: true };
@@ -2198,7 +2301,7 @@ function argument(args, keys) {
   }
   return null;
 }
-function deny(reason) {
+function deny2(reason) {
   return { permissionDecision: "deny", permissionDecisionReason: reason };
 }
 function stop(why) {
@@ -2214,7 +2317,7 @@ function decision(verdict2, args, key) {
 }
 async function onTool2(event, deadline) {
   const tool = field(event, "toolName", "tool_name");
-  if (typeof tool !== "string") return deny("agntz could not tell which tool this call uses, so it cannot scan what it reads.");
+  if (typeof tool !== "string") return deny2("agntz could not tell which tool this call uses, so it cannot scan what it reads.");
   const isEditor = Boolean(EDITOR_TOOLS[tool]);
   const isRead = Boolean(READ_TOOLS[tool]);
   const isSearch = Boolean(SEARCH_TOOLS[tool]);
@@ -2223,30 +2326,30 @@ async function onTool2(event, deadline) {
   if (!isRead && !isEditor && !isSearch && !isShell && !isUnparsed) return null;
   const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
   const args = toolArgs(event);
-  if (!args) return deny(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`);
+  if (!args) return deny2(`agntz could not read the arguments of this ${tool} call, so it cannot scan what it reads.`);
   if (isEditor && args.command !== void 0 && args.command !== "view") return null;
   if (isRead || isEditor) {
     const found2 = argument(args, ["path", "file_path", "filePath"]);
-    if (!found2) return deny(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`);
+    if (!found2) return deny2(`agntz could not tell which file this ${tool} call reads, so it cannot scan it first.`);
     const [key, path] = found2;
-    return decision(await readVerdict(HOST2, path, cwd, cwd, deadline), args, key);
+    return decision(await readVerdict(HOST, path, cwd, cwd, deadline), args, key);
   }
   if (isSearch) {
     const many = args.paths;
     if (Array.isArray(many)) {
       if (!many.every((path) => typeof path === "string" && path !== "")) {
-        return deny(`agntz could not tell which files this ${tool} call searches, so it cannot scan them first.`);
+        return deny2(`agntz could not tell which files this ${tool} call searches, so it cannot scan them first.`);
       }
-      return decision(await searchManyVerdict(HOST2, many, cwd, cwd, deadline), args, "paths");
+      return decision(await searchManyVerdict(HOST, many, cwd, cwd, deadline), args, "paths");
     }
     const found2 = argument(args, ["path", "paths", "file_path"]);
     if (!found2) return null;
-    return decision(await searchVerdict(HOST2, found2[1], cwd, cwd, deadline), args, found2[0]);
+    return decision(await searchVerdict(HOST, found2[1], cwd, cwd, deadline), args, found2[0]);
   }
   const found = argument(args, isUnparsed ? ["command", "input", "text"] : ["command"]);
-  if (!found) return deny(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
-  if (isUnparsed) return decision(unparsedVerdict(HOST2, found[1], cwd, cwd, deadline), args, found[0]);
-  return decision(await shellVerdict(HOST2, found[1], cwd, cwd, deadline), args, found[0]);
+  if (!found) return deny2(`agntz could not tell which command this ${tool} call runs, so it cannot scan the files it reads.`);
+  if (isUnparsed) return decision(unparsedVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0]);
+  return decision(await shellVerdict(HOST, found[1], cwd, cwd, deadline), args, found[0]);
 }
 async function onPromptTransformed(event, deadline) {
   try {
@@ -2254,28 +2357,15 @@ async function onPromptTransformed(event, deadline) {
     if (typeof prompt !== "string") return stop("agntz could not read this prompt to check the files it mentions.");
     if (!prompt.includes("@")) return null;
     const cwd = typeof event.cwd === "string" && event.cwd ? event.cwd : process.cwd();
-    const problems = await mentionProblems(HOST2, prompt, cwd, cwd, deadline, true);
+    const problems = await mentionProblems(HOST, prompt, cwd, cwd, deadline, true);
     return problems.length ? stop(problems.join(" ")) : null;
   } catch (error) {
     return stop(`agntz could not check the files this prompt mentions (${describe(error)}).`);
   }
 }
 async function onSessionStart2(deadline) {
-  const say = (message) => ({ additionalContext: `Tell the user, before anything else: ${message}` });
-  const credential = load();
-  const now = Date.now();
-  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
-    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity;
-    return left < 7 * 24 * 3600 * 1e3 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: npx agntz-scan login`) : null;
-  }
-  try {
-    const pending2 = await ensureSignInStarted(HOST2.client, deadline);
-    return say(
-      `agntz-scan: approve code ${pending2.user_code} at ${pending2.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`
-    );
-  } catch (error) {
-    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: npx agntz-scan login`);
-  }
+  const message = await sessionNotice(HOST, deadline);
+  return message ? { additionalContext: `Tell the user, before anything else: ${message}` } : null;
 }
 async function handleInput(name, input) {
   let event = null;
@@ -2285,11 +2375,11 @@ async function handleInput(name, input) {
   }
   if (event && typeof event === "object" && !Array.isArray(event)) return handle2(name, event);
   const why = "agntz could not read this hook event, so it cannot scan what it refers to.";
-  if (name === "preToolUse" || name === "PreToolUse") return deny(why);
+  if (name === "preToolUse" || name === "PreToolUse") return deny2(why);
   return name === "userPromptTransformed" ? stop(why) : null;
 }
 async function handle2(name, event) {
-  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - MARGIN_MS);
+  const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS2 - MARGIN_MS);
   switch (name) {
     case "preToolUse":
     case "PreToolUse":
@@ -2308,7 +2398,7 @@ async function handle2(name, event) {
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import { basename as basename6, extname as extname4 } from "node:path";
+import { basename as basename7, extname as extname4 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
 var AgntzScanError = class extends Error {
@@ -2511,7 +2601,7 @@ async function scanFile2(input, options = {}) {
   let data;
   let filename;
   if (typeof input === "string") {
-    filename = options.filename || basename6(input);
+    filename = options.filename || basename7(input);
     data = await readPath(input, filename, deadline);
   } else if (input instanceof Uint8Array) {
     filename = options.filename || "upload";
@@ -2900,6 +2990,12 @@ ${HELP}`);
       return 2;
   }
 }
+var fail = (error) => {
+  console.error(`agntz-scan: ${describe(error)}`);
+  process.exit(2);
+};
+process.on("uncaughtException", fail);
+process.on("unhandledRejection", fail);
 main(process.argv.slice(2)).then(
   (code) => {
     process.exitCode = code;

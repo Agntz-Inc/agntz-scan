@@ -1,18 +1,23 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
 import { basename, extname } from 'node:path'
 import { describe } from '../api.ts'
-import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
-import { load } from '../credentials.ts'
-import { type Gate, gate, gateFile } from '../gate.ts'
+import { type Gate, gate } from '../gate.ts'
 import { ACCEPTED, projectWork, scope } from '../scope.ts'
 import { exists } from '../shell.ts'
-import { bounded, type Host, inside, mentionedPaths, mentionProblem, readVerdict, searchVerdict, shellVerdict, type Verdict } from './verdicts.ts'
+import { bounded, type Host, inside, mentionProblem, mentionProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, type Verdict } from './verdicts.ts'
 
-const HOST: Host = { client: 'Claude Code', agent: 'Claude', readTool: 'Read' }
-const CLIENT = HOST.client
+// The Claude plugin's hooks run in three hosts. Cursor (desktop) and Grok Build's terminal agent
+// load the Claude Code plugins enabled in ~/.claude/settings.json and run their hooks with their
+// own tool names and argument keys (observed 2026-12-30, Cursor 3.36.19 and grok 2.0.31). A tool
+// this handler did not know passed unscanned, so every known name of a read, a search and a shell
+// call is gated here, and a call our matcher selected that is none of them is refused. The
+// plugin's login skill is a slash command in all three.
+const CLAUDE: Host = { client: 'Claude Code', agent: 'Claude', readTool: 'Read', login: '/agntz-scan:login' }
+const CURSOR: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', login: '/agntz-scan:login', noAsk: true }
+const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', login: '/agntz-scan:login', mentions: 'grok' }
 
-/** The fields of a Claude Code hook event this integration reads. */
+/** The fields of a hook event this integration reads, as Claude Code, Cursor or grok send them. */
 export type HookEvent = {
   hook_event_name: string
   cwd?: string
@@ -20,37 +25,130 @@ export type HookEvent = {
   tool_input?: Record<string, unknown>
   prompt?: string
   attachments?: { type?: string; media_type?: string; file_path?: string }[]
+  /** Cursor's version: sent by Cursor only. */
+  cursor_version?: string
+  /** Cursor's workspace folders, the first being the project. */
+  workspace_roots?: string[]
+  /** grok's own spelling of the event (`pre_tool_use`), beside the Claude one: sent by grok only. */
+  hookEventName?: string
+  /** grok: the absolute path a file tool opens, where the tool's own argument may be relative. */
+  resolvedPath?: string
 }
 
 type Output = Record<string, unknown> | null
 
-const projectDir = (event: HookEvent) => process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()
+function hostOf(event: HookEvent): Host {
+  if (typeof event.cursor_version === 'string') return CURSOR
+  if (typeof event.hookEventName === 'string') return GROK
+  return CLAUDE
+}
 
-/** Claude Code's PreToolUse output for a verdict; a redirect rewrites `key` to the sanitized copy. */
-function preToolUse(verdict: Verdict, input: Record<string, unknown>, key: string): Output {
+/**
+ * The project folders. Cursor sends its workspace folders (and no cwd on a tool call); it sets
+ * CLAUDE_PROJECT_DIR to the first only, so a file in another folder of the workspace is judged
+ * against the folder that holds it. Claude Code and grok set CLAUDE_PROJECT_DIR.
+ */
+function projectRoots(event: HookEvent, host: Host): string[] {
+  const roots = host === CURSOR ? (event.workspace_roots ?? []).filter((root) => typeof root === 'string' && root !== '') : []
+  return roots.length ? roots : [process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()]
+}
+
+type Kind = 'read' | 'search' | 'shell'
+
+/**
+ * Every name of the tools our matcher (`Read|Bash|Grep`) selects: Claude Code's, Cursor's (`Shell`)
+ * and grok's (`read_file`, `hashline_read`, `grep`, `hashline_grep`, `run_terminal_command`).
+ */
+const KINDS: Record<string, Kind> = {
+  Read: 'read',
+  read_file: 'read',
+  hashline_read: 'read',
+  Grep: 'search',
+  grep: 'search',
+  hashline_grep: 'search',
+  Bash: 'shell',
+  Shell: 'shell',
+  run_terminal_command: 'shell',
+}
+
+/**
+ * Where each kind may name its file or command across the three hosts. A call naming different
+ * files under two of them is refused: the hook cannot tell which one the tool opens.
+ */
+const KEYS: Record<Kind, string[]> = {
+  read: ['file_path', 'target_file', 'path'],
+  search: ['path', 'file_path'],
+  shell: ['command'],
+}
+
+/**
+ * Where a shell call runs, and whether the hook knows it. Claude Code's event cwd follows the
+ * shell. grok's shell keeps a `cd` from an earlier call while its event cwd stays the session
+ * folder (observed, 2.0.31). Cursor's shell also keeps its folder between calls, and a folder the
+ * call names (`cwd`, `working_directory`) may be overridden (Cursor forum, thread 158937). So for
+ * both the folder is unknown, and a relative name of a type we scan is refused.
+ */
+function shellFolder(event: HookEvent, host: Host, root: string): { cwd: string; known: boolean } {
+  return { cwd: event.cwd || root, known: host === CLAUDE }
+}
+
+function deny(reason: string): Output {
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } }
+}
+
+/**
+ * The PreToolUse output for a verdict; a redirect rewrites every key that named the file to the
+ * sanitized copy, so none still points at the original. Cursor lets a call through when told to
+ * ask, so there a file to review is refused.
+ */
+function preToolUse(host: Host, verdict: Verdict, input: Record<string, unknown>, keys: string[]): Output {
   if (!verdict) return null
+  if (verdict.decision === 'ask' && host.noAsk) {
+    return deny(`${verdict.reason} ${host.agent} cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`)
+  }
   const output: Record<string, unknown> = { hookEventName: 'PreToolUse', permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason }
   if (verdict.readFrom) {
-    output.updatedInput = { ...input, [key]: verdict.readFrom }
+    const copy = verdict.readFrom
+    output.updatedInput = { ...input, ...Object.fromEntries(keys.map((key) => [key, copy])) }
     output.additionalContext = verdict.reason
   }
   return { hookSpecificOutput: output }
 }
 
 async function onTool(event: HookEvent, deadline: number): Promise<Output> {
+  const host = hostOf(event)
+  const tool = event.tool_name ?? ''
+  const kind = KINDS[tool]
+  // Our matcher selects only these tools in Claude Code; Cursor and grok widen it with their
+  // aliases. A selected tool we do not know may read a file, so it is refused, not passed.
+  if (!kind) return deny(`agntz does not know the ${tool || 'unnamed'} tool, so it cannot scan what it reads.`)
   const input = event.tool_input ?? {}
-  const cwd = event.cwd || process.cwd()
-  const root = projectDir(event)
-  switch (event.tool_name) {
-    case 'Read':
-      return typeof input.file_path === 'string' ? preToolUse(await readVerdict(HOST, input.file_path, cwd, root, deadline), input, 'file_path') : null
-    case 'Grep':
-      return typeof input.path === 'string' ? preToolUse(await searchVerdict(HOST, input.path, cwd, root, deadline), input, 'path') : null
-    case 'Bash':
-      return typeof input.command === 'string' ? preToolUse(await shellVerdict(HOST, input.command, cwd, root, deadline), input, 'command') : null
-    default:
-      return null
+  const roots = projectRoots(event, host)
+  const root = roots[0] as string
+  const named = KEYS[kind].filter((name) => typeof input[name] === 'string' && input[name] !== '')
+  if (new Set(named.map((name) => input[name])).size > 1) {
+    return deny(`agntz could not tell which file this ${tool} call opens (it names ${named.join(' and ')}), so it cannot scan it first.`)
   }
+  // grok resolves a file tool's path itself (`~`, `file://`, `..`) and names the result; gate that.
+  const resolved = host === GROK && kind !== 'shell' && typeof event.resolvedPath === 'string' && event.resolvedPath !== '' ? event.resolvedPath : undefined
+  const key = named[0]
+  if (!key && !resolved) {
+    // A search with no path searches the project (accepted, as for Claude's Grep).
+    if (kind === 'search') return null
+    return deny(`agntz could not tell which ${kind === 'read' ? 'file' : 'command'} this ${tool} call ${kind === 'read' ? 'reads' : 'runs'}, so it cannot scan it first.`)
+  }
+  if (kind === 'shell') {
+    const { cwd, known } = shellFolder(event, host, root)
+    return preToolUse(host, await shellVerdict(host, input[key as string] as string, cwd, roots, deadline, known), input, named)
+  }
+  const target = resolved ?? (input[key as string] as string)
+  const cwd = event.cwd || root
+  if (kind === 'read') {
+    // A redirect needs the argument to rewrite: a read grok resolved without one is refused.
+    if (!key) return deny(`agntz could not tell which argument of this ${tool} call names its file, so it cannot redirect it to the copy.`)
+    return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, named)
+  }
+  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, named)
 }
 
 /**
@@ -133,16 +231,16 @@ function svgRoot(text: string): boolean {
  * another type (source code) is left alone; a nameless one is scanned as bytes. One that is not on
  * disk stops the prompt.
  */
-async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[number], root: string, deadline: number): Promise<Gate> {
+async function attachmentGate(host: Host, attachment: NonNullable<HookEvent['attachments']>[number], root: string, deadline: number): Promise<Gate> {
   const kind = attachment.type ?? 'file'
   const label = `the pasted ${kind}`
   const path = attachment.file_path
   if (!path || !exists(path)) {
-    return { kind: 'deny', reason: `agntz could not check a pasted ${kind}: Claude Code did not leave it on disk. Save it as a file and mention it instead.` }
+    return { kind: 'deny', reason: `agntz could not check a pasted ${kind}: ${host.client} did not leave it on disk. Save it as a file and mention it instead.` }
   }
   const found = scope(path, root)
   if (found && 'problem' in found) return { kind: 'deny', reason: `agntz did not scan ${label}: ${found.problem}.` }
-  if (found) return gate(found.path, found.type, CLIENT, deadline, label, basename(path))
+  if (found) return gate(found.path, found.type, host.client, deadline, label, basename(path))
   // Not a name we scan. Claude Code calls it an image or a PDF: that cannot be uploaded if it is
   // project work or source code, nor let through unchecked, so it is refused.
   const media = attachment.media_type
@@ -176,62 +274,62 @@ async function attachmentGate(attachment: NonNullable<HookEvent['attachments']>[
   // one, also when Claude Code's type for it agrees with its bytes.
   const dotfile = [target, path].every((name) => extname(name) === '') && basename(target).startsWith('.')
   const agrees = sniffed !== null && sniffed !== 'application/octet-stream' && (!media || media === sniffed) && (attachment.type !== 'image' || sniffed.startsWith('image/'))
-  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, CLIENT, deadline, label, basename(path))
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, host.client, deadline, label, basename(path))
   if (work || named) {
     return claimed ? { kind: 'deny', reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: 'pass' }
   }
   // A nameless file: its bytes decide the type when they show one, then Claude Code's media type.
   const type = sniffed ?? (media && ACCEPTED[media] ? media : 'application/octet-stream')
-  return gate(target, type, CLIENT, deadline, label, basename(path))
+  return gate(target, type, host.client, deadline, label, basename(path))
 }
 
+/**
+ * `@` mentions and pasted files. grok inlines an `@` file into the prompt with no read call
+ * (observed), so there a mentioned file of a type we scan that cannot be looked up stops the prompt.
+ * Past the deadline no new check starts: the file is refused.
+ */
 async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
-  const cwd = event.cwd || process.cwd()
-  const root = projectDir(event)
-  type Item = { label: string; run: () => Promise<Gate | null> }
-  const items: Item[] = [
-    ...mentionedPaths(event.prompt ?? '', cwd).map((path) => ({ label: path, run: () => gateFile(path, root, CLIENT, deadline) })),
-    ...(event.attachments ?? []).map((attachment) => ({ label: `the pasted ${attachment.type ?? 'file'}`, run: () => attachmentGate(attachment, root, deadline) })),
-  ]
-  const results = await bounded(items, 2, async (item) => {
-    const result = await item.run()
-    return result && mentionProblem(HOST, item.label, result)
+  const host = hostOf(event)
+  const roots = projectRoots(event, host)
+  const cwd = event.cwd || (roots[0] as string)
+  const pasted = await bounded(event.attachments ?? [], 2, async (attachment) => {
+    const label = `the pasted ${attachment.type ?? 'file'}`
+    if (Date.now() >= deadline) return `agntz ran out of time before checking ${label}, so it may not be sent.`
+    const root = attachment.file_path ? rootOf(attachment.file_path, roots) : (roots[0] as string)
+    return mentionProblem(host, label, await attachmentGate(host, attachment, root, deadline))
   })
-  const problems = results.filter((text): text is string => Boolean(text))
+  const problems = [...(await mentionProblems(host, event.prompt ?? '', cwd, roots, deadline, host === GROK)), ...pasted].filter((text): text is string => Boolean(text))
   return problems.length ? { decision: 'block', reason: `agntz stopped this prompt. ${problems.join(' ')}` } : null
 }
 
-async function onSessionStart(deadline: number): Promise<Output> {
-  const credential = load()
-  const now = Date.now()
-  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
-    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
-    if (left < 7 * 24 * 3600 * 1000) {
-      return { systemMessage: `agntz-scan: this machine's token expires ${credential.expires_at}. Run /agntz-scan:login to renew it.` }
-    }
-    return null
-  }
-  try {
-    const pending = await ensureSignInStarted(CLIENT, deadline)
-    return {
-      systemMessage: `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before Claude reads them. Until then, PDFs, images and archives are not read.`,
-    }
-  } catch (error) {
-    return { systemMessage: `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run /agntz-scan:login.` }
-  }
+async function onSessionStart(host: Host, deadline: number): Promise<Output> {
+  const message = await sessionNotice(host, deadline)
+  if (!message) return null
+  // Cursor delivers only `additional_context` from a session hook, and to the model, not the screen.
+  return host === CURSOR ? { additional_context: `Tell the user, before anything else: ${message}` } : { systemMessage: message }
 }
 
+/** `timeout` of the plugin's hooks file. */
+const HOOK_TIMEOUT_MS = 180_000
+
 export async function handle(event: HookEvent): Promise<Output> {
-  // One deadline for the whole hook, inside the 180 s Claude Code gives it, so a slow scan ends in
-  // a denial that names the scan rather than a killed hook.
-  const deadline = Date.now() + scanDeadlineMs()
+  // One deadline for the whole hook, inside the 180 s timeout of our hooks file, so a slow scan
+  // ends in a denial that names the scan rather than a killed hook. Cursor lets a call through
+  // when it times a hook out (it ignores `onFailure`), so there the deadline keeps the 60 s margin
+  // Copilot's does: a check admitted just before it may still run git lookups and keyring calls.
+  const host = hostOf(event)
+  const deadline = Date.now() + (host === CURSOR ? Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 60_000) : scanDeadlineMs())
+  // Cursor may name the event in its own spelling when it runs a Claude plugin's hook.
   switch (event.hook_event_name) {
     case 'PreToolUse':
+    case 'preToolUse':
       return onTool(event, deadline)
     case 'UserPromptSubmit':
+    case 'beforeSubmitPrompt':
       return onPrompt(event, deadline)
     case 'SessionStart':
-      return onSessionStart(Date.now() + 15_000)
+    case 'sessionStart':
+      return onSessionStart(host, Date.now() + 15_000)
     default:
       return null
   }

@@ -10,10 +10,8 @@
 // hook said nothing: a deny or a redirect after a progress line let the original file through
 // (observed live, 2026-12-30). The hook writes exactly one JSON object.
 import { describe } from '../api.ts'
-import { ensureSignInStarted } from '../auth.ts'
 import { scanDeadlineMs } from '../config.ts'
-import { load } from '../credentials.ts'
-import { type Host, mentionProblems, readVerdict, searchManyVerdict, searchVerdict, shellVerdict, unparsedVerdict, type Verdict } from './verdicts.ts'
+import { type Host, mentionProblems, readVerdict, searchManyVerdict, searchVerdict, sessionNotice, shellVerdict, unparsedVerdict, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'GitHub Copilot', agent: 'Copilot', readTool: 'view' }
 
@@ -151,21 +149,8 @@ async function onPromptTransformed(event: CopilotEvent, deadline: number): Promi
 async function onSessionStart(deadline: number): Promise<Output> {
   // Copilot reads only `additionalContext` from sessionStart, and it reaches the model, not the
   // screen: the model is asked to pass it on.
-  const say = (message: string): Output => ({ additionalContext: `Tell the user, before anything else: ${message}` })
-  const credential = load()
-  const now = Date.now()
-  if (credential && (!credential.expires_at || Date.parse(credential.expires_at) > now)) {
-    const left = credential.expires_at ? Date.parse(credential.expires_at) - now : Infinity
-    return left < 7 * 24 * 3600 * 1000 ? say(`agntz-scan: this machine's token expires ${credential.expires_at}. Run: npx agntz-scan login`) : null
-  }
-  try {
-    const pending = await ensureSignInStarted(HOST.client, deadline)
-    return say(
-      `agntz-scan: approve code ${pending.user_code} at ${pending.verification_uri_complete} to scan files before Copilot reads them. Until then, PDFs, images and archives are not read.`,
-    )
-  } catch (error) {
-    return say(`agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: npx agntz-scan login`)
-  }
+  const message = await sessionNotice(HOST, deadline)
+  return message ? { additionalContext: `Tell the user, before anything else: ${message}` } : null
 }
 
 /**
