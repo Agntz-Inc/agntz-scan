@@ -243,11 +243,19 @@ export async function releasedCopy(path: string, deadline: number): Promise<'rel
   }
   const actual = fileSha256(path)
   if (!actual) return null
-  const entry = names.map((name) => readJson<Entry>(join(scansDir, name))).find((candidate) => candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual)
+  let entry: Entry | null = null
+  for (const name of names) {
+    const candidate = readJson<Entry>(join(scansDir, name))
+    if (candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual) {
+      entry = candidate
+      break
+    }
+  }
   if (!entry) return null
   try {
     const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline })
-    return scan.status === 'succeeded' && wantsCopy(scan) ? 'released' : 'withdrawn'
+    // The recommendation is advice; the release is what was handed on.
+    return scan.status === 'succeeded' && wantsCopy(scan) && releasesRecommended(scan) ? 'released' : 'withdrawn'
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return 'withdrawn'
     throw error

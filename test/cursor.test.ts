@@ -154,6 +154,8 @@ describe('Cursor beforeReadFile', () => {
     const gets = api.count('GET /scans/msr_')
     assert.deepEqual((await handle(undefined, readFile(copy))).output, { permission: 'allow' })
     assert.equal(api.count('GET /scans/msr_'), gets + 1)
+    ;(api.scripts.default as { released?: boolean }).released = false
+    assert.match(String((await handle(undefined, readFile(copy))).output.user_message), /no longer releases/)
     api.unauthorized = true
     assert.equal((await handle(undefined, readFile(copy))).output.permission, 'deny')
   })

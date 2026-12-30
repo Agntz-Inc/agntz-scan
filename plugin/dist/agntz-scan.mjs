@@ -758,11 +758,18 @@ async function releasedCopy(path, deadline) {
   }
   const actual = fileSha256(path);
   if (!actual) return null;
-  const entry = names.map((name) => readJson(join5(scansDir, name))).find((candidate) => candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual);
+  let entry = null;
+  for (const name of names) {
+    const candidate = readJson(join5(scansDir, name));
+    if (candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual) {
+      entry = candidate;
+      break;
+    }
+  }
   if (!entry) return null;
   try {
     const scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
-    return scan2.status === "succeeded" && wantsCopy(scan2) ? "released" : "withdrawn";
+    return scan2.status === "succeeded" && wantsCopy(scan2) && releasesRecommended(scan2) ? "released" : "withdrawn";
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return "withdrawn";
     throw error;
