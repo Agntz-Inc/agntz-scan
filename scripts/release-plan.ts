@@ -56,6 +56,20 @@ export function bumpBase(current: string, released: string[]): string {
   return released.filter(isPlain).reduce((top, version) => (compareVersions(version, top) > 0 ? version : top), current)
 }
 
+/** A `v*` tag: the version it names, its commit, and that commit's package.json version. */
+export type ReleaseTag = { version: string; onMainLine: boolean; packageVersion: string | null }
+
+/**
+ * The tags that are releases: on main's first-parent line, carrying the version they name. Any
+ * other stops the plan by name, as the tag job does: bumping from a stray tag (on a branch's
+ * commit, or naming another version) could jump the version.
+ */
+export function releasedVersions(tags: ReleaseTag[]): string[] {
+  const bad = tags.filter((tag) => !tag.onMainLine || tag.packageVersion !== tag.version)
+  if (bad.length) throw new Error(`these tags are not releases of main and need an administrator: ${bad.map((tag) => `v${tag.version}`).join(', ')}`)
+  return tags.map((tag) => tag.version)
+}
+
 /**
  * Given the version at each commit of a first-parent line, newest first, the index of the commit
  * that set the newest one: the oldest of the run of commits carrying it. A whitespace-only or
@@ -149,10 +163,15 @@ function plan(current: string, labels: string[]): void {
     prs: JSON.parse(run('gh', ['api', `repos/${repo}/commits/${sha}/pulls`, '--jq', '[.[] | select(.merged_at != null and .base.ref == "main") | {number, title}]'])) as Pr[],
   }))
   const { prs, direct } = landedSince(commits)
-  const released = run('git', ['tag', '--list', 'v*'])
+  const mainLine = new Set(run('git', ['rev-list', '--first-parent', 'HEAD']).split('\n'))
+  const tags: ReleaseTag[] = run('git', ['tag', '--list', 'v*'])
     .split('\n')
-    .map((tag) => tag.slice(1))
-  const next = nextVersion(bumpBase(current, released), bumpOf(labels))
+    .filter(Boolean)
+    .map((tag) => {
+      const sha = run('git', ['rev-parse', `${tag}^{commit}`])
+      return { version: tag.slice(1), onMainLine: mainLine.has(sha), packageVersion: versionAt(sha) }
+    })
+  const next = nextVersion(bumpBase(current, releasedVersions(tags)), bumpOf(labels))
   writeFileSync('release-pr-body.md', releaseBody(next, prs, direct))
   out('action=update')
   out(`next=${next}`)

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { bumpBase, bumpOf, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
+import { bumpBase, bumpOf, isPlain, landedSince, nextVersion, releasedVersions, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
 
 describe('release plan', () => {
   test('the next version is a patch unless a label asks for a minor or major step', () => {
@@ -15,6 +15,13 @@ describe('release plan', () => {
     assert.equal(nextVersion(bumpBase('0.2.4', released), 'minor'), '0.4.0')
     assert.equal(nextVersion(bumpBase('0.3.0', ['0.2.10', '0.3.0']), 'patch'), '0.3.1')
     assert.equal(bumpBase('0.2.4', ['0.2.3', '0.2.10']), '0.2.10')
+  })
+
+  test('a stray tag (on a branch commit, or naming another version) stops the plan instead of moving the version', () => {
+    const good = { version: '0.2.4', onMainLine: true, packageVersion: '0.2.4' }
+    assert.deepEqual(releasedVersions([good]), ['0.2.4'])
+    assert.throws(() => releasedVersions([good, { version: '3.0.0', onMainLine: false, packageVersion: '0.2.4' }]), /v3\.0\.0/)
+    assert.throws(() => releasedVersions([good, { version: '0.2.3', onMainLine: true, packageVersion: '0.2.2' }]), /v0\.2\.3/)
   })
 
   test('a prerelease on main is left for a person to bump', () => {
