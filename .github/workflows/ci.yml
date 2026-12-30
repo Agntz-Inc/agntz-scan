@@ -4,8 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  # Release PR starts it on release/next, whose pushes (GITHUB_TOKEN) start no workflow.
-  workflow_dispatch:
 
 permissions:
   contents: read

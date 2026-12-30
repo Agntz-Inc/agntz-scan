@@ -386,15 +386,20 @@ Two people act: whoever merges the release pull request, and a maintainer who ap
 
 1. After each merge to `main`, the `Release PR` workflow keeps the branch `release/next` one
    commit ahead of `main`: "Release x.y.z", with the version set in every place that carries it
-   (`node scripts/bump-version.mjs`), the bundle rebuilt, and a message listing what was merged
-   since the last release. Do not push to `release/next` yourself: the workflow replaces it.
+   (`node scripts/bump-version.mjs`), the bundle rebuilt, and a message listing the pull requests
+   merged since the last release. Do not push to `release/next` yourself: the workflow replaces it.
 2. When you want to release, open the pull request from `release/next` (the run's summary links
    it; GitHub fills in the title and description from the commit) and label it `infra`. The
    organization does not let workflows open pull requests, so this is a person's click. Once it is
-   open, the workflow keeps its title and description current. The next version is a patch; add
-   the label `release:minor` or `release:major` for a larger step and the branch is redone.
-3. Merge it. The workflow tags the merge commit `v<x.y.z>` and starts the `Release` workflow on
-   that tag.
+   open, the workflow keeps its title and description current; after it updates the branch, CI on
+   the pull request may wait for approval in the merge box (`Release` runs every check again
+   anyway). The next version is a patch; add the label `release:minor` or `release:major` for a
+   larger step and the branch is redone.
+3. Merge it. The workflow tags the commit on `main` that set the version `v<x.y.z>` and starts
+   the `Release` workflow on that tag. It works from `main`'s state rather than from the merge
+   event, so if its run was dropped or failed, re-running `Release PR` (Actions → Release PR →
+   Run workflow) tags the version and starts a `Release` that never ran. A `Release` run that
+   failed is re-run itself.
 4. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
    the checks and packs the tarball in a job with no npm credential, then stages that tarball with
    `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
@@ -405,15 +410,18 @@ Two people act: whoever merges the release pull request, and a maintainer who ap
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
    - the file list and the SHASUM printed by the workflow's "Pack" step;
-   - the publisher: GitHub Actions, this repository, the tag's ref.
+   - the publisher: GitHub Actions, this repository, the tag's ref, and that the tagged commit is
+     on `main` (the provenance names it). A workflow on any branch can create a release tag, so
+     this check is the one that keeps a commit outside `main` from being published.
 
    Then they approve with 2FA. Nothing is installable before that. After a stable release, move
    `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).
 
-A prerelease, or a release outside this flow, still works by hand: set the version with
-`node scripts/bump-version.mjs <x.y.z>`, run `npm run build`, merge, then a maintainer pushes the
-tag `v<x.y.z>` on the merge commit. Any pull request that changes the version releases it when
-merged, since the workflow tags a version on `main` that has no tag yet.
+Any pull request that changes the version releases it when merged: the workflow tags a version on
+`main` that has no tag yet. That is how to choose a version yourself, a prerelease
+(`0.3.0-rc.1`) included: `node scripts/bump-version.mjs <version>`, `npm run build`, merge. While
+`main` carries a prerelease, the workflow leaves `release/next` alone until a plain version is set
+the same way.
 
 #### One-time setup
 
@@ -423,9 +431,12 @@ release tag or use its environment:
 - GitHub, repository settings:
   - a tag ruleset on `v*` that restricts updating and deleting those tags to maintainers, and a
     second one restricting their creation to maintainers and the GitHub Actions app, so the
-    `Release PR` workflow can tag a merged release but not move or delete a tag. Any workflow
-    running on `main` with `contents: write` can then create a release tag, which only stages a
-    version for approval;
+    `Release PR` workflow can tag a merged release but not move or delete a tag. The bypass
+    belongs to the app, not to one workflow or branch: anyone with write access can push a
+    workflow that creates a release tag, or change the version on `main`, and so stage a release.
+    Staging publishes nothing; the approval on npm, with its check that the commit is on `main`,
+    is what gates a release;
+  - the labels `release:minor` and `release:major`;
   - the `npm` environment, with deployment limited to tags matching `v*`.
 - npm, package settings → Trusted publishing: GitHub Actions with organization `Agntz-Inc`,
   repository `agntz-scan`, workflow `release.yml`, environment `npm`, and `npm stage publish` as
