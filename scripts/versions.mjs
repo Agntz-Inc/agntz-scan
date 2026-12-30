@@ -12,10 +12,15 @@ const json = (path) => JSON.parse(readFileSync(path, 'utf8'))
  * `pattern` (two groups around the value) does not match exactly once.
  */
 function replaceVersion(path, pattern, version) {
-  const text = readFileSync(path, 'utf8')
-  const matches = text.match(new RegExp(pattern.source, `${pattern.flags.replace('g', '')}g`)) ?? []
-  if (matches.length !== 1) throw new Error(`${path}: expected one version to set, found ${matches.length}`)
-  writeFileSync(path, text.replace(pattern, `$1${version}$2`))
+  const problem = layoutProblem(path, pattern)
+  if (problem) throw new Error(problem)
+  writeFileSync(path, readFileSync(path, 'utf8').replace(pattern, `$1${version}$2`))
+}
+
+/** Why bump-version could not set the version in `path` with `pattern`, or null. */
+function layoutProblem(path, pattern) {
+  const matches = readFileSync(path, 'utf8').match(new RegExp(pattern.source, `${pattern.flags.replace('g', '')}g`)) ?? []
+  return matches.length === 1 ? null : `${path}: expected one version line bump-version can set, found ${matches.length} (keep the two-space layout)`
 }
 
 /** The top-level `"version"`: the only key indented by exactly two spaces in these files. */
@@ -26,7 +31,10 @@ const jsonVersion = (path) => ({
   path,
   read: () => json(path).version,
   write: (version) => replaceVersion(path, TOP_LEVEL, version),
+  problem: () => layoutProblem(path, TOP_LEVEL),
 })
+
+const LOCK_ROOT = /^( {4}"": \{\n(?: {6}.*\n)*? {6}"version": ")[^"]*(")/m
 
 export const PLACES = [
   jsonVersion('package.json'),
@@ -35,7 +43,8 @@ export const PLACES = [
     path: 'package-lock.json packages[""]',
     read: () => json('package-lock.json').packages?.['']?.version,
     // The root package's entry: `"": {` and its keys, six spaces in, up to its own version.
-    write: (version) => replaceVersion('package-lock.json', /^( {4}"": \{\n(?: {6}.*\n)*? {6}"version": ")[^"]*(")/m, version),
+    write: (version) => replaceVersion('package-lock.json', LOCK_ROOT, version),
+    problem: () => layoutProblem('package-lock.json', LOCK_ROOT),
   },
   jsonVersion('plugin/.claude-plugin/plugin.json'),
   jsonVersion('plugin/plugin.json'),

@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { bumpOf, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
+import { bumpOf, firstUnused, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
 
 describe('release plan', () => {
   test('the next version is a patch unless a label asks for a minor or major step', () => {
     assert.equal(nextVersion('0.2.4', bumpOf([])), '0.2.5')
     assert.equal(nextVersion('0.2.4', bumpOf(['infra', 'release:minor'])), '0.3.0')
     assert.equal(nextVersion('0.2.4', bumpOf(['release:minor', 'release:major'])), '1.0.0')
+  })
+
+  test('after a version was rolled back on main, the plan skips versions already released', () => {
+    const released = new Set(['0.2.4', '0.2.5'])
+    assert.equal(firstUnused(nextVersion('0.2.3', 'patch'), (v) => released.has(v)), '0.2.6')
+    assert.equal(firstUnused('0.3.0', (v) => released.has(v)), '0.3.0')
   })
 
   test('a prerelease on main is left for a person to bump', () => {

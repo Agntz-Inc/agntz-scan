@@ -60,10 +60,15 @@ jobs:
           version=$(jq -r .version package.json)
           tag="v$version"
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            # Released before (a revert back to it leaves it in place): it must be a commit of main.
+            # Released before (a revert back to it leaves it in place): it must be a commit on
+            # main's first-parent line that carries this version.
             sha=$(git rev-parse "refs/tags/$tag^{commit}")
-            if ! git merge-base --is-ancestor "$sha" HEAD; then
-              echo "::error::$tag points at $sha, which is not on main. An administrator must look at it."
+            if ! git rev-list --first-parent HEAD | grep -qx "$sha"; then
+              echo "::error::$tag points at $sha, which is not a commit of main's own line. An administrator must look at it."
+              exit 1
+            fi
+            if [ "$(git show "$sha:package.json" | jq -r .version)" != "$version" ]; then
+              echo "::error::$tag points at $sha, whose package.json is not $version. An administrator must move the tag."
               exit 1
             fi
           else

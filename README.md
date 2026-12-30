@@ -411,11 +411,13 @@ Two people act: whoever merges the release pull request, and a maintainer who ap
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
    - the file list and the SHASUM printed by the workflow's "Pack" step;
-   - the publisher: GitHub Actions, this repository, the tag's ref; and that the tag's commit is
-     on `main`, on GitHub itself rather than in the run's log (the tagged commit's own
-     `release.yml` ran it): the commit's page lists `main`, or `git merge-base --is-ancestor
-     v<x.y.z> origin/main` succeeds. A workflow on any branch can create a release tag, so this
-     check is the one that keeps a commit outside `main` from being published.
+   - the publisher: GitHub Actions, this repository, the tag's ref; and that the commit the
+     package was built from is a commit of `main` itself, not of a branch merged into it. Take
+     that commit from the `Release` run's page header on GitHub (not from its log: the tagged
+     commit's own `release.yml` wrote that), check the tag still points at it, and check it is on
+     `main`'s first-parent line: `git fetch origin --tags && git rev-list --first-parent
+     origin/main | grep -qx <commit>`. A workflow on any branch can create a release tag, so this
+     check is the one that keeps other code from being published.
 
    Then they approve with 2FA. Nothing is installable before that. After a stable release, move
    `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).

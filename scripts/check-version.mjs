@@ -16,4 +16,10 @@ if (wrong.length) {
   for (const [path, version] of wrong) console.error(`  ${path}: ${version ?? 'not found'}`)
   process.exit(1)
 }
+// CI runs this on every pull request, so a file bump-version.mjs could not edit fails here, not at release time.
+const unwritable = PLACES.map((place) => place.problem?.()).filter(Boolean)
+if (unwritable.length) {
+  for (const problem of unwritable) console.error(problem)
+  process.exit(1)
+}
 console.log(`version ${want}`)

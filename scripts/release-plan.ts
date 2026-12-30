@@ -39,6 +39,16 @@ export function nextVersion(current: string, bump: Bump): string {
 export const bumpOf = (labels: string[]): Bump => (labels.includes('release:major') ? 'major' : labels.includes('release:minor') ? 'minor' : 'patch')
 
 /**
+ * `next`, or the first patch after it that has no tag: after a version was rolled back on main,
+ * the plain next one may have been released already.
+ */
+export function firstUnused(next: string, tagged: (version: string) => boolean): string {
+  let version = next
+  while (tagged(version)) version = nextVersion(version, 'patch')
+  return version
+}
+
+/**
  * Given the version at each commit of a first-parent line, newest first, the index of the commit
  * that set the newest one: the oldest of the run of commits carrying it. A whitespace-only or
  * unrelated edit to package.json is not a change of version.
@@ -131,7 +141,15 @@ function plan(current: string, labels: string[]): void {
     prs: JSON.parse(run('gh', ['api', `repos/${repo}/commits/${sha}/pulls`, '--jq', '[.[] | select(.merged_at != null and .base.ref == "main") | {number, title}]'])) as Pr[],
   }))
   const { prs, direct } = landedSince(commits)
-  const next = nextVersion(current, bumpOf(labels))
+  const tagged = (version: string) => {
+    try {
+      run('git', ['rev-parse', '-q', '--verify', `refs/tags/v${version}`])
+      return true
+    } catch {
+      return false
+    }
+  }
+  const next = firstUnused(nextVersion(current, bumpOf(labels)), tagged)
   writeFileSync('release-pr-body.md', releaseBody(next, prs, direct))
   out('action=update')
   out(`next=${next}`)
