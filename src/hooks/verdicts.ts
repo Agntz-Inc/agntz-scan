@@ -11,9 +11,10 @@ import { exists, home, readPaths } from '../shell.ts'
 
 /**
  * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, how
- * its user signs in (default: the CLI), and `noAsk` when it cannot ask the user to confirm a read.
+ * its user signs in (default: the CLI), `noAsk` when it cannot ask the user to confirm a read, and
+ * `mentions: 'grok'` when it reads `@` mentions in grok's syntax.
  */
-export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true }
+export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true; mentions?: 'grok' }
 
 /**
  * The project folders: one, or a workspace's several. What lies in none of them is outside the
@@ -35,22 +36,33 @@ function canonical(path: string): string {
 }
 
 /**
- * The project folder that holds `path`, the deepest when they nest; else the first. Compared with
- * links resolved, so a folder opened through a link still holds the files named by their real path.
+ * The project folder that holds `path`, the deepest when they nest; else the first. Decided on
+ * real paths (links resolved), where the file's bytes are; only when no folder holds the real path
+ * does the spelling decide.
  */
 export function rootOf(path: string, roots: Roots): string {
   if (typeof roots === 'string') return roots
-  const real = canonical(path)
-  let best: string | undefined
-  let depth = -1
-  for (const root of roots) {
-    const realRoot = canonical(root)
-    if ((inside(path, root) || inside(real, realRoot)) && realRoot.length > depth) {
-      best = root
-      depth = realRoot.length
+  const deepest = (holds: (root: string) => string | null): string | undefined => {
+    let best: string | undefined
+    let depth = -1
+    for (const root of roots) {
+      const at = holds(root)
+      if (at !== null && at.length > depth) {
+        best = root
+        depth = at.length
+      }
     }
+    return best
   }
-  return best ?? (roots[0] as string)
+  const real = canonical(path)
+  return (
+    deepest((root) => {
+      const realRoot = canonical(root)
+      return inside(real, realRoot) ? realRoot : null
+    }) ??
+    deepest((root) => (inside(path, root) ? root : null)) ??
+    (roots[0] as string)
+  )
 }
 
 /**
@@ -227,26 +239,20 @@ export async function sessionNotice(host: Host, deadline: number): Promise<strin
 }
 
 /**
- * The files each `@` mention in a prompt may name; agents inline those files without a read call.
- * Agents read the same text differently: `#L5-10` is a line range for Claude Code and Copilot,
- * `:5-10` one for grok, and grok's `@!name` names `name`. Elsewhere those characters may be part
- * of a file's name. So a mention whose name carries one gives both readings, and each is checked.
+ * `@path` mentions in a prompt; agents inline those files without a read call. A line range is
+ * dropped from the name as the agent reads it: `#L5-10` for Claude Code and Copilot, `:5-10` for
+ * grok, whose `@!name` also names `name`. Elsewhere a `!` or a `:` is part of the file's name.
  */
-export function mentionCandidates(prompt: string, cwd: string): string[][] {
-  const mentions: string[][] = []
+export function mentionedPaths(prompt: string, cwd: string, syntax?: 'grok'): string[] {
+  const paths: string[] = []
   // Plain, in brackets or quotes, or wrapped in `<…>` or backticks, which Copilot also expands.
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? '').replace(/[.,;:!?]+$/, '')
-    const plain = raw.replace(/^!/, '').replace(/(#L?|:)\d+(-\d+)?$/, '')
-    const names = [...new Set([raw, plain])].filter(Boolean)
-    if (names.length) mentions.push(names.map((name) => resolve(cwd, home(name))))
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(!?)(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
+    const bang = syntax === 'grok' ? '' : (match[1] ?? '')
+    const name = (bang + (match[2] ?? match[3] ?? '')).replace(/[.,;:!?]+$/, '')
+    const raw = name.replace(syntax === 'grok' ? /:\d+(-\d+)?$/ : /#L?\d+(-\d+)?$/, '')
+    if (raw && raw !== '!') paths.push(resolve(cwd, home(raw)))
   }
-  return mentions
-}
-
-/** Every file the `@` mentions in a prompt may name. */
-export function mentionedPaths(prompt: string, cwd: string): string[] {
-  return [...new Set(mentionCandidates(prompt, cwd).flat())]
+  return paths
 }
 
 /** Why a mentioned or pasted file stops the prompt, or null when it may go through. */
@@ -271,27 +277,14 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
  * inlined the file by the time the hook runs.
  */
 export async function mentionProblems(host: Host, prompt: string, cwd: string, roots: Roots, deadline: number, strict = false): Promise<string[]> {
-  const mentions = mentionCandidates(prompt, cwd)
-  const checks = await bounded([...new Set(mentions.flat())], 2, async (path) => {
+  const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline)
-    if (result) return { path, problem: mentionProblem(host, path, result), known: true }
+    if (result) return mentionProblem(host, path, result)
     // Nothing to scan. A document, image or archive always is in scope when it can be opened, so
     // here it could not be; text is out of scope when tracked, so it must at least still exist.
     const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname(path).toLowerCase())?.startsWith('text/')
-    return { path, problem: null, known: !media && exists(path) }
+    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`
+    return null
   })
-  const byPath = new Map(checks.map((check) => [check.path, check]))
-  const problems = new Set<string>()
-  for (const names of mentions) {
-    for (const name of names) {
-      const problem = byPath.get(name)?.problem
-      if (problem) problems.add(problem)
-    }
-    // A mention of a type we scan none of whose readings was checked or found may have been
-    // inlined unchecked.
-    if (strict && names.some((name) => IN_SCOPE_EXTENSION.test(name)) && !names.some((name) => byPath.get(name)?.known)) {
-      problems.add(`agntz could not check ${names.at(-1)}: it could not be found or opened.`)
-    }
-  }
-  return [...problems]
+  return results.filter((text): text is string => Boolean(text))
 }

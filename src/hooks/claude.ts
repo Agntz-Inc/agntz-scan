@@ -15,7 +15,7 @@ import { bounded, type Host, inside, mentionProblem, mentionProblems, readVerdic
 // plugin's login skill is a slash command in all three.
 const CLAUDE: Host = { client: 'Claude Code', agent: 'Claude', readTool: 'Read', login: '/agntz-scan:login' }
 const CURSOR: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', login: '/agntz-scan:login', noAsk: true }
-const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', login: '/agntz-scan:login' }
+const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', login: '/agntz-scan:login', mentions: 'grok' }
 
 /** The fields of a hook event this integration reads, as Claude Code, Cursor or grok send them. */
 export type HookEvent = {

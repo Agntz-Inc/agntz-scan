@@ -1569,7 +1569,9 @@ function readPaths(command, startCwd, startKnown = true) {
         const code = flag >= 0 ? words[flag + 1] : void 0;
         if (code !== void 0) {
           if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
-          else {
+          else if ((writersSeen > 0 || fetchedUnknown || fetched.size > 0 || copiedTrees.size > 0) && code.split(/[\s'"`;|&()<>]+/).some((word) => IN_SCOPE_EXTENSION.test(word))) {
+            unresolved.push("sh -c naming a file after a command that may write it");
+          } else {
             for (const cwd of cwds) {
               const inner = readPaths(code, cwd, cwdKnown);
               paths.push(...inner.paths);
@@ -1870,17 +1872,23 @@ function canonical(path) {
 }
 function rootOf(path, roots) {
   if (typeof roots === "string") return roots;
-  const real = canonical(path);
-  let best;
-  let depth = -1;
-  for (const root2 of roots) {
-    const realRoot = canonical(root2);
-    if ((inside2(path, root2) || inside2(real, realRoot)) && realRoot.length > depth) {
-      best = root2;
-      depth = realRoot.length;
+  const deepest = (holds) => {
+    let best;
+    let depth = -1;
+    for (const root2 of roots) {
+      const at = holds(root2);
+      if (at !== null && at.length > depth) {
+        best = root2;
+        depth = at.length;
+      }
     }
-  }
-  return best ?? roots[0];
+    return best;
+  };
+  const real = canonical(path);
+  return deepest((root2) => {
+    const realRoot = canonical(root2);
+    return inside2(real, realRoot) ? realRoot : null;
+  }) ?? deepest((root2) => inside2(path, root2) ? root2 : null) ?? roots[0];
 }
 function inside2(path, root2) {
   const rel = relative3(root2, path);
@@ -2003,15 +2011,15 @@ async function sessionNotice(host, deadline) {
     return `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: ${host.login ?? "npx agntz-scan login"}`;
   }
 }
-function mentionCandidates(prompt, cwd) {
-  const mentions = [];
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? "").replace(/[.,;:!?]+$/, "");
-    const plain = raw.replace(/^!/, "").replace(/(#L?|:)\d+(-\d+)?$/, "");
-    const names = [.../* @__PURE__ */ new Set([raw, plain])].filter(Boolean);
-    if (names.length) mentions.push(names.map((name) => resolve3(cwd, home(name))));
+function mentionedPaths(prompt, cwd, syntax) {
+  const paths = [];
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(!?)(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
+    const bang = syntax === "grok" ? "" : match[1] ?? "";
+    const name = (bang + (match[2] ?? match[3] ?? "")).replace(/[.,;:!?]+$/, "");
+    const raw = name.replace(syntax === "grok" ? /:\d+(-\d+)?$/ : /#L?\d+(-\d+)?$/, "");
+    if (raw && raw !== "!") paths.push(resolve3(cwd, home(raw)));
   }
-  return mentions;
+  return paths;
 }
 function mentionProblem(host, name, result) {
   switch (result.kind) {
@@ -2028,31 +2036,20 @@ function mentionProblem(host, name, result) {
   }
 }
 async function mentionProblems(host, prompt, cwd, roots, deadline, strict = false) {
-  const mentions = mentionCandidates(prompt, cwd);
-  const checks = await bounded([...new Set(mentions.flat())], 2, async (path) => {
+  const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline);
-    if (result) return { path, problem: mentionProblem(host, path, result), known: true };
+    if (result) return mentionProblem(host, path, result);
     const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
-    return { path, problem: null, known: !media && exists(path) };
+    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`;
+    return null;
   });
-  const byPath = new Map(checks.map((check) => [check.path, check]));
-  const problems = /* @__PURE__ */ new Set();
-  for (const names of mentions) {
-    for (const name of names) {
-      const problem = byPath.get(name)?.problem;
-      if (problem) problems.add(problem);
-    }
-    if (strict && names.some((name) => IN_SCOPE_EXTENSION.test(name)) && !names.some((name) => byPath.get(name)?.known)) {
-      problems.add(`agntz could not check ${names.at(-1)}: it could not be found or opened.`);
-    }
-  }
-  return [...problems];
+  return results.filter((text) => Boolean(text));
 }
 
 // src/hooks/claude.ts
 var CLAUDE = { client: "Claude Code", agent: "Claude", readTool: "Read", login: "/agntz-scan:login" };
 var CURSOR = { client: "Cursor", agent: "Cursor", readTool: "Read", login: "/agntz-scan:login", noAsk: true };
-var GROK = { client: "Grok Build", agent: "Grok", readTool: "read_file", login: "/agntz-scan:login" };
+var GROK = { client: "Grok Build", agent: "Grok", readTool: "read_file", login: "/agntz-scan:login", mentions: "grok" };
 function hostOf(event) {
   if (typeof event.cursor_version === "string") return CURSOR;
   if (typeof event.hookEventName === "string") return GROK;

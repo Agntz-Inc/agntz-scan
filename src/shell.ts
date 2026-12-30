@@ -715,7 +715,11 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       const code = flag >= 0 ? words[flag + 1] : undefined
       if (code !== undefined) {
         if (WHOLE_EXPANSION.test(code)) unresolved.push('sh -c with code built at run time')
-        else {
+        else if ((writersSeen > 0 || fetchedUnknown || fetched.size > 0 || copiedTrees.size > 0) && code.split(/[\s'"`;|&()<>]+/).some((word) => IN_SCOPE_EXTENSION.test(word))) {
+          // The code is read on its own, without what earlier commands may have written, fetched or
+          // copied: a file it names may not hold the bytes on disk now.
+          unresolved.push('sh -c naming a file after a command that may write it')
+        } else {
           // Where the folder is unknown the code is read the same way: its relative names of
           // types we scan are refused, and code that names none passes.
           for (const cwd of cwds) {

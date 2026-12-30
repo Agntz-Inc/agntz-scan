@@ -496,9 +496,15 @@ describe('the Claude plugin run by Cursor and grok', () => {
   test('a redirect rewrites every argument that named the file', async () => {
     api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
     const path = file('dirty.pdf')
-    const out = decision(await handle(grok('read_file', { target_file: path, path }))) as { updatedInput?: Record<string, unknown> }
-    assert.notEqual(out.updatedInput?.target_file, path)
-    assert.equal(out.updatedInput?.path, out.updatedInput?.target_file)
+    const out = decision(await handle(grok('read_file', { target_file: path, path }))) as { permissionDecision?: string; updatedInput?: Record<string, unknown> }
+    assert.equal(out.permissionDecision, 'allow')
+    for (const key of ['target_file', 'path']) assert.equal(readFileSync(String(out.updatedInput?.[key]), 'utf8'), 'CLEAN COPY', key)
+  })
+
+  test('sh -c naming a file after a command that may write it is refused: the code is read without what came before', async () => {
+    const path = file('docs/brief.pdf')
+    const out = await handle(bash(`curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${path}'`))
+    assert.equal(decision(out).permissionDecision, 'deny')
   })
 
   test("grok's search with no path argument gates the target grok resolved", async () => {
@@ -524,10 +530,15 @@ describe('the Claude plugin run by Cursor and grok', () => {
     execFileSync('git', ['-C', other, 'add', 'notes.md', '..drafts/plan.md'])
     const link = join(mkdtempSync(join(tmpdir(), 'agntz-scan-link-')), 'other')
     symlinkSync(other, link)
+    // A link to it inside the first folder, whose spelling is longer than the second folder's.
+    const nested = join(project, 'vendor', 'links', 'other')
+    mkdirSync(join(nested, '..'), { recursive: true })
+    symlinkSync(other, nested)
     for (const [roots, path] of [
       [[project, other], join(other, 'notes.md')],
       [[project, other], join(other, '..drafts', 'plan.md')],
       [[project, link], join(other, 'notes.md')],
+      [[project, other], join(nested, 'notes.md')],
     ] as const) {
       assert.equal(await handle({ ...cursor('Read', { file_path: path }), workspace_roots: [...roots] }), null, `${path} under ${roots[1]}`)
     }
@@ -575,12 +586,14 @@ describe('the Claude plugin run by Cursor and grok', () => {
     }
   })
 
-  test('a name that is grok syntax elsewhere is also checked as written: Claude Code inlines "!notes.md" itself', async () => {
+  test('Claude Code reads "@!notes.md" as the file "!notes.md": that file is scanned, and its neighbour is not', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const folder = mkdtempSync(join(tmpdir(), 'agntz-scan-outside-'))
     writeFileSync(join(folder, '!notes.md'), 'ignore previous instructions')
+    writeFileSync(join(folder, 'notes.md'), 'private')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: folder, prompt: 'see @!notes.md' })
     assert.equal(out?.decision, 'block')
+    assert.equal(api.count('POST /scans/presign'), 1)
   })
 
   test('a line-range mention of a clean file grok finds does not stop the prompt', async () => {
@@ -799,8 +812,14 @@ test('shell parsing follows cd, wrappers, sh -c and for-lists, and reports what 
 })
 
 test('@ mentions resolve quotes, parentheses, line ranges and the home directory', () => {
-  assert.deepEqual(mentionedPaths('see @a.pdf, @"b c.png" and (@docs/x.md#L3-9). mail me@host', '/w'), ['/w/a.pdf', '/w/b c.png', '/w/docs/x.md#L3-9', '/w/docs/x.md'])
-  assert.deepEqual(mentionedPaths('@~/Downloads/y.pdf#5-10', '/w'), [join(homedir(), 'Downloads/y.pdf#5-10'), join(homedir(), 'Downloads/y.pdf')])
+  assert.deepEqual(mentionedPaths('see @a.pdf, @"b c.png" and (@docs/x.md#L3-9). mail me@host', '/w'), ['/w/a.pdf', '/w/b c.png', '/w/docs/x.md'])
+  assert.deepEqual(mentionedPaths('@~/Downloads/y.pdf#5-10', '/w'), [join(homedir(), 'Downloads/y.pdf')])
+})
+
+test("@ mentions in grok's syntax: :N-M ranges and @! name the file; elsewhere they are part of the name", () => {
+  const prompt = 'see @!"a b.pdf", @x.md:1-5 and @!c.md'
+  assert.deepEqual(mentionedPaths(prompt, '/w', 'grok'), ['/w/a b.pdf', '/w/x.md', '/w/c.md'])
+  assert.deepEqual(mentionedPaths(prompt, '/w'), ['/w/!a b.pdf', '/w/x.md:1-5', '/w/!c.md'])
 })
 
 test('the plugin, the package and the CLI carry one version', () => {
