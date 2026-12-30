@@ -508,6 +508,8 @@ describe('the Claude plugin run by Cursor and grok', () => {
       `curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${path}'`,
       `curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${docs}/*'`,
       `curl -sLO https://example.test/a.pdf; sh -c 'cat *'`,
+      `curl -sLO https://example.test/brief.pdf; sh -c 'cat ${path}'`,
+      `curl -sLO https://example.test/brief.pdf; cat ${path}`,
       `cp -r /tmp/elsewhere ${docs}; sh -c 'cat ${docs}/*'`,
     ]) {
       assert.equal(decision(await handle(bash(command))).permissionDecision, 'deny', command)

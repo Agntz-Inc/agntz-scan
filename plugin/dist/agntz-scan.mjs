@@ -1401,6 +1401,10 @@ function readPaths(command, startCwd, startKnown = true, outer) {
       unresolved.push(`${word} (downloaded or copied earlier in the same command)`);
       return;
     }
+    if (inScope && fetchedUnknown) {
+      unresolved.push(`${word} (a download earlier in the same command may replace it)`);
+      return;
+    }
     if (literal && isGlob(word)) return;
     if (isGlob(word) && (fetchedUnknown || [...fetched].some((target) => candidates.some((pattern) => matchesGlob(pattern, target))))) {
       unresolved.push(`${word} (may match a file downloaded earlier in the same command)`);
@@ -1570,14 +1574,18 @@ function readPaths(command, startCwd, startKnown = true, outer) {
         if (code !== void 0) {
           if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
           else {
+            const before = { fetched: new Set(fetched), written: new Set(written), copiedTrees: new Set(copiedTrees), fetchedUnknown, writersSeen, streamerSeen };
             for (const cwd of cwds) {
-              const state = { fetched, written, copiedTrees, fetchedUnknown, writersSeen, streamerSeen };
+              const state = { ...before, fetched: new Set(before.fetched), written: new Set(before.written), copiedTrees: new Set(before.copiedTrees) };
               const inner = readPaths(code, cwd, cwdKnown, state);
               paths.push(...inner.paths);
               unresolved.push(...inner.unresolved);
-              fetchedUnknown = state.fetchedUnknown;
-              writersSeen = state.writersSeen;
-              streamerSeen = state.streamerSeen;
+              for (const target of state.fetched) fetched.add(target);
+              for (const target of state.written) written.add(target);
+              for (const tree of state.copiedTrees) copiedTrees.add(tree);
+              fetchedUnknown ||= state.fetchedUnknown;
+              writersSeen = Math.max(writersSeen, state.writersSeen);
+              streamerSeen ||= state.streamerSeen;
             }
           }
           redirects(words, index, operand, flag + 1);

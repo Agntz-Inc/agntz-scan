@@ -540,6 +540,12 @@ export function readPaths(command: string, startCwd: string, startKnown = true, 
       unresolved.push(`${word} (downloaded or copied earlier in the same command)`)
       return
     }
+    // A download under a name the command line does not give (`curl -O`) may replace any file,
+    // one that is there now included: what is on disk is not what will be read.
+    if (inScope && fetchedUnknown) {
+      unresolved.push(`${word} (a download earlier in the same command may replace it)`)
+      return
+    }
     if (literal && isGlob(word)) return
     if (isGlob(word) && (fetchedUnknown || [...fetched].some((target) => candidates.some((pattern) => matchesGlob(pattern, target))))) {
       unresolved.push(`${word} (may match a file downloaded earlier in the same command)`)
@@ -732,14 +738,20 @@ export function readPaths(command: string, startCwd: string, startKnown = true, 
           // The code is read with what earlier commands may have written, fetched or copied, and
           // where the folder is unknown, as unknown: its relative names of types we scan are
           // refused, and code that names none passes. What it writes counts for later commands.
+          // Each folder the shell may be in starts from the same state; what any of them may
+          // write counts afterwards.
+          const before: Written = { fetched: new Set(fetched), written: new Set(written), copiedTrees: new Set(copiedTrees), fetchedUnknown, writersSeen, streamerSeen }
           for (const cwd of cwds) {
-            const state: Written = { fetched, written, copiedTrees, fetchedUnknown, writersSeen, streamerSeen }
+            const state: Written = { ...before, fetched: new Set(before.fetched), written: new Set(before.written), copiedTrees: new Set(before.copiedTrees) }
             const inner = readPaths(code, cwd, cwdKnown, state)
             paths.push(...inner.paths)
             unresolved.push(...inner.unresolved)
-            fetchedUnknown = state.fetchedUnknown
-            writersSeen = state.writersSeen
-            streamerSeen = state.streamerSeen
+            for (const target of state.fetched) fetched.add(target)
+            for (const target of state.written) written.add(target)
+            for (const tree of state.copiedTrees) copiedTrees.add(tree)
+            fetchedUnknown ||= state.fetchedUnknown
+            writersSeen = Math.max(writersSeen, state.writersSeen)
+            streamerSeen ||= state.streamerSeen
           }
         }
         redirects(words, index, operand, flag + 1)
