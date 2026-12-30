@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { bumpOf, isPlain, type MergedPr, nextVersion, releaseTitle, sinceRelease, ticketOf } from '../scripts/release-plan.ts'
-
-const pr = (number: number, mergedAt: string, headRefName = `fix/${number}`, title = `PR ${number}`): MergedPr => ({ number, title, mergedAt, headRefName })
+import { bumpOf, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
 
 describe('release plan', () => {
   test('the next version is a patch unless a label asks for a minor or major step', () => {
@@ -16,19 +14,26 @@ describe('release plan', () => {
     assert.throws(() => nextVersion('0.3.0-rc.1', 'patch'), /bump it by hand/)
   })
 
-  test('pull requests merged after the released commit count, whatever their merge method; the release itself does not', () => {
-    const released = '2026-12-30T22:06:54Z'
-    const merged = [
-      pr(14, released, 'release/next'),
-      pr(13, '2026-12-30T21:53:50Z'),
-      pr(16, '2026-12-31T09:00:00Z'),
-      pr(17, '2026-12-31T10:00:00Z', 'release/next'),
-      pr(15, '2026-12-31T08:00:00Z'),
-    ]
+  test('the release commit is the one that changed the version value, not a later edit of the same line', () => {
+    // newest first: a reformat of package.json and a feature on top of the 0.2.5 release merge
+    assert.equal(versionTransition(['0.2.5', '0.2.5', '0.2.5', '0.2.4', '0.2.4']), 2)
+    assert.equal(versionTransition(['0.2.5', '0.2.4']), 0)
+    assert.equal(versionTransition(['0.1.0']), 0)
+  })
+
+  test('each merged pull request is listed once, newest first, and commits without one are counted', () => {
+    const { prs, direct } = landedSince([
+      { sha: 'c3', prs: [{ number: 17, title: 'rebase-merged, second commit' }] },
+      { sha: 'c2', prs: [{ number: 17, title: 'rebase-merged, second commit' }] },
+      { sha: 'c1', prs: [] },
+      { sha: 'c0', prs: [{ number: 16, title: 'merge commit' }] },
+    ])
     assert.deepEqual(
-      sinceRelease(merged, '2026-12-31T00:06:54+02:00').map((p) => p.number),
-      [16, 15],
+      prs.map((pr) => pr.number),
+      [17, 16],
     )
+    assert.equal(direct, 1)
+    assert.match(releaseBody('0.2.5', prs, direct), /1 commit pushed to `main` without a pull request/)
   })
 
   test("the release takes the newest merged pull request's ticket, and goes without one when none names it", () => {

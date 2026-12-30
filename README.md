@@ -399,7 +399,8 @@ Two people act: whoever merges the release pull request, and a maintainer who ap
    the `Release` workflow on that tag. It works from `main`'s state rather than from the merge
    event, so if its run was dropped or failed, re-running `Release PR` (Actions → Release PR →
    Run workflow) tags the version and starts a `Release` that never ran. A `Release` run that
-   failed is re-run itself.
+   failed is re-run itself. Only the version `main` carries is released this way: if two version
+   changes land before the workflow runs, a maintainer pushes the earlier tag by hand.
 4. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
    the checks and packs the tarball in a job with no npm credential, then stages that tarball with
    `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
@@ -410,18 +411,21 @@ Two people act: whoever merges the release pull request, and a maintainer who ap
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
    - the file list and the SHASUM printed by the workflow's "Pack" step;
-   - the publisher: GitHub Actions, this repository, the tag's ref, and that the tagged commit is
-     on `main` (the provenance names it). A workflow on any branch can create a release tag, so
-     this check is the one that keeps a commit outside `main` from being published.
+   - the publisher: GitHub Actions, this repository, the tag's ref; and that the tag's commit is
+     on `main`, on GitHub itself rather than in the run's log (the tagged commit's own
+     `release.yml` ran it): the commit's page lists `main`, or `git merge-base --is-ancestor
+     v<x.y.z> origin/main` succeeds. A workflow on any branch can create a release tag, so this
+     check is the one that keeps a commit outside `main` from being published.
 
    Then they approve with 2FA. Nothing is installable before that. After a stable release, move
    `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).
 
 Any pull request that changes the version releases it when merged: the workflow tags a version on
 `main` that has no tag yet. That is how to choose a version yourself, a prerelease
-(`0.3.0-rc.1`) included: `node scripts/bump-version.mjs <version>`, `npm run build`, merge. While
-`main` carries a prerelease, the workflow leaves `release/next` alone until a plain version is set
-the same way.
+(`0.3.0-rc.1`) included: `node scripts/bump-version.mjs <version>`, `npm run build`, then merge
+with a merge commit or a squash (a rebase merge could put the version on a commit before the
+rebuilt bundle, which `Release` then refuses). While `main` carries a prerelease, the workflow
+leaves `release/next` alone until a plain version is set the same way.
 
 #### One-time setup
 

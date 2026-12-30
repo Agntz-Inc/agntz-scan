@@ -1,18 +1,22 @@
 name: Release PR
 
 # After each merge to main (README, "Releasing"):
-# - `tag`: when main carries a version that has no `v<version>` tag, tags the commit on main that
-#   set it (the release merge), after checking every place carries it, and starts `Release` on the
-#   tag unless a run for it exists. It reconciles from main's state, not from the event, so a
-#   dropped or cancelled run is repaired by the next one, and a re-run starts a missing `Release`.
+# - `tag`: when main carries a version that has no `v<version>` tag, tags the commit on main's
+#   first-parent line that set that version (the release merge), after checking every place
+#   carries it, and starts `Release` on the tag unless a run exists for that tag and commit. It
+#   reconciles from main's state, not from the event, so a dropped or cancelled run is repaired by
+#   the next one, and a re-run starts a missing `Release`. Only the version main carries now is
+#   released: an earlier one superseded before this ran is tagged by hand.
 # - `plan` and `publish`: keep `release/next` one commit ahead of main, with the version bumped, the
 #   bundle rebuilt and a message listing what was merged since the last release, which GitHub
 #   fills into the pull request a maintainer opens from it. A patch by default; the label
 #   `release:minor` or `release:major` on that pull request redoes it with a larger step.
 #
 # `plan` runs third-party code (npm ci, the build) with a read-only token and hands the commit
-# over as a git bundle. `publish` holds the write token, runs no installed code, checks the commit
-# touches only the version and the bundle, and pushes it. `tag` runs no installed code either.
+# over as a git bundle. `publish` holds the write token and runs no installed code: it drops a
+# plan that main or the release labels have moved past, checks the commit sets the version
+# exactly as bump-version.mjs does and otherwise touches only the bundle, and pushes it. `tag`
+# runs no installed code either.
 #
 # It runs with GITHUB_TOKEN: the organization does not let it open pull requests, so a person opens
 # the release pull request; a tag it creates starts no workflow, so it starts `Release` itself
@@ -55,19 +59,24 @@ jobs:
         run: |
           version=$(jq -r .version package.json)
           tag="v$version"
-          # The commit on main's first-parent line that last changed the version: the release merge.
-          sha=$(git log --first-parent -1 --format=%H -G'"version":' -- package.json)
-          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            # Released before (a revert back to it leaves it in place): it must be a commit of main.
+            sha=$(git rev-parse "refs/tags/$tag^{commit}")
+            if ! git merge-base --is-ancestor "$sha" HEAD; then
+              echo "::error::$tag points at $sha, which is not on main. An administrator must look at it."
+              exit 1
+            fi
+          else
+            sha=$(node --experimental-strip-types scripts/release-plan.ts version-commit)
             git checkout -q "$sha"
             node scripts/check-version.mjs "$tag"
             gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$sha" >/dev/null
             echo "Tagged $sha $tag." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$sha" ]; then
-            echo "::error::$tag exists but does not point at $sha, the commit on main that set $version. An administrator must look at it."
-            exit 1
           fi
-          # A tag pushed by a person starts Release itself; one created here does not.
-          if [ -z "$(gh run list --workflow release.yml --branch "$tag" --limit 1 --json databaseId --jq '.[0].databaseId // empty')" ]; then
+          # A tag pushed by a person starts Release itself; one created here does not. A failed
+          # lookup stops here rather than reading as "never ran".
+          runs=$(gh run list --workflow release.yml --branch "$tag" --limit 50 --json headSha --jq "map(select(.headSha == \"$sha\")) | length")
+          if [ "$runs" = 0 ]; then
             gh workflow run release.yml --ref "$tag"
             echo "Started Release on $tag." >> "$GITHUB_STEP_SUMMARY"
           fi
@@ -78,7 +87,7 @@ jobs:
     # After `tag` (skipped for label events); for a label event, only a release label on our own
     # release pull request into main.
     if: >-
-      always() && needs.tag.result != 'failure' && needs.tag.result != 'cancelled' && (
+      !cancelled() && needs.tag.result != 'failure' && (
         github.event_name != 'pull_request' || (
           github.event.pull_request.head.ref == 'release/next' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
@@ -93,7 +102,9 @@ jobs:
       pull-requests: read
     outputs:
       action: ${{ steps.plan.outputs.action }}
+      next: ${{ steps.plan.outputs.next }}
       title: ${{ steps.plan.outputs.title }}
+      labels: ${{ steps.plan.outputs.labels }}
       base: ${{ steps.base.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,9 +122,10 @@ jobs:
         run: |
           version=$(jq -r .version package.json)
           labels=$(gh pr list --head release/next --base main --state open --json labels,isCrossRepository \
-            --jq 'map(select(.isCrossRepository | not))[0].labels // [] | map(.name) | join(" ")')
+            --jq 'map(select(.isCrossRepository | not))[0].labels // [] | map(.name | select(startswith("release:"))) | sort | join(" ")')
+          echo "labels=$labels" >> "$GITHUB_OUTPUT"
           # shellcheck disable=SC2086 # one argument per label
-          node --experimental-strip-types scripts/release-plan.ts "$version" $labels
+          node --experimental-strip-types scripts/release-plan.ts plan "$version" $labels
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.plan.outputs.action == 'update'
         with:
@@ -150,7 +162,7 @@ jobs:
   publish:
     name: Push release/next and update its pull request
     needs: plan
-    if: always() && needs.plan.result == 'success' && needs.plan.outputs.action != 'none'
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.action != 'none' }}
     runs-on: ubuntu-latest
     concurrency:
       group: release-publish
@@ -161,32 +173,56 @@ jobs:
     env:
       ACTION: ${{ needs.plan.outputs.action }}
       BASE: ${{ needs.plan.outputs.base }}
+      NEXT: ${{ needs.plan.outputs.next }}
       TITLE: ${{ needs.plan.outputs.title }}
+      LABELS: ${{ needs.plan.outputs.labels }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
+      - name: Drop a plan that main or the release labels have moved past
+        id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          labels=$(gh pr list --head release/next --base main --state open --json labels,isCrossRepository \
+            --jq 'map(select(.isCrossRepository | not))[0].labels // [] | map(.name | select(startswith("release:"))) | sort | join(" ")')
+          if [ "$(git rev-parse HEAD)" != "$BASE" ] || [ "$labels" != "$LABELS" ]; then
+            echo "This plan is stale (main or the release labels changed since); a newer run publishes." >> "$GITHUB_STEP_SUMMARY"
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.ACTION == 'update'
+        if: env.ACTION == 'update' && steps.current.outputs.stale != 'true'
         with:
           name: release-next
           path: ${{ runner.temp }}/release
-      - name: Check the commit touches only the version and the bundle
-        if: env.ACTION == 'update'
+      - name: Check the commit sets the version as bump-version does and otherwise touches only the bundle
+        if: env.ACTION == 'update' && steps.current.outputs.stale != 'true'
         run: |
           git fetch -q "$RUNNER_TEMP/release/release-next.bundle" "release/next:release/next"
           if [ "$(git rev-parse release/next^)" != "$BASE" ] || [ "$(git rev-list --count "$BASE..release/next")" != 1 ]; then
             echo "::error::release/next is not one commit on $BASE"
             exit 1
           fi
-          unexpected=$(git diff --name-only "$BASE" release/next | grep -vxE 'package\.json|package-lock\.json|src/config\.ts|plugin/plugin\.json|plugin/\.claude-plugin/plugin\.json|plugin/\.cursor-plugin/plugin\.json|plugin/dist/agntz-scan\.mjs' || true)
+          versioned='package.json package-lock.json src/config.ts plugin/plugin.json plugin/.claude-plugin/plugin.json plugin/.cursor-plugin/plugin.json'
+          unexpected=$(git diff --name-only "$BASE" release/next | grep -vxF -e plugin/dist/agntz-scan.mjs $(printf -- '-e %s ' $versioned) || true)
           if [ -n "$unexpected" ]; then
             echo "::error::the release commit changes files it should not: $unexpected"
             exit 1
           fi
+          # bump-version.mjs is main's own script and uses only node:fs; its output must match byte for byte.
+          node scripts/bump-version.mjs "$NEXT" >/dev/null
+          # shellcheck disable=SC2086 # one argument per file
+          if ! git diff --quiet release/next -- $versioned; then
+            echo "::error::the release commit's version files differ from what bump-version.mjs $NEXT writes"
+            git diff --stat release/next -- $versioned
+            exit 1
+          fi
+          git checkout -q -- .
       - name: Push release/next, and update or close its pull request
+        if: steps.current.outputs.stale != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
