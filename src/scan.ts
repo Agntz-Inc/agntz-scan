@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ApiError, downloadReleased, json, type Scan, StorageError, TERMINAL, upload } from './api.ts'
 import { account, cacheDir, configDir } from './config.ts'
-import type { Credential } from './credentials.ts'
+import { type Credential, load } from './credentials.ts'
 import { MAX_BYTES } from './scope.ts'
 import type { Decision, Release } from './types.ts'
 
@@ -219,28 +219,39 @@ async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: 
 }
 
 /**
- * Whether `path` is a sanitized copy this machine received and still holds as released: under a
- * cache's `released/<scan>/` folder, recorded by one of that cache's entries, with the bytes the
- * entry recorded. A file merely placed there is not one.
+ * Whether `path` is a sanitized copy released to the signed-in account: `released` when it sits in
+ * this account's cache under `released/<scan>/`, an entry there records it with these bytes, and
+ * the API still releases it as that scan's sanitized copy; `withdrawn` when recorded but the API no
+ * longer releases it; null when it is not a copy we recorded (check it like any file). Throws when
+ * the API cannot answer or refuses the token: a stale sign-in confirms nothing.
  */
-export function isReleasedCopy(path: string, credential: Credential): boolean {
+export async function releasedCopy(path: string, deadline: number): Promise<'released' | 'withdrawn' | null> {
+  // Outside the cache, no copy of ours: answered before the credential store is touched.
+  if (!path.startsWith(cacheDir() + sep)) return null
+  const credential = load()
+  if (!credential) return null
   // The records come from this account's own cache, never from beside the file: a folder holding
   // a `released/` copy and a matching `scans/` record proves nothing about who wrote them.
   const dir = root(credential)
-  if (dirname(dirname(path)) !== join(dir, 'released')) return false
+  if (dirname(dirname(path)) !== join(dir, 'released')) return null
   const scansDir = join(dir, 'scans')
   let names: string[] = []
   try {
     names = readdirSync(scansDir)
   } catch {
-    return false
+    return null
   }
   const actual = fileSha256(path)
-  if (!actual) return false
-  return names.some((name) => {
-    const entry = readJson<Entry>(join(scansDir, name))
-    return entry?.sanitized_path === path && entry.sanitized_sha256 === actual
-  })
+  if (!actual) return null
+  const entry = names.map((name) => readJson<Entry>(join(scansDir, name))).find((candidate) => candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual)
+  if (!entry) return null
+  try {
+    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline })
+    return scan.status === 'succeeded' && wantsCopy(scan) ? 'released' : 'withdrawn'
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return 'withdrawn'
+    throw error
+  }
 }
 
 function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean, released?: Uint8Array): Verdict {

@@ -487,7 +487,7 @@ import { basename as basename3 } from "node:path";
 // src/scan.ts
 import { createHash } from "node:crypto";
 import { mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { basename as basename2, dirname as dirname2, join as join5 } from "node:path";
+import { basename as basename2, dirname as dirname2, join as join5, sep as sep2 } from "node:path";
 import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/scope.ts
@@ -743,22 +743,30 @@ async function fetchSanitized(token, dir, scan2, deadline, downloaded) {
   writeAtomic(path, bytes);
   return { path, sha256: sha256Of(bytes) };
 }
-function isReleasedCopy(path, credential) {
+async function releasedCopy(path, deadline) {
+  if (!path.startsWith(cacheDir() + sep2)) return null;
+  const credential = load();
+  if (!credential) return null;
   const dir = root(credential);
-  if (dirname2(dirname2(path)) !== join5(dir, "released")) return false;
+  if (dirname2(dirname2(path)) !== join5(dir, "released")) return null;
   const scansDir = join5(dir, "scans");
   let names = [];
   try {
     names = readdirSync(scansDir);
   } catch {
-    return false;
+    return null;
   }
   const actual = fileSha256(path);
-  if (!actual) return false;
-  return names.some((name) => {
-    const entry = readJson(join5(scansDir, name));
-    return entry?.sanitized_path === path && entry.sanitized_sha256 === actual;
-  });
+  if (!actual) return null;
+  const entry = names.map((name) => readJson(join5(scansDir, name))).find((candidate) => candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual);
+  if (!entry) return null;
+  try {
+    const scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
+    return scan2.status === "succeeded" && wantsCopy(scan2) ? "released" : "withdrawn";
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return "withdrawn";
+    throw error;
+  }
 }
 function verdict(scan2, sanitizedPath, cached, released) {
   return { scanId: scan2.id, decision: scan2.decision, release: scan2.release ?? null, sanitizedPath, cached, ...released && { released } };
@@ -980,7 +988,7 @@ async function gateFile(path, projectDir, client, deadline) {
 // src/shell.ts
 import { readdirSync as readdirSync2, statSync as statSync4 } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { basename as basename4, isAbsolute as isAbsolute2, join as join6, parse as parse2, relative as relative2, resolve as resolve2, sep as sep2 } from "node:path";
+import { basename as basename4, isAbsolute as isAbsolute2, join as join6, parse as parse2, relative as relative2, resolve as resolve2, sep as sep3 } from "node:path";
 function home(word) {
   return word === "~" || word.startsWith("~/") ? join6(homedir2(), word.slice(1)) : word;
 }
@@ -1315,8 +1323,8 @@ function globPattern(part) {
   }
 }
 function matchesGlob(pattern, target) {
-  const parts = pattern.split(sep2);
-  const names = target.split(sep2);
+  const parts = pattern.split(sep3);
+  const names = target.split(sep3);
   if (parts.length !== names.length) return false;
   return parts.every((part, i) => isGlob(part) ? globPattern(part)?.test(names[i]) ?? part === names[i] : part === names[i]);
 }
@@ -1325,7 +1333,7 @@ function expand(cwd, word) {
   if (!isGlob(path)) return [path];
   const root2 = parse2(path).root;
   let found = [root2];
-  for (const part of path.slice(root2.length).split(sep2).filter(Boolean)) {
+  for (const part of path.slice(root2.length).split(sep3).filter(Boolean)) {
     const regex = isGlob(part) ? globPattern(part) : null;
     if (!regex) {
       found = found.map((dir) => join6(dir, part));
@@ -1456,7 +1464,7 @@ function readPaths(command, startCwd, startKnown = true, outer) {
     }
     const found = expansions.flatMap((list) => list ?? []).filter(exists);
     paths.push(...found);
-    if (inScope && candidates.some((candidate) => [...copiedTrees].some((tree) => candidate.startsWith(tree + sep2)))) {
+    if (inScope && candidates.some((candidate) => [...copiedTrees].some((tree) => candidate.startsWith(tree + sep3)))) {
       unresolved.push(`${word} (copied earlier in the same command)`);
       return;
     }
@@ -1908,7 +1916,7 @@ function redirects(words, from, operand, skipTo = from) {
 
 // src/hooks/verdicts.ts
 import { realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
-import { basename as basename5, dirname as dirname4, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep3 } from "node:path";
+import { basename as basename5, dirname as dirname4, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep4 } from "node:path";
 function canonical(path) {
   try {
     return realpathSync2(path);
@@ -1942,7 +1950,7 @@ function rootOf(path, roots) {
 }
 function inside2(path, root2) {
   const rel = relative3(root2, path);
-  return rel !== "" && rel.split(sep3)[0] !== ".." && !isAbsolute3(rel);
+  return rel !== "" && rel.split(sep4)[0] !== ".." && !isAbsolute3(rel);
 }
 function gateInTime(path, roots, host, deadline) {
   if (Date.now() >= deadline) return Promise.resolve({ kind: "deny", reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` });
@@ -2503,8 +2511,10 @@ async function onReadFile(event, roots, deadline) {
   const path = text(event.file_path);
   if (!path) return deny3("agntz could not tell which file this read opens, so it cannot scan it first.");
   const target = isAbsolute4(path) ? path : resolve4(roots[0], path);
-  const credential = load();
-  if (credential && isReleasedCopy(target, credential)) return ALLOW;
+  const copy = await releasedCopy(target, deadline).catch(() => "unconfirmed");
+  if (copy === "unconfirmed") return deny3(`agntz could not confirm that ${path} is still released (sign-in or API), so it cannot be read.`);
+  if (copy === "released") return ALLOW;
+  if (copy === "withdrawn") return deny3(`agntz no longer releases ${path}.`);
   const result = await gateFile(target, rootOf(target, roots), HOST2.client, deadline);
   if (!result) return uncheckable(target) ? deny3(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW;
   if (result.kind === "pass") return ALLOW;

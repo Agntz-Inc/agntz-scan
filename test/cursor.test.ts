@@ -147,6 +147,17 @@ describe('Cursor beforeReadFile', () => {
     assert.equal((await handle(undefined, readFile(copy))).output.permission, 'deny')
   })
 
+  test('a released copy passes beforeReadFile only while the API, asked with the sign-in, still releases it', async () => {
+    api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+    const redirected = (await handle(undefined, read(file('report.pdf')))).output.updated_input as Record<string, string>
+    const copy = redirected.file_path as string
+    const gets = api.count('GET /scans/msr_')
+    assert.deepEqual((await handle(undefined, readFile(copy))).output, { permission: 'allow' })
+    assert.equal(api.count('GET /scans/msr_'), gets + 1)
+    api.unauthorized = true
+    assert.equal((await handle(undefined, readFile(copy))).output.permission, 'deny')
+  })
+
   test('a file merely placed in the cache folder is checked like any other', async () => {
     api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
     const placed = join(cacheDir(), 'x', 'y', 'released', 'msr_9', 'report.pdf')

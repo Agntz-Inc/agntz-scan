@@ -12,9 +12,8 @@
 import { isAbsolute, resolve } from 'node:path'
 import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
-import { load } from '../credentials.ts'
 import { gateFile } from '../gate.ts'
-import { isReleasedCopy } from '../scan.ts'
+import { releasedCopy } from '../scan.ts'
 import { gateInTime, type Host, mentionProblem, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk: true }
@@ -118,15 +117,17 @@ async function onShell(event: CursorEvent, roots: string[], deadline: number): P
  * The second net, after Cursor has read the file and before the model gets it: a path that would
  * not pass as is was not redirected by our `preToolUse` (another read path, or a hook that did not
  * run), so it is refused. A sanitized copy we released passes, if its bytes are still the released
- * ones. Cursor already holds the content, so a file of a type we scan that cannot be checked now
- * (gone, unreadable) is refused too.
+ * ones and the API, asked with a valid sign-in, still releases it. Cursor already holds the
+ * content, so a file of a type we scan that cannot be checked now (gone, unreadable) is refused too.
  */
 async function onReadFile(event: CursorEvent, roots: string[], deadline: number): Promise<Answer> {
   const path = text(event.file_path)
   if (!path) return deny('agntz could not tell which file this read opens, so it cannot scan it first.')
   const target = isAbsolute(path) ? path : resolve(roots[0] as string, path)
-  const credential = load()
-  if (credential && isReleasedCopy(target, credential)) return ALLOW
+  const copy = await releasedCopy(target, deadline).catch(() => 'unconfirmed' as const)
+  if (copy === 'unconfirmed') return deny(`agntz could not confirm that ${path} is still released (sign-in or API), so it cannot be read.`)
+  if (copy === 'released') return ALLOW
+  if (copy === 'withdrawn') return deny(`agntz no longer releases ${path}.`)
   const result = await gateFile(target, rootOf(target, roots), HOST.client, deadline)
   if (!result) return uncheckable(target) ? deny(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW
   if (result.kind === 'pass') return ALLOW
