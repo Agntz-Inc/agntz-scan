@@ -501,10 +501,19 @@ describe('the Claude plugin run by Cursor and grok', () => {
     for (const key of ['target_file', 'path']) assert.equal(readFileSync(String(out.updatedInput?.[key]), 'utf8'), 'CLEAN COPY', key)
   })
 
-  test('sh -c naming a file after a command that may write it is refused: the code is read without what came before', async () => {
+  test('sh -c code is read with what earlier commands download: a file or glob they may replace is refused', async () => {
     const path = file('docs/brief.pdf')
-    const out = await handle(bash(`curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${path}'`))
-    assert.equal(decision(out).permissionDecision, 'deny')
+    const docs = join(project, 'docs')
+    for (const command of [
+      `curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${path}'`,
+      `curl -sL -o ${path} https://example.test/x.pdf; sh -c 'cat ${docs}/*'`,
+      `curl -sLO https://example.test/a.pdf; sh -c 'cat *'`,
+      `cp -r /tmp/elsewhere ${docs}; sh -c 'cat ${docs}/*'`,
+    ]) {
+      assert.equal(decision(await handle(bash(command))).permissionDecision, 'deny', command)
+    }
+    assert.equal(api.count('POST /scans/presign'), 0)
+    assert.equal(await handle(bash('pwd; sh -c "printf report.pdf"')), null)
   })
 
   test("grok's search with no path argument gates the target grok resolved", async () => {
@@ -593,6 +602,7 @@ describe('the Claude plugin run by Cursor and grok', () => {
     writeFileSync(join(folder, 'notes.md'), 'private')
     const out = await handle({ hook_event_name: 'UserPromptSubmit', cwd: folder, prompt: 'see @!notes.md' })
     assert.equal(out?.decision, 'block')
+    assert.match(String(out?.reason), /!notes\.md/)
     assert.equal(api.count('POST /scans/presign'), 1)
   })
 

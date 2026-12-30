@@ -422,6 +422,19 @@ function unwrap(words: string[], start: number): number {
 
 export type Reads = { paths: string[]; unresolved: string[] }
 
+/**
+ * What earlier commands may have written, fetched or copied. Code given to `sh -c` is read with the
+ * state of the command around it, and what it writes counts for the commands after it.
+ */
+type Written = {
+  fetched: Set<string>
+  written: Set<string>
+  copiedTrees: Set<string>
+  fetchedUnknown: boolean
+  writersSeen: number
+  streamerSeen: boolean
+}
+
 /** Options whose value is a file the command writes, per command. */
 const OUTPUT_OPTIONS: Record<string, string[]> = {
   curl: ['-o', '--output'],
@@ -454,7 +467,7 @@ const RUNNER_VALUE_OPTIONS: Record<string, true> = { '-I': true, '-i': true, '-n
  * after a `cd` is looked up in every directory the command may be in. This is a net under the Read
  * hook, not a shell (D-12): forms it does not model are listed in the README.
  */
-export function readPaths(command: string, startCwd: string, startKnown = true): Reads {
+export function readPaths(command: string, startCwd: string, startKnown = true, outer?: Written): Reads {
   const paths: string[] = []
   const unresolved: string[] = []
   const { commands, substitutions, substitutionAt, bodies, pipes } = commandWords(command)
@@ -468,13 +481,13 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
   const loopVars: Record<string, true> = {}
   // In-scope files an earlier command downloads or copies (their bytes cannot be scanned first), and
   // files an earlier local command writes with `>` (its own output, which the model sees anyway).
-  const fetched = new Set<string>()
-  const written = new Set<string>()
+  const fetched = outer?.fetched ?? new Set<string>()
+  const written = outer?.written ?? new Set<string>()
   // Directories a copy fills with names the command line does not give (`cp -r`, a glob, a directory).
-  const copiedTrees = new Set<string>()
-  let fetchedUnknown = false // `curl -O`, `wget URL`: a download under a name the command line does not give
-  let writersSeen = 0 // earlier commands that may create files
-  let streamerSeen = false // an earlier curl or wget: a later local output may hold what it fetched
+  const copiedTrees = outer?.copiedTrees ?? new Set<string>()
+  let fetchedUnknown = outer?.fetchedUnknown ?? false // `curl -O`, `wget URL`: a download under a name the command line does not give
+  let writersSeen = outer?.writersSeen ?? 0 // earlier commands that may create files
+  let streamerSeen = outer?.streamerSeen ?? false // an earlier curl or wget: a later local output may hold what it fetched
 
   /**
    * File names written in code: each is scanned if it exists. Every quoted name is kept. A word
@@ -715,17 +728,18 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       const code = flag >= 0 ? words[flag + 1] : undefined
       if (code !== undefined) {
         if (WHOLE_EXPANSION.test(code)) unresolved.push('sh -c with code built at run time')
-        else if ((writersSeen > 0 || fetchedUnknown || fetched.size > 0 || copiedTrees.size > 0) && code.split(/[\s'"`;|&()<>]+/).some((word) => IN_SCOPE_EXTENSION.test(word))) {
-          // The code is read on its own, without what earlier commands may have written, fetched or
-          // copied: a file it names may not hold the bytes on disk now.
-          unresolved.push('sh -c naming a file after a command that may write it')
-        } else {
-          // Where the folder is unknown the code is read the same way: its relative names of
-          // types we scan are refused, and code that names none passes.
+        else {
+          // The code is read with what earlier commands may have written, fetched or copied, and
+          // where the folder is unknown, as unknown: its relative names of types we scan are
+          // refused, and code that names none passes. What it writes counts for later commands.
           for (const cwd of cwds) {
-            const inner = readPaths(code, cwd, cwdKnown)
+            const state: Written = { fetched, written, copiedTrees, fetchedUnknown, writersSeen, streamerSeen }
+            const inner = readPaths(code, cwd, cwdKnown, state)
             paths.push(...inner.paths)
             unresolved.push(...inner.unresolved)
+            fetchedUnknown = state.fetchedUnknown
+            writersSeen = state.writersSeen
+            streamerSeen = state.streamerSeen
           }
         }
         redirects(words, index, operand, flag + 1)
@@ -961,6 +975,7 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
     cwdKnown = knownAt[body.at] ?? cwdKnown
     scanNames(body.text)
   }
+  if (outer) Object.assign(outer, { fetchedUnknown, writersSeen, streamerSeen })
   return { paths: [...new Set(paths)], unresolved }
 }
 

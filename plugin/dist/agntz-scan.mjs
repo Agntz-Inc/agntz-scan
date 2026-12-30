@@ -1344,7 +1344,7 @@ var FETCHERS = { curl: true, wget: true, cp: true, mv: true, ln: true, install: 
 var STREAMERS = { curl: true, wget: true };
 var STDOUT = /^\/dev\/(stdout|fd\/1)$/;
 var RUNNER_VALUE_OPTIONS = { "-I": true, "-i": true, "-n": true, "-P": true, "-L": true, "-l": true, "-d": true, "-E": true, "-s": true, "-j": true };
-function readPaths(command, startCwd, startKnown = true) {
+function readPaths(command, startCwd, startKnown = true, outer) {
   const paths = [];
   const unresolved = [];
   const { commands, substitutions, substitutionAt, bodies, pipes } = commandWords(command);
@@ -1355,12 +1355,12 @@ function readPaths(command, startCwd, startKnown = true) {
   const hasCd = commands.some((words) => ["cd", "pushd"].includes(commandName(words[0])) || words[0] === "builtin" && words[1] === "cd");
   const hasRead = commands.some((words) => words.includes("read") || words.includes("mapfile") || words.includes("readarray"));
   const loopVars = {};
-  const fetched = /* @__PURE__ */ new Set();
-  const written = /* @__PURE__ */ new Set();
-  const copiedTrees = /* @__PURE__ */ new Set();
-  let fetchedUnknown = false;
-  let writersSeen = 0;
-  let streamerSeen = false;
+  const fetched = outer?.fetched ?? /* @__PURE__ */ new Set();
+  const written = outer?.written ?? /* @__PURE__ */ new Set();
+  const copiedTrees = outer?.copiedTrees ?? /* @__PURE__ */ new Set();
+  let fetchedUnknown = outer?.fetchedUnknown ?? false;
+  let writersSeen = outer?.writersSeen ?? 0;
+  let streamerSeen = outer?.streamerSeen ?? false;
   const scanNames = (text) => {
     const spans = [];
     for (const match of text.matchAll(IN_SCOPE_STRING)) {
@@ -1569,13 +1569,15 @@ function readPaths(command, startCwd, startKnown = true) {
         const code = flag >= 0 ? words[flag + 1] : void 0;
         if (code !== void 0) {
           if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
-          else if ((writersSeen > 0 || fetchedUnknown || fetched.size > 0 || copiedTrees.size > 0) && code.split(/[\s'"`;|&()<>]+/).some((word) => IN_SCOPE_EXTENSION.test(word))) {
-            unresolved.push("sh -c naming a file after a command that may write it");
-          } else {
+          else {
             for (const cwd of cwds) {
-              const inner = readPaths(code, cwd, cwdKnown);
+              const state = { fetched, written, copiedTrees, fetchedUnknown, writersSeen, streamerSeen };
+              const inner = readPaths(code, cwd, cwdKnown, state);
               paths.push(...inner.paths);
               unresolved.push(...inner.unresolved);
+              fetchedUnknown = state.fetchedUnknown;
+              writersSeen = state.writersSeen;
+              streamerSeen = state.streamerSeen;
             }
           }
           redirects(words, index, operand, flag + 1);
@@ -1770,6 +1772,7 @@ function readPaths(command, startCwd, startKnown = true) {
     cwdKnown = knownAt[body.at] ?? cwdKnown;
     scanNames(body.text);
   }
+  if (outer) Object.assign(outer, { fetchedUnknown, writersSeen, streamerSeen });
   return { paths: [...new Set(paths)], unresolved };
 }
 var EXTENSIONS = IN_SCOPE_EXTENSION.source.replace(/\$$/, "");
