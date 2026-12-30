@@ -1,0 +1,13 @@
+{
+  "name": "agntz",
+  "owner": { "name": "agntz", "email": "support@agntz.io" },
+  "metadata": { "description": "agntz plugins for coding agents" },
+  "plugins": [
+    {
+      "name": "agntz-scan",
+      "source": "plugin",
+      "description": "Scans PDFs, images, SVG, archives and outside text with agntz before Cursor reads them; blocks prompt injection, secrets and active content.",
+      "category": "security"
+    }
+  ]
+}
