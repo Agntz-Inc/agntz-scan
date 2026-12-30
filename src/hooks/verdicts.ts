@@ -255,6 +255,17 @@ export function mentionedPaths(prompt: string, cwd: string, syntax?: 'grok'): st
   return paths
 }
 
+/**
+ * Whether a file the gate passed without a scan was in fact not checked: a document, image or
+ * archive always is in scope when it can be opened, so it could not be; text is out of scope when
+ * tracked, so it must at least still exist. For a file an agent may already hold (inlined, read).
+ */
+export function uncheckable(path: string): boolean {
+  if (!IN_SCOPE_EXTENSION.test(path)) return false
+  const media = !typeForExtension(extname(path).toLowerCase())?.startsWith('text/')
+  return media || !exists(path)
+}
+
 /** Why a mentioned or pasted file stops the prompt, or null when it may go through. */
 export function mentionProblem(host: Host, name: string, result: Gate): string | null {
   switch (result.kind) {
@@ -280,11 +291,7 @@ export async function mentionProblems(host: Host, prompt: string, cwd: string, r
   const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline)
     if (result) return mentionProblem(host, path, result)
-    // Nothing to scan. A document, image or archive always is in scope when it can be opened, so
-    // here it could not be; text is out of scope when tracked, so it must at least still exist.
-    const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname(path).toLowerCase())?.startsWith('text/')
-    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`
-    return null
+    return strict && uncheckable(path) ? `agntz could not check ${path}: it could not be found or opened.` : null
   })
   return results.filter((text): text is string => Boolean(text))
 }

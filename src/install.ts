@@ -2,10 +2,12 @@
 // and Grok Build's terminal agent (a hook file of its own). Both run one stable copy of this
 // bundle, since `npx` runs it from a cache that does not last.
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { configDir, VERSION } from './config.ts'
+import { configDir } from './config.ts'
+import { HOOK_TIMEOUT_MS } from './hooks/cursor.ts'
 
 /** The copy of the bundle the Cursor and grok hooks run. */
 export const bundlePath = (): string => join(configDir(), 'agntz-scan.mjs')
@@ -15,25 +17,65 @@ export const grokHome = (): string => process.env.GROK_HOME || join(homedir(), '
 export const cursorHooksPath = (): string => join(cursorHome(), 'hooks.json')
 export const grokHooksPath = (): string => join(grokHome(), 'hooks', 'agntz-scan.json')
 
-/** The events of our Cursor hooks file, the permission ones failing closed (Cursor fails open). */
+/**
+ * The events of our Cursor hooks file. Those that gate a read, a command or a prompt fail closed:
+ * without `failClosed`, Cursor lets the call through when the hook crashes, times out or prints
+ * nothing. `sessionStart` only tells the user something.
+ */
+const GATE_TIMEOUT = HOOK_TIMEOUT_MS / 1000 // the hook's own deadline keeps its margin inside it
 const CURSOR_EVENTS: { event: string; matcher?: string; timeout: number; failClosed?: true }[] = [
   { event: 'sessionStart', timeout: 20 },
-  { event: 'preToolUse', matcher: '^(Read|Grep)$', timeout: 180, failClosed: true },
-  { event: 'beforeShellExecution', timeout: 180, failClosed: true },
-  { event: 'beforeReadFile', timeout: 180, failClosed: true },
-  { event: 'beforeSubmitPrompt', timeout: 180, failClosed: true },
+  { event: 'preToolUse', matcher: '^(Read|Grep)$', timeout: GATE_TIMEOUT, failClosed: true },
+  { event: 'beforeShellExecution', timeout: GATE_TIMEOUT, failClosed: true },
+  { event: 'beforeReadFile', timeout: GATE_TIMEOUT, failClosed: true },
+  { event: 'beforeSubmitPrompt', timeout: GATE_TIMEOUT, failClosed: true },
 ]
 
+/** The steps a Cursor hooks file may name (docs.grok.com/build/agents-window/hooks.md, 2026-12-30). */
+const CURSOR_STEPS = new Set([
+  'sessionStart',
+  'sessionEnd',
+  'preToolUse',
+  'postToolUse',
+  'postToolUseFailure',
+  'subagentStart',
+  'subagentStop',
+  'beforeShellExecution',
+  'afterShellExecution',
+  'beforeMCPExecution',
+  'afterMCPExecution',
+  'beforeReadFile',
+  'afterFileEdit',
+  'beforeSubmitPrompt',
+  'preCompact',
+  'stop',
+  'afterAgentResponse',
+  'afterAgentThought',
+  'beforeTabFileRead',
+  'afterTabFileEdit',
+  'workspaceOpen',
+])
+
 /** What marks an entry of a Cursor hooks file as ours, whichever copy of the bundle it runs. */
-const OURS = /agntz-scan\.mjs"? hook cursor /
+const OURS = /agntz-scan\.mjs['"]? hook cursor /
 
 type CursorEntry = { command: string; matcher?: string; timeout?: number; failClosed?: boolean }
 type CursorFile = { version: number; hooks: Record<string, CursorEntry[]> }
 
-/** Our Cursor hooks for a bundle at `script` (a path, or `${CURSOR_PLUGIN_ROOT}/…` in a plugin). */
+/**
+ * `path` as one literal word in the shell Cursor runs a hook command in: zsh, bash or sh on macOS
+ * and Linux, PowerShell on Windows. Single quotes keep `$`, backticks and spaces literal in all of
+ * them; a path holding a single quote is refused rather than escaped two ways.
+ */
+function shellWord(path: string): string {
+  if (path.includes("'")) throw new Error(`cannot name ${path} in a hook command: it contains a single quote`)
+  return `'${path}'`
+}
+
+/** Our Cursor hooks for a bundle at `script` (an absolute path, or `./dist/…` in the plugin folder). */
 export function cursorHooks(script: string): CursorFile {
   const hooks: Record<string, CursorEntry[]> = {}
-  for (const { event, ...rest } of CURSOR_EVENTS) hooks[event] = [{ command: `node "${script}" hook cursor ${event}`, ...rest }]
+  for (const { event, ...rest } of CURSOR_EVENTS) hooks[event] = [{ command: `node ${shellWord(script)} hook cursor ${event}`, ...rest }]
   return { version: 1, hooks }
 }
 
@@ -49,10 +91,60 @@ export function grokHooks(script: string): Record<string, unknown> {
   }
 }
 
-function writeAtomic(path: string, content: string): void {
+/**
+ * Why Cursor would refuse this hooks file, or would not run our entries in it, or null. Cursor
+ * loads none of a file it refuses, so `failClosed` would never apply. Checked: the top level holds
+ * only `version` (a positive integer) and `hooks`; each step is one Cursor knows; each entry is a
+ * command or prompt hook with Cursor's field types; no matcher group (a `hooks` list, Claude's
+ * shape), which Cursor does not run and which makes it refuse the file beside its own entries.
+ */
+export function cursorFileProblem(file: unknown): string | null {
+  if (!file || typeof file !== 'object' || Array.isArray(file)) return 'it is not a JSON object'
+  const { version, hooks, ...rest } = file as Record<string, unknown>
+  const extra = Object.keys(rest)
+  if (extra.length) return `it holds ${extra.join(', ')}, which a Cursor hooks file does not`
+  if (version !== undefined && !(Number.isInteger(version) && (version as number) > 0)) return '"version" is not a positive integer'
+  if (hooks === undefined) return null
+  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return '"hooks" is not an object'
+  for (const [step, list] of Object.entries(hooks as Record<string, unknown>)) {
+    if (!CURSOR_STEPS.has(step)) return `"${step}" is not a step Cursor knows`
+    if (!Array.isArray(list)) return `"${step}" is not a list of hooks`
+    for (const entry of list as unknown[]) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return `an entry of "${step}" is not an object`
+      const { type, command, prompt, matcher, timeout, failClosed, loop_limit: loopLimit, hooks: group } = entry as Record<string, unknown>
+      if (group !== undefined) return `"${step}" holds a matcher group (a "hooks" list), which Cursor does not run`
+      if (type !== undefined && type !== 'command' && type !== 'prompt') return `an entry of "${step}" has an unknown type`
+      if (type === 'prompt' ? typeof prompt !== 'string' : typeof command !== 'string') return `an entry of "${step}" has no ${type === 'prompt' ? 'prompt' : 'command'}`
+      if (matcher !== undefined && typeof matcher !== 'string') return `an entry of "${step}" has a matcher that is not text`
+      if (timeout !== undefined && !(typeof timeout === 'number' && timeout > 0)) return `an entry of "${step}" has a timeout that is not a positive number`
+      if (failClosed !== undefined && typeof failClosed !== 'boolean') return `an entry of "${step}" has a failClosed that is not true or false`
+      if (loopLimit !== undefined && loopLimit !== null && !(Number.isInteger(loopLimit) && (loopLimit as number) > 0)) return `an entry of "${step}" has a loop_limit that is not a positive whole number`
+    }
+  }
+  return null
+}
+
+/**
+ * Writes `path` whole, keeping the permissions of the file it replaces. A link (a hooks file kept
+ * in a dotfiles repository) stays a link: the file it points to is written.
+ */
+function writeAtomic(link: string, content: string): void {
+  let path = link
+  try {
+    path = realpathSync(link)
+  } catch {
+    // a new file
+  }
   mkdirSync(dirname(path), { recursive: true })
+  let mode: number | undefined
+  try {
+    mode = statSync(path).mode & 0o777
+  } catch {
+    // a new file
+  }
   const temp = `${path}.agntz-scan-${process.pid}`
   writeFileSync(temp, content)
+  if (mode !== undefined) chmodSync(temp, mode)
   renameSync(temp, path)
 }
 
@@ -66,25 +158,27 @@ function copyBundle(script: string): void {
 
 /**
  * Merges our entries into ~/.cursor/hooks.json, replacing earlier ones of ours and keeping the
- * user's own. A file that is not a Cursor hooks file is left alone and reported.
+ * user's own. A file Cursor would refuse, or that is not a Cursor hooks file, is left alone and
+ * reported: nothing in it would run.
  */
 export function installCursor(script: string): void {
   const path = cursorHooksPath()
+  const ours = cursorHooks(bundlePath()).hooks
   let file: CursorFile = { version: 1, hooks: {} }
   if (existsSync(path)) {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    const hooks = (parsed as { hooks?: unknown })?.hooks
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || (hooks !== undefined && (typeof hooks !== 'object' || hooks === null || Array.isArray(hooks)))) {
-      throw new Error(`${path} is not a Cursor hooks file; fix or move it, then run agntz-scan init again`)
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(readFileSync(path, 'utf8'))
+    } catch {
+      throw new Error(`${path} is not valid JSON; fix or move it, then run agntz-scan init again`)
     }
-    file = { ...(parsed as CursorFile), version: (parsed as CursorFile).version || 1, hooks: { ...((hooks as CursorFile['hooks']) ?? {}) } }
+    const problem = cursorFileProblem(parsed)
+    if (problem) throw new Error(`${path}: ${problem}. Cursor would not load it; fix or move it, then run agntz-scan init again`)
+    const existing = parsed as Partial<CursorFile>
+    file = { version: existing.version ?? 1, hooks: { ...(existing.hooks ?? {}) } }
   }
   copyBundle(script)
-  const ours = cursorHooks(bundlePath()).hooks
-  for (const [event, list] of Object.entries(file.hooks)) {
-    if (!Array.isArray(list)) throw new Error(`${path}: "${event}" is not a list of hooks; fix it, then run agntz-scan init again`)
-    file.hooks[event] = list.filter((entry) => !(typeof entry?.command === 'string' && OURS.test(entry.command)))
-  }
+  for (const [event, list] of Object.entries(file.hooks)) file.hooks[event] = list.filter((entry) => !OURS.test(entry.command ?? ''))
   for (const [event, list] of Object.entries(ours)) file.hooks[event] = [...(file.hooks[event] ?? []), ...list]
   writeAtomic(path, `${JSON.stringify(file, null, 2)}\n`)
 }
@@ -110,10 +204,28 @@ export function bundleVersion(): string | null {
   return result.status === 0 ? result.stdout.trim() : null
 }
 
+const sha256 = (path: string): string | null => {
+  try {
+    return createHash('sha256').update(readFileSync(path)).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Whether the bundle copy the hooks run is the program running now, byte for byte: two builds can
+ * print the same version (a copy from before an agent's handler was added).
+ */
+export function bundleCurrent(script: string | undefined): boolean {
+  const copy = sha256(bundlePath())
+  return copy !== null && script !== undefined && copy === sha256(script)
+}
+
 /** Whether our entries are in the Cursor hooks file at all. */
 export function cursorInstalled(): boolean {
   try {
-    return OURS.test(readFileSync(cursorHooksPath(), 'utf8').replace(/\\"/g, '"'))
+    const file = JSON.parse(readFileSync(cursorHooksPath(), 'utf8')) as Partial<CursorFile>
+    return Object.values(file.hooks ?? {}).some((list) => Array.isArray(list) && list.some((entry) => OURS.test(entry?.command ?? '')))
   } catch {
     return false
   }
@@ -122,30 +234,31 @@ export function cursorInstalled(): boolean {
 /** Whether our grok hook file is there. */
 export const grokInstalled = (): boolean => existsSync(grokHooksPath())
 
-/** What is wrong with our entries in the Cursor hooks file, or null when all are there. */
+/** What keeps our Cursor hooks from running as installed, or null when nothing does. */
 export function cursorProblem(): string | null {
-  let file: CursorFile
+  let file: unknown
   try {
-    file = JSON.parse(readFileSync(cursorHooksPath(), 'utf8')) as CursorFile
+    file = JSON.parse(readFileSync(cursorHooksPath(), 'utf8'))
   } catch {
     return `${cursorHooksPath()} is missing or not valid JSON`
   }
-  const want = cursorHooks(bundlePath()).hooks
-  for (const [event, [entry]] of Object.entries(want)) {
-    const found = file.hooks?.[event]?.find((candidate) => candidate?.command === entry?.command)
+  const problem = cursorFileProblem(file)
+  if (problem) return `Cursor would not load ${cursorHooksPath()}: ${problem}`
+  const hooks = (file as Partial<CursorFile>).hooks ?? {}
+  for (const [event, [entry]] of Object.entries(cursorHooks(bundlePath()).hooks)) {
+    const found = hooks[event]?.find((candidate) => candidate.command === entry?.command)
     if (!found || found.failClosed !== entry?.failClosed || found.timeout !== entry?.timeout || found.matcher !== entry?.matcher) return `the ${event} hook is missing or changed`
   }
   return null
 }
 
-/** What is wrong with our grok hook file, or null when it is as installed. */
+/** What is wrong with our grok hook file, or null when it holds what init wrote (in any layout). */
 export function grokProblem(): string | null {
+  let file: unknown
   try {
-    return readFileSync(grokHooksPath(), 'utf8') === `${JSON.stringify(grokHooks(bundlePath()), null, 2)}\n` ? null : `${grokHooksPath()} was changed`
+    file = JSON.parse(readFileSync(grokHooksPath(), 'utf8'))
   } catch {
-    return `${grokHooksPath()} is missing`
+    return `${grokHooksPath()} is missing or not valid JSON`
   }
+  return JSON.stringify(file) === JSON.stringify(grokHooks(bundlePath())) ? null : `${grokHooksPath()} was changed`
 }
-
-/** Whether the bundle copy the hooks run is this version. */
-export const bundleCurrent = (): boolean => bundleVersion() === VERSION

@@ -159,18 +159,19 @@ async function doctor(): Promise<number> {
   } else {
     console.log('--    Copilot CLI not found on PATH')
   }
-  // The Cursor and grok hooks run the bundle copy init made: it must be there and this version.
-  const copy = () => `bundle ${bundleVersion() ?? 'missing'}${bundleCurrent() ? '' : `, not ${VERSION}: run agntz-scan init`}`
+  // The Cursor and grok hooks run the bundle copy init made: it must be there and be this program.
+  const current = bundleCurrent(runtime.script)
+  const copy = () => `bundle ${bundleVersion() ?? 'missing'}${current ? '' : `, not the one running now (${VERSION}): run agntz-scan init`}`
   if (cursorInstalled()) {
     const problem = cursorProblem()
-    line(!problem && bundleCurrent(), `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
+    line(!problem && current, `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
   } else {
     console.log(hasCursor() ? '--    Cursor found; its hooks are not installed (agntz-scan init installs them)' : '--    Cursor not found')
   }
   const grok = grokVersion()
   if (grokInstalled()) {
     const problem = grokProblem()
-    line(!problem && bundleCurrent(), `grok hooks in ${grokHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
+    line(!problem && current, `grok hooks in ${grokHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
   } else {
     console.log(grok ? `--    grok ${grok} found; its hooks are not installed (agntz-scan init installs them)` : '--    grok not found on PATH')
   }

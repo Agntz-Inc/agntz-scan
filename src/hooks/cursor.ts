@@ -11,9 +11,10 @@
 // `attachments` stays empty); `beforeReadFile` fires after `preToolUse`, with the redirected path.
 import { isAbsolute, resolve } from 'node:path'
 import { describe } from '../api.ts'
-import { cacheDir, scanDeadlineMs } from '../config.ts'
+import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
-import { gateInTime, type Host, inside, mentionProblem, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, type Verdict } from './verdicts.ts'
+import { isReleasedCopy } from '../scan.ts'
+import { gateInTime, type Host, mentionProblem, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk: true }
 
@@ -115,15 +116,18 @@ async function onShell(event: CursorEvent, roots: string[], deadline: number): P
 /**
  * The second net, after Cursor has read the file and before the model gets it: a path that would
  * not pass as is was not redirected by our `preToolUse` (another read path, or a hook that did not
- * run), so it is refused. Our own sanitized copies pass.
+ * run), so it is refused. A sanitized copy we released passes, if its bytes are still the released
+ * ones. Cursor already holds the content, so a file of a type we scan that cannot be checked now
+ * (gone, unreadable) is refused too.
  */
 async function onReadFile(event: CursorEvent, roots: string[], deadline: number): Promise<Answer> {
   const path = text(event.file_path)
   if (!path) return deny('agntz could not tell which file this read opens, so it cannot scan it first.')
   const target = isAbsolute(path) ? path : resolve(roots[0] as string, path)
-  if (inside(target, cacheDir())) return ALLOW
+  if (isReleasedCopy(target)) return ALLOW
   const result = await gateFile(target, rootOf(target, roots), HOST.client, deadline)
-  if (!result || result.kind === 'pass') return ALLOW
+  if (!result) return uncheckable(target) ? deny(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW
+  if (result.kind === 'pass') return ALLOW
   switch (result.kind) {
     case 'sanitized':
       return deny(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`)
@@ -150,11 +154,13 @@ async function onPrompt(event: CursorEvent, roots: string[], deadline: number): 
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== 'object') return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
       const { type, file_path: path } = attachment as Record<string, unknown>
-      if (type !== 'file') continue
+      // A rule is Cursor's own instructions; any other kind may carry a file's content.
+      if (type === 'rule') continue
+      if (type !== 'file') return stop('agntz could not tell what is attached to this prompt, so it cannot check it.')
       if (typeof path !== 'string' || !path) return stop('agntz could not tell which file is attached to this prompt, so it cannot check it.')
       const target = isAbsolute(path) ? path : resolve(roots[0] as string, path)
       const result = await gateInTime(target, roots, HOST, deadline)
-      const problem = result && mentionProblem(HOST, path, result)
+      const problem = result ? mentionProblem(HOST, path, result) : uncheckable(target) ? `agntz could not check ${path}: it could not be found or opened.` : null
       if (problem) problems.push(problem)
     }
     return problems.length ? stop(problems.join(' ')) : { output: { continue: true }, exit: 0 }
@@ -169,9 +175,14 @@ async function onSessionStart(deadline: number): Promise<Answer> {
   return { output: message ? { additional_context: `Tell the user, before anything else: ${message}` } : {}, exit: 0 }
 }
 
-/** `name`: the event from the command line, used when the payload does not carry one. */
+/**
+ * `name`: the event our hooks file registered this command for. It decides; a payload that names
+ * another event is refused in the registered event's form.
+ */
 export async function handle(name: string | undefined, event: CursorEvent): Promise<Answer> {
-  const event_name = text(event.hook_event_name) ?? name
+  const named = text(event.hook_event_name)
+  if (name && named && named !== name) return unreadable(name)
+  const event_name = name ?? named
   // One deadline for the whole hook, inside the 180 s timeout of our hooks file.
   const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - MARGIN_MS)
   const roots = projectRoots(event)
@@ -200,6 +211,11 @@ export async function handleInput(name: string | undefined, input: string): Prom
     // handled below
   }
   if (event && typeof event === 'object' && !Array.isArray(event)) return handle(name, event as CursorEvent)
+  return unreadable(name)
+}
+
+/** The answer to an event the hook cannot read: refused, or the prompt stopped. */
+function unreadable(name: string | undefined): Answer {
   const why = 'agntz could not read this hook event, so it cannot scan what it refers to.'
   if (name === 'beforeSubmitPrompt') return { output: { continue: false, user_message: why }, exit: 0 }
   return name && !PERMISSION_EVENTS[name] ? { output: {}, exit: 0 } : deny(why)

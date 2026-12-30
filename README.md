@@ -87,8 +87,9 @@ check them. What differs from Claude Code:
   that may be read only as its sanitized copy is refused there.
 - Cursor cannot ask you to confirm a read, so a file flagged for review is refused when read, and
   put to you when a shell command reads it. `grok` asks.
-- Every Cursor hook is declared with `failClosed: true`: without it, Cursor lets a call through
-  when a hook crashes, times out or prints nothing.
+- The Cursor hooks that gate a read, a command or a prompt are declared with `failClosed: true`:
+  without it, Cursor lets the call through when a hook crashes, times out or prints nothing. The
+  session hook, which only passes on a sign-in code, is not.
 - In `grok`, files are scanned on `read_file`, `grep` and shell commands, and an `@` file, which
   `grok` puts into the prompt without reading it, is checked before the prompt is sent. `grok` runs
   your hooks only in a folder you have trusted, and lists the entries of `~/.cursor/hooks.json` as
@@ -102,8 +103,10 @@ check them. What differs from Claude Code:
   request to pass it on. To sign in again, run `npx agntz-scan login`.
 
 Both also load the Claude Code plugins enabled in `~/.claude/settings.json`, so with the plugin
-installed in Claude Code its hooks run there too and scan the same reads. Without `init`, that is
-the only protection they get, and Cursor does not apply the plugin's `onFailure` setting: it lets a
+installed in Claude Code its hooks run there too and scan the same reads. Cursor then refuses a
+shell command reading a file flagged for review instead of asking you, since the plugin's hook
+cannot ask there and a refusal from either hook wins. Without `init`, the plugin is the only
+protection they get, and Cursor does not apply the plugin's `onFailure` setting: it lets a
 call through when the hook cannot start (no `node` on `PATH`), is killed or times out. Under Cursor
 that hook answers within its own deadline (at most 120 s, against the plugin's 180 s), starts no
 new check after it, and exits 2 on any error of its own, so a slow or unreachable API is refused.
@@ -216,8 +219,10 @@ Required; it installs the same hooks from `plugin/cursor/hooks.json`. Turn on **
 are ready** in the dashboard, or the first prompt after Cursor starts may run before the hooks load.
 
 For `grok`, put the hooks in `/etc/grok/requirements.toml` or `/etc/grok/managed_config.toml`,
-which a developer cannot disable: see Grok Build's hooks guide, "Enforced hooks". The entries are
-those of `~/.grok/hooks/agntz-scan.json` as `init` writes it.
+which a developer cannot disable: see Grok Build's hooks guide, "Enforced hooks". Use the entries
+of `~/.grok/hooks/agntz-scan.json` as `init` writes it, with the program path replaced by
+`plugin/dist/agntz-scan.mjs` in a release deployed to a directory only an administrator can write:
+the copy `init` makes lives in the user's own configuration folder.
 
 ## For your own agent
 
@@ -354,8 +359,10 @@ scanned and nothing is cached.
   1.0.129 is not supported: `doctor` says so and `init` skips it.
 - Under Copilot, give the MCP tool `scan_file` an absolute path: its server may start in the plugin's
   directory, where a relative path does not point into the project.
-- Cursor's cloud agents run no hooks in their first, read-only turns, and Tab completions are not
-  gated. Cursor and `grok` were tested at Cursor 3.36.19 and `grok` 2.0.31.
+- Cursor's cloud agents do not run the hooks `init` installs nor the enterprise hooks file: they
+  run only a repository's `.cursor/hooks.json` and hooks set in Cursor's dashboard, and none in
+  their first, read-only turns. Tab completions are not gated. Cursor and `grok` were tested at
+  Cursor 3.36.19 and `grok` 2.0.31.
 - Codex and other coding agents are not supported yet.
 
 ## Development

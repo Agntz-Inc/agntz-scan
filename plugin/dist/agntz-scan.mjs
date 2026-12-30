@@ -486,8 +486,8 @@ import { basename as basename3 } from "node:path";
 
 // src/scan.ts
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
-import { basename as basename2, join as join5 } from "node:path";
+import { mkdirSync as mkdirSync3, readdirSync, readFileSync as readFileSync3, renameSync as renameSync3, rmSync as rmSync2, statSync as statSync3, writeFileSync as writeFileSync3 } from "node:fs";
+import { basename as basename2, dirname as dirname2, join as join5 } from "node:path";
 import { setTimeout as sleep3 } from "node:timers/promises";
 
 // src/scope.ts
@@ -636,6 +636,14 @@ var TooLarge = class extends Error {
 };
 var RETENTION_MS = 30 * 24 * 3600 * 1e3;
 var hash = (text2, length) => createHash("sha256").update(text2).digest("hex").slice(0, length);
+var sha256Of = (data) => createHash("sha256").update(data).digest("hex");
+function fileSha256(path) {
+  try {
+    return sha256Of(readFileSync3(path));
+  } catch {
+    return null;
+  }
+}
 var root = (credential) => join5(cacheDir(), account(), hash(credential.account_email, 16));
 function writeAtomic(path, data) {
   mkdirSync3(join5(path, ".."), { recursive: true, mode: 448 });
@@ -728,12 +736,31 @@ async function engineOf(token, scanId, deadline) {
 var wantsCopy = (scan2) => scan2.decision?.outcome === "allow" && scan2.decision.recommended_artifact === "sanitized";
 var tokenRejected = (error) => error instanceof ApiError && !(error instanceof StorageError) && error.status === 401;
 var releasesRecommended = (scan2) => scan2.decision?.outcome === "allow" && scan2.release?.allowed === true && scan2.decision.recommended_artifact !== "none" && scan2.release.artifact?.type === scan2.decision.recommended_artifact;
-async function fetchSanitized(token, dir, scan2, deadline, downloaded) {
+async function fetchSanitized(token, dir, scan2, deadline, downloaded, expected) {
   const name = basename2(scan2.release?.artifact?.filename || scan2.filename || "released");
   const path = join5(dir, "released", scan2.id, name === ".." || name === "." ? "released" : name);
-  if (existsSync(path)) return path;
-  writeAtomic(path, downloaded ?? await downloadReleased(token, scan2.id, deadline));
-  return path;
+  if (expected && fileSha256(path) === expected) return { path, sha256: expected };
+  const bytes = downloaded ?? await downloadReleased(token, scan2.id, deadline);
+  writeAtomic(path, bytes);
+  return { path, sha256: sha256Of(bytes) };
+}
+function isReleasedCopy(path) {
+  const scanDir = dirname2(path);
+  const releasedDir = dirname2(scanDir);
+  if (basename2(releasedDir) !== "released") return false;
+  const scansDir = join5(dirname2(releasedDir), "scans");
+  let names = [];
+  try {
+    names = readdirSync(scansDir);
+  } catch {
+    return false;
+  }
+  const actual = fileSha256(path);
+  if (!actual) return false;
+  return names.some((name) => {
+    const entry = readJson(join5(scansDir, name));
+    return entry?.sanitized_path === path && entry.sanitized_sha256 === actual;
+  });
 }
 function verdict(scan2, sanitizedPath, cached, released) {
   return { scanId: scan2.id, decision: scan2.decision, release: scan2.release ?? null, sanitizedPath, cached, ...released && { released } };
@@ -778,15 +805,21 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         prune(dir);
         return verdict(scan2, null, true, released);
       }
-      if (!gone && hit.sanitized_path && existsSync(hit.sanitized_path)) {
+      if (!gone && hit.sanitized_path && hit.sanitized_sha256 && fileSha256(hit.sanitized_path) === hit.sanitized_sha256) {
         prune(dir);
         return verdict(scan2, hit.sanitized_path, true, released);
       }
-      if (!gone && released && wantsCopy(scan2)) {
-        const restored = await fetchSanitized(token, dir, scan2, deadline, released);
-        writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored }));
-        prune(dir);
-        return verdict(scan2, restored, true, released);
+      if (!gone && wantsCopy(scan2)) {
+        try {
+          const restored = await fetchSanitized(token, dir, scan2, deadline, released);
+          writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored.path, sanitized_sha256: restored.sha256 }));
+          prune(dir);
+          return verdict(scan2, restored.path, true, released);
+        } catch (error) {
+          if (tokenRejected(error)) throw error;
+          if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
+          gone = true;
+        }
       }
     }
   }
@@ -843,10 +876,18 @@ async function scanFile(credential, path, contentType, deadline, name = basename
           throw error;
         }
       }
-      const entry = { scan_id: scan2.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version, accepted_under: acceptedUnder };
+      const entry = {
+        scan_id: scan2.id,
+        sha256: sha,
+        cached_at: Date.now(),
+        sanitized_path: sanitized?.path ?? null,
+        sanitized_sha256: sanitized?.sha256 ?? null,
+        engine_version: version,
+        accepted_under: acceptedUnder
+      };
       writeAtomic(entryPath, JSON.stringify(entry));
       prune(dir);
-      return verdict(scan2, sanitized, false, released);
+      return verdict(scan2, sanitized?.path ?? null, false, released);
     } catch (error) {
       if (error instanceof ScanFailed || error instanceof ScanTimeout || tokenRejected(error)) throw error;
       throw new ScanRequestFailed(ref.id, error);
@@ -1869,13 +1910,13 @@ function redirects(words, from, operand, skipTo = from) {
 
 // src/hooks/verdicts.ts
 import { realpathSync as realpathSync2 } from "node:fs";
-import { basename as basename5, dirname as dirname3, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep3 } from "node:path";
+import { basename as basename5, dirname as dirname4, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep3 } from "node:path";
 function canonical(path) {
   try {
     return realpathSync2(path);
   } catch {
     try {
-      return join7(realpathSync2(dirname3(path)), basename5(path));
+      return join7(realpathSync2(dirname4(path)), basename5(path));
     } catch {
       return resolve3(path);
     }
@@ -2032,6 +2073,11 @@ function mentionedPaths(prompt, cwd, syntax) {
   }
   return paths;
 }
+function uncheckable(path) {
+  if (!IN_SCOPE_EXTENSION.test(path)) return false;
+  const media = !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
+  return media || !exists(path);
+}
 function mentionProblem(host, name, result) {
   switch (result.kind) {
     case "pass":
@@ -2050,9 +2096,7 @@ async function mentionProblems(host, prompt, cwd, roots, deadline, strict = fals
   const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline);
     if (result) return mentionProblem(host, path, result);
-    const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
-    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`;
-    return null;
+    return strict && uncheckable(path) ? `agntz could not check ${path}: it could not be found or opened.` : null;
   });
   return results.filter((text2) => Boolean(text2));
 }
@@ -2457,9 +2501,10 @@ async function onReadFile(event, roots, deadline) {
   const path = text(event.file_path);
   if (!path) return deny3("agntz could not tell which file this read opens, so it cannot scan it first.");
   const target = isAbsolute4(path) ? path : resolve4(roots[0], path);
-  if (inside2(target, cacheDir())) return ALLOW;
+  if (isReleasedCopy(target)) return ALLOW;
   const result = await gateFile(target, rootOf(target, roots), HOST2.client, deadline);
-  if (!result || result.kind === "pass") return ALLOW;
+  if (!result) return uncheckable(target) ? deny3(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW;
+  if (result.kind === "pass") return ALLOW;
   switch (result.kind) {
     case "sanitized":
       return deny3(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`);
@@ -2480,11 +2525,12 @@ async function onPrompt2(event, roots, deadline) {
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== "object") return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
       const { type, file_path: path } = attachment;
-      if (type !== "file") continue;
+      if (type === "rule") continue;
+      if (type !== "file") return stop2("agntz could not tell what is attached to this prompt, so it cannot check it.");
       if (typeof path !== "string" || !path) return stop2("agntz could not tell which file is attached to this prompt, so it cannot check it.");
       const target = isAbsolute4(path) ? path : resolve4(roots[0], path);
       const result = await gateInTime(target, roots, HOST2, deadline);
-      const problem = result && mentionProblem(HOST2, path, result);
+      const problem = result ? mentionProblem(HOST2, path, result) : uncheckable(target) ? `agntz could not check ${path}: it could not be found or opened.` : null;
       if (problem) problems.push(problem);
     }
     return problems.length ? stop2(problems.join(" ")) : { output: { continue: true }, exit: 0 };
@@ -2497,7 +2543,9 @@ async function onSessionStart3(deadline) {
   return { output: message ? { additional_context: `Tell the user, before anything else: ${message}` } : {}, exit: 0 };
 }
 async function handle3(name, event) {
-  const event_name = text(event.hook_event_name) ?? name;
+  const named = text(event.hook_event_name);
+  if (name && named && named !== name) return unreadable(name);
+  const event_name = name ?? named;
   const deadline = Date.now() + Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS3 - MARGIN_MS2);
   const roots = projectRoots2(event);
   switch (event_name) {
@@ -2522,6 +2570,9 @@ async function handleInput2(name, input) {
   } catch {
   }
   if (event && typeof event === "object" && !Array.isArray(event)) return handle3(name, event);
+  return unreadable(name);
+}
+function unreadable(name) {
   const why = "agntz could not read this hook event, so it cannot scan what it refers to.";
   if (name === "beforeSubmitPrompt") return { output: { continue: false, user_message: why }, exit: 0 };
   return name && !PERMISSION_EVENTS[name] ? { output: {}, exit: 0 } : deny3(why);
@@ -2653,28 +2704,28 @@ function typeOf2(data, filename, contentType) {
   if (!type) throw unsupported(filename, "neither its name nor its first bytes show a type agntz scans");
   return type;
 }
-var unreadable = (path, error) => new InputError(error.code ?? "unreadable", `${path} could not be read: ${error.message}`, { cause: error });
+var unreadable2 = (path, error) => new InputError(error.code ?? "unreadable", `${path} could not be read: ${error.message}`, { cause: error });
 var MAX_TIMER_MS = 2 ** 31 - 1;
 async function readPath(path, filename, deadline) {
   const notAFile = () => new InputError("not_a_file", `${path} is not a regular file (a pipe, socket or device); pass its bytes instead`);
   let abandoned = false;
   const reading = (async () => {
     const info = await stat(path).catch((error) => {
-      throw unreadable(path, error);
+      throw unreadable2(path, error);
     });
     if (info.isDirectory()) throw new InputError("EISDIR", `${path} is a directory, not a file`);
     if (!info.isFile()) throw notAFile();
     if (info.size > MAX_BYTES) throw tooLarge(filename);
     if (abandoned) throw timedOut(void 0);
     const handle4 = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)).catch((error) => {
-      throw unreadable(path, error);
+      throw unreadable2(path, error);
     });
     try {
       const opened = await handle4.stat();
       if (!opened.isFile()) throw notAFile();
       if (opened.size > MAX_BYTES) throw tooLarge(filename);
       const read = (buffer, offset, position) => handle4.read(buffer, offset, buffer.length - offset, position).catch((error) => {
-        throw unreadable(path, error);
+        throw unreadable2(path, error);
       });
       const data = new Uint8Array(opened.size);
       let total = 0;
@@ -2790,25 +2841,54 @@ async function scanFile2(input, options = {}) {
 
 // src/install.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
-import { copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync4, writeFileSync as writeFileSync4 } from "node:fs";
+import { createHash as createHash3 } from "node:crypto";
+import { chmodSync as chmodSync2, copyFileSync, existsSync as existsSync2, mkdirSync as mkdirSync4, readFileSync as readFileSync4, realpathSync as realpathSync4, renameSync as renameSync4, statSync as statSync6, writeFileSync as writeFileSync4 } from "node:fs";
 import { homedir as homedir3 } from "node:os";
-import { dirname as dirname4, join as join8 } from "node:path";
+import { dirname as dirname5, join as join8 } from "node:path";
 var bundlePath = () => join8(configDir(), "agntz-scan.mjs");
 var cursorHome = () => join8(homedir3(), ".cursor");
 var grokHome = () => process.env.GROK_HOME || join8(homedir3(), ".grok");
 var cursorHooksPath = () => join8(cursorHome(), "hooks.json");
 var grokHooksPath = () => join8(grokHome(), "hooks", "agntz-scan.json");
+var GATE_TIMEOUT = HOOK_TIMEOUT_MS3 / 1e3;
 var CURSOR_EVENTS = [
   { event: "sessionStart", timeout: 20 },
-  { event: "preToolUse", matcher: "^(Read|Grep)$", timeout: 180, failClosed: true },
-  { event: "beforeShellExecution", timeout: 180, failClosed: true },
-  { event: "beforeReadFile", timeout: 180, failClosed: true },
-  { event: "beforeSubmitPrompt", timeout: 180, failClosed: true }
+  { event: "preToolUse", matcher: "^(Read|Grep)$", timeout: GATE_TIMEOUT, failClosed: true },
+  { event: "beforeShellExecution", timeout: GATE_TIMEOUT, failClosed: true },
+  { event: "beforeReadFile", timeout: GATE_TIMEOUT, failClosed: true },
+  { event: "beforeSubmitPrompt", timeout: GATE_TIMEOUT, failClosed: true }
 ];
-var OURS = /agntz-scan\.mjs"? hook cursor /;
+var CURSOR_STEPS = /* @__PURE__ */ new Set([
+  "sessionStart",
+  "sessionEnd",
+  "preToolUse",
+  "postToolUse",
+  "postToolUseFailure",
+  "subagentStart",
+  "subagentStop",
+  "beforeShellExecution",
+  "afterShellExecution",
+  "beforeMCPExecution",
+  "afterMCPExecution",
+  "beforeReadFile",
+  "afterFileEdit",
+  "beforeSubmitPrompt",
+  "preCompact",
+  "stop",
+  "afterAgentResponse",
+  "afterAgentThought",
+  "beforeTabFileRead",
+  "afterTabFileEdit",
+  "workspaceOpen"
+]);
+var OURS = /agntz-scan\.mjs['"]? hook cursor /;
+function shellWord(path) {
+  if (path.includes("'")) throw new Error(`cannot name ${path} in a hook command: it contains a single quote`);
+  return `'${path}'`;
+}
 function cursorHooks(script) {
   const hooks = {};
-  for (const { event, ...rest } of CURSOR_EVENTS) hooks[event] = [{ command: `node "${script}" hook cursor ${event}`, ...rest }];
+  for (const { event, ...rest } of CURSOR_EVENTS) hooks[event] = [{ command: `node ${shellWord(script)} hook cursor ${event}`, ...rest }];
   return { version: 1, hooks };
 }
 function grokHooks(script) {
@@ -2821,10 +2901,46 @@ function grokHooks(script) {
     }
   };
 }
-function writeAtomic2(path, content) {
-  mkdirSync4(dirname4(path), { recursive: true });
+function cursorFileProblem(file) {
+  if (!file || typeof file !== "object" || Array.isArray(file)) return "it is not a JSON object";
+  const { version, hooks, ...rest } = file;
+  const extra = Object.keys(rest);
+  if (extra.length) return `it holds ${extra.join(", ")}, which a Cursor hooks file does not`;
+  if (version !== void 0 && !(Number.isInteger(version) && version > 0)) return '"version" is not a positive integer';
+  if (hooks === void 0) return null;
+  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return '"hooks" is not an object';
+  for (const [step, list] of Object.entries(hooks)) {
+    if (!CURSOR_STEPS.has(step)) return `"${step}" is not a step Cursor knows`;
+    if (!Array.isArray(list)) return `"${step}" is not a list of hooks`;
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return `an entry of "${step}" is not an object`;
+      const { type, command, prompt, matcher, timeout, failClosed, loop_limit: loopLimit, hooks: group } = entry;
+      if (group !== void 0) return `"${step}" holds a matcher group (a "hooks" list), which Cursor does not run`;
+      if (type !== void 0 && type !== "command" && type !== "prompt") return `an entry of "${step}" has an unknown type`;
+      if (type === "prompt" ? typeof prompt !== "string" : typeof command !== "string") return `an entry of "${step}" has no ${type === "prompt" ? "prompt" : "command"}`;
+      if (matcher !== void 0 && typeof matcher !== "string") return `an entry of "${step}" has a matcher that is not text`;
+      if (timeout !== void 0 && !(typeof timeout === "number" && timeout > 0)) return `an entry of "${step}" has a timeout that is not a positive number`;
+      if (failClosed !== void 0 && typeof failClosed !== "boolean") return `an entry of "${step}" has a failClosed that is not true or false`;
+      if (loopLimit !== void 0 && loopLimit !== null && !(Number.isInteger(loopLimit) && loopLimit > 0)) return `an entry of "${step}" has a loop_limit that is not a positive whole number`;
+    }
+  }
+  return null;
+}
+function writeAtomic2(link, content) {
+  let path = link;
+  try {
+    path = realpathSync4(link);
+  } catch {
+  }
+  mkdirSync4(dirname5(path), { recursive: true });
+  let mode;
+  try {
+    mode = statSync6(path).mode & 511;
+  } catch {
+  }
   const temp = `${path}.agntz-scan-${process.pid}`;
   writeFileSync4(temp, content);
+  if (mode !== void 0) chmodSync2(temp, mode);
   renameSync4(temp, path);
 }
 function copyBundle(script) {
@@ -2835,21 +2951,22 @@ function copyBundle(script) {
 }
 function installCursor(script) {
   const path = cursorHooksPath();
+  const ours = cursorHooks(bundlePath()).hooks;
   let file = { version: 1, hooks: {} };
   if (existsSync2(path)) {
-    const parsed = JSON.parse(readFileSync4(path, "utf8"));
-    const hooks = parsed?.hooks;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || hooks !== void 0 && (typeof hooks !== "object" || hooks === null || Array.isArray(hooks))) {
-      throw new Error(`${path} is not a Cursor hooks file; fix or move it, then run agntz-scan init again`);
+    let parsed;
+    try {
+      parsed = JSON.parse(readFileSync4(path, "utf8"));
+    } catch {
+      throw new Error(`${path} is not valid JSON; fix or move it, then run agntz-scan init again`);
     }
-    file = { ...parsed, version: parsed.version || 1, hooks: { ...hooks ?? {} } };
+    const problem = cursorFileProblem(parsed);
+    if (problem) throw new Error(`${path}: ${problem}. Cursor would not load it; fix or move it, then run agntz-scan init again`);
+    const existing = parsed;
+    file = { version: existing.version ?? 1, hooks: { ...existing.hooks ?? {} } };
   }
   copyBundle(script);
-  const ours = cursorHooks(bundlePath()).hooks;
-  for (const [event, list] of Object.entries(file.hooks)) {
-    if (!Array.isArray(list)) throw new Error(`${path}: "${event}" is not a list of hooks; fix it, then run agntz-scan init again`);
-    file.hooks[event] = list.filter((entry) => !(typeof entry?.command === "string" && OURS.test(entry.command)));
-  }
+  for (const [event, list] of Object.entries(file.hooks)) file.hooks[event] = list.filter((entry) => !OURS.test(entry.command ?? ""));
   for (const [event, list] of Object.entries(ours)) file.hooks[event] = [...file.hooks[event] ?? [], ...list];
   writeAtomic2(path, `${JSON.stringify(file, null, 2)}
 `);
@@ -2869,9 +2986,21 @@ function bundleVersion() {
   const result = spawnSync3(process.execPath, [bundlePath(), "--version"], { encoding: "utf8", timeout: 15e3 });
   return result.status === 0 ? result.stdout.trim() : null;
 }
+var sha256 = (path) => {
+  try {
+    return createHash3("sha256").update(readFileSync4(path)).digest("hex");
+  } catch {
+    return null;
+  }
+};
+function bundleCurrent(script) {
+  const copy = sha256(bundlePath());
+  return copy !== null && script !== void 0 && copy === sha256(script);
+}
 function cursorInstalled() {
   try {
-    return OURS.test(readFileSync4(cursorHooksPath(), "utf8").replace(/\\"/g, '"'));
+    const file = JSON.parse(readFileSync4(cursorHooksPath(), "utf8"));
+    return Object.values(file.hooks ?? {}).some((list) => Array.isArray(list) && list.some((entry) => OURS.test(entry?.command ?? "")));
   } catch {
     return false;
   }
@@ -2884,22 +3013,24 @@ function cursorProblem() {
   } catch {
     return `${cursorHooksPath()} is missing or not valid JSON`;
   }
-  const want = cursorHooks(bundlePath()).hooks;
-  for (const [event, [entry]] of Object.entries(want)) {
-    const found = file.hooks?.[event]?.find((candidate) => candidate?.command === entry?.command);
+  const problem = cursorFileProblem(file);
+  if (problem) return `Cursor would not load ${cursorHooksPath()}: ${problem}`;
+  const hooks = file.hooks ?? {};
+  for (const [event, [entry]] of Object.entries(cursorHooks(bundlePath()).hooks)) {
+    const found = hooks[event]?.find((candidate) => candidate.command === entry?.command);
     if (!found || found.failClosed !== entry?.failClosed || found.timeout !== entry?.timeout || found.matcher !== entry?.matcher) return `the ${event} hook is missing or changed`;
   }
   return null;
 }
 function grokProblem() {
+  let file;
   try {
-    return readFileSync4(grokHooksPath(), "utf8") === `${JSON.stringify(grokHooks(bundlePath()), null, 2)}
-` ? null : `${grokHooksPath()} was changed`;
+    file = JSON.parse(readFileSync4(grokHooksPath(), "utf8"));
   } catch {
-    return `${grokHooksPath()} is missing`;
+    return `${grokHooksPath()} is missing or not valid JSON`;
   }
+  return JSON.stringify(file) === JSON.stringify(grokHooks(bundlePath())) ? null : `${grokHooksPath()} was changed`;
 }
-var bundleCurrent = () => bundleVersion() === VERSION;
 
 // src/mcp.ts
 import { resolve as resolve5 } from "node:path";
@@ -3108,17 +3239,18 @@ async function doctor() {
   } else {
     console.log("--    Copilot CLI not found on PATH");
   }
-  const copy = () => `bundle ${bundleVersion() ?? "missing"}${bundleCurrent() ? "" : `, not ${VERSION}: run agntz-scan init`}`;
+  const current = bundleCurrent(runtime.script);
+  const copy = () => `bundle ${bundleVersion() ?? "missing"}${current ? "" : `, not the one running now (${VERSION}): run agntz-scan init`}`;
   if (cursorInstalled()) {
     const problem = cursorProblem();
-    line(!problem && bundleCurrent(), `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`);
+    line(!problem && current, `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`);
   } else {
     console.log(hasCursor() ? "--    Cursor found; its hooks are not installed (agntz-scan init installs them)" : "--    Cursor not found");
   }
   const grok = grokVersion();
   if (grokInstalled()) {
     const problem = grokProblem();
-    line(!problem && bundleCurrent(), `grok hooks in ${grokHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`);
+    line(!problem && current, `grok hooks in ${grokHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`);
   } else {
     console.log(grok ? `--    grok ${grok} found; its hooks are not installed (agntz-scan init installs them)` : "--    grok not found on PATH");
   }
