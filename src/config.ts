@@ -1,7 +1,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-export const VERSION = '0.2.2'
+export const VERSION = '0.2.3'
 export const PROD_API = 'https://app.agntz.io/api/public/v1'
 export const MARKETPLACE = 'Agntz-Inc/agntz-scan'
 export const SUPPORT = 'support@agntz.io'
