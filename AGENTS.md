@@ -14,4 +14,7 @@ in the private `agntz2.0` repository (`docs/public-api.md`).
   through on an error.
 - Checks: `npm run typecheck && npm test && npm run check:bundle && node scripts/check-version.mjs`.
 - A release is a `v<version>` tag on `main`, staged on npm by `.github/workflows/release.yml` and
-  approved by a maintainer on npmjs.com (README, "Releasing"). Never publish from a laptop.
+  approved by a maintainer on npmjs.com (README, "Releasing"). The `Release PR` workflow keeps
+  `release/next` as the next release and tags the version once its pull request is merged;
+  never push to that branch, and never publish from a laptop. The places that carry the version
+  are listed once, in `scripts/versions.mjs`.

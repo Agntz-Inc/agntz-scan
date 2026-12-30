@@ -382,36 +382,66 @@ node scripts/check-version.mjs
 ### Releasing
 
 A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer approves it there.
+Two people act: whoever merges the release pull request, and a maintainer who approves on npm.
 
-1. On a branch, set the new version in `package.json` and `package-lock.json`
-   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json`,
-   `plugin/plugin.json`, `plugin/.cursor-plugin/plugin.json` and `src/config.ts`, then run
-   `npm run build` and commit the rebuilt bundle. Merge the pull request.
-2. Tag the merge commit on `main` and push the tag:
-   `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
-3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
+1. After each merge to `main`, the `Release PR` workflow keeps the branch `release/next` one
+   commit ahead of `main`: "Release x.y.z", with the version set in every place that carries it
+   (`node scripts/bump-version.mjs`), the bundle rebuilt, and a message listing the pull requests
+   merged since the last release. Do not push to `release/next` yourself: the workflow replaces it.
+2. When you want to release, open the pull request from `release/next` (the run's summary links
+   it; GitHub fills in the title and description from the commit) and label it `infra`. The
+   organization does not let workflows open pull requests, so this is a person's click. Once it is
+   open, the workflow keeps its title and description current; after it updates the branch, CI on
+   the pull request may wait for approval in the merge box (`Release` runs every check again
+   anyway). The next version is a patch; add the label `release:minor` or `release:major` for a
+   larger step and the branch is redone.
+3. Merge it. The workflow tags the commit on `main` that set the version `v<x.y.z>` and starts
+   the `Release` workflow on that tag. It works from `main`'s state rather than from the merge
+   event, so if its run was dropped or failed, re-running `Release PR` (Actions → Release PR →
+   Run workflow) tags the version and starts a `Release` that never ran. A `Release` run that
+   failed is re-run itself. Only the version `main` carries is released this way: if two version
+   changes land before the workflow runs, a maintainer pushes the earlier tag by hand.
+4. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
    the checks and packs the tarball in a job with no npm credential, then stages that tarball with
    `npm stage publish` in a job that runs no package code. Trusted publishing authenticates it (no
    npm token is stored here) and npm attaches provenance. A version with a prerelease suffix
    (`v0.3.0-rc.1`) is staged under the `next` dist-tag; a stable version lower than the highest one
    already published (a backport) is refused, since it would need an explicit dist-tag.
-4. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
+5. A maintainer with write access to the package on npm (the `agntz-inc` org's `developers` team)
    opens **Staged Packages** on npmjs.com and checks:
    - the version and the dist-tag (`latest`, or `next` for a prerelease);
    - the file list and the SHASUM printed by the workflow's "Pack" step;
-   - the publisher: GitHub Actions, this repository, the tag's ref.
+   - the publisher: GitHub Actions, this repository, the tag's ref; and that the commit the
+     package was built from is a commit of `main` itself, not of a branch merged into it. Take
+     that commit from the `Release` run's page header on GitHub (not from its log: the tagged
+     commit's own `release.yml` wrote that), check the tag still points at it, and check it is on
+     `main`'s first-parent line: `git fetch origin --tags && git rev-list --first-parent
+     origin/main | grep -qx <commit>`. A workflow on any branch can create a release tag, so this
+     check is the one that keeps other code from being published.
 
    Then they approve with 2FA. Nothing is installable before that. After a stable release, move
    `next` by hand if a prerelease left it behind (`npm dist-tag add agntz-scan@<x.y.z> next`).
 
+Any pull request that changes the version releases it when merged: the workflow tags a version on
+`main` that has no tag yet. That is how to choose a version yourself, a prerelease
+(`0.3.0-rc.1`) included: `node scripts/bump-version.mjs <version>`, `npm run build`, then merge
+with a merge commit or a squash (a rebase merge could put the version on a commit before the
+rebuilt bundle, which `Release` then refuses). While `main` carries a prerelease, the workflow
+leaves `release/next` alone until a plain version is set the same way.
+
 #### One-time setup
 
-The workflow's checks run inside the workflow, so they hold only if nobody else can push a
-release tag or use its environment:
+The workflow's checks run inside the workflow, so they hold only together with these settings:
 
 - GitHub, repository settings:
-  - a tag ruleset on `v*` that restricts creating, updating and deleting those tags to
-    maintainers;
+  - a tag ruleset on `v*` ("Protect release tags") that restricts updating and deleting those
+    tags to maintainers. Creating one is open to anyone with write access, so the `Release PR`
+    workflow can tag a merged release: GitHub does not accept the GitHub Actions app as a bypass
+    actor here (HTTP 422). Anyone with write access can therefore stage a release, by pushing a
+    tag or by changing the version on `main`. Staging publishes nothing; the approval on npm, with
+    its check that the commit is on `main`, is what gates a release, and a published tag cannot be
+    moved or deleted except by a maintainer;
+  - the labels `release:minor` and `release:major`;
   - the `npm` environment, with deployment limited to tags matching `v*`.
 - npm, package settings → Trusted publishing: GitHub Actions with organization `Agntz-Inc`,
   repository `agntz-scan`, workflow `release.yml`, environment `npm`, and `npm stage publish` as
