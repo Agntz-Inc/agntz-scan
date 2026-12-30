@@ -29,8 +29,8 @@ Start Claude Code. The first session shows a code and opens the agntz app: check
 click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
 `/agntz-scan:doctor`.
 
-From npm instead (installs the same plugin into Claude Code and Copilot CLI, whichever is on
-`PATH`, then signs in):
+From npm instead (installs into Claude Code, Copilot CLI, Cursor and Grok Build's `grok`, whichever
+is on this machine, then signs in):
 
 ```bash
 npx agntz-scan init
@@ -68,27 +68,45 @@ and Claude Code its own. What differs from Claude Code:
 - Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
   with the refusal instead.
 
-### Cursor and Grok Build, through the Claude Code plugin
+### Cursor and Grok Build
 
-Cursor's desktop app and Grok Build's terminal agent (`grok`) load the Claude Code plugins enabled
-in `~/.claude/settings.json` and run their hooks. With the plugin installed in Claude Code, reads,
-searches and shell commands in those agents are scanned too, with their own tool names. What
-differs from Claude Code:
+Cursor's desktop agent and Grok Build's terminal agent (`grok`). Node.js 20 or later on `PATH`.
 
-- Cursor cannot ask you to confirm a read, so a file flagged for review is refused there; `grok`
-  asks.
-- Cursor does not apply the plugin's `onFailure` setting. It lets a call through when the hook
-  cannot start (no `node` on `PATH`), is killed, or times out; only a refusal or exit code 2 stops
-  it. Under Cursor the hook answers within its own deadline (at most 120 s, against the plugin's
-  180 s), starts no new check after it, and exits 2 on any error of its own, so a slow or
-  unreachable API is refused.
+```bash
+npx agntz-scan init
+```
+
+`init` copies the program to `~/.config/agntz-scan/agntz-scan.mjs` and installs its hooks: for
+Cursor into `~/.cursor/hooks.json`, next to your own hooks there; for `grok` as
+`~/.grok/hooks/agntz-scan.json`. Run `init` again to update them, and `npx agntz-scan doctor` to
+check them. What differs from Claude Code:
+
+- In Cursor, files are scanned when the agent reads them with Read or searches one file with Grep,
+  when a shell command names them, and when they are attached to a prompt. A read Cursor makes
+  another way is checked once more after it reads the file and before the model gets it, and a file
+  that may be read only as its sanitized copy is refused there.
+- Cursor cannot ask you to confirm a read, so a file flagged for review is refused when read, and
+  put to you when a shell command reads it. `grok` asks.
+- Every Cursor hook is declared with `failClosed: true`: without it, Cursor lets a call through
+  when a hook crashes, times out or prints nothing.
+- In `grok`, files are scanned on `read_file`, `grep` and shell commands, and an `@` file, which
+  `grok` puts into the prompt without reading it, is checked before the prompt is sent. `grok` runs
+  your hooks only in a folder you have trusted, and lists the entries of `~/.cursor/hooks.json` as
+  hooks it does not run; that is expected.
 - In `grok` and Cursor a shell command is refused when it names, by a relative path, a PDF, image,
   archive, Markdown or text file (tracked project files included) or a glob: their shell keeps the
   folder of an earlier `cd`, which the hook cannot see, so it cannot tell which file that is. Use
   an absolute path, or the read tool, which are scanned.
-- `grok` puts an `@` file into the prompt without reading it, so a mentioned file of a type we scan
-  that cannot be found stops the prompt.
 - Neither shows a pasted image to the hook, so pasted images are not scanned there.
+- At the start of a session that is not signed in, the sign-in code goes to the agent with a
+  request to pass it on. To sign in again, run `npx agntz-scan login`.
+
+Both also load the Claude Code plugins enabled in `~/.claude/settings.json`, so with the plugin
+installed in Claude Code its hooks run there too and scan the same reads. Without `init`, that is
+the only protection they get, and Cursor does not apply the plugin's `onFailure` setting: it lets a
+call through when the hook cannot start (no `node` on `PATH`), is killed or times out. Under Cursor
+that hook answers within its own deadline (at most 120 s, against the plugin's 180 s), starts no
+new check after it, and exits 2 on any error of its own, so a slow or unreachable API is refused.
 
 ## What is scanned, and what is never sent
 
@@ -185,6 +203,21 @@ it waits only 30 s, less than a slow scan.
 Alternatively, require the plugin through Copilot's managed settings (`extraKnownMarketplaces` and
 `enabledPlugins`, the same keys as Claude Code's); hooks of a required plugin keep running under
 `allowManagedHooksOnly`.
+
+For Cursor, deploy the hooks through device management as Cursor's enterprise hooks file, which
+runs for every user and project: `/Library/Application Support/Cursor/hooks.json` on macOS,
+`/etc/cursor/hooks.json` on Linux, `C:\ProgramData\Cursor\hooks.json` on Windows. Take
+[`plugin/cursor/hooks.json`](plugin/cursor/hooks.json) and replace `./dist/agntz-scan.mjs` with the
+absolute path of `plugin/dist/agntz-scan.mjs` in a release deployed to a directory only an
+administrator can write. Keep `failClosed` and the timeouts. Hooks set in Cursor's team dashboard
+cannot set `failClosed`, so they let a read through when the hook fails; use the file. On Teams and
+Enterprise plans, a team marketplace can also import this repository and mark `agntz-scan` as
+Required; it installs the same hooks from `plugin/cursor/hooks.json`. Turn on **Block until hooks
+are ready** in the dashboard, or the first prompt after Cursor starts may run before the hooks load.
+
+For `grok`, put the hooks in `/etc/grok/requirements.toml` or `/etc/grok/managed_config.toml`,
+which a developer cannot disable: see Grok Build's hooks guide, "Enforced hooks". The entries are
+those of `~/.grok/hooks/agntz-scan.json` as `init` writes it.
 
 ## For your own agent
 
@@ -321,8 +354,9 @@ scanned and nothing is cached.
   1.0.129 is not supported: `doctor` says so and `init` skips it.
 - Under Copilot, give the MCP tool `scan_file` an absolute path: its server may start in the plugin's
   directory, where a relative path does not point into the project.
-- Codex and other coding agents are not supported yet. Cursor and `grok` are scanned only through
-  the Claude Code plugin, when it is installed in Claude Code on the same machine.
+- Cursor's cloud agents run no hooks in their first, read-only turns, and Tab completions are not
+  gated. Cursor and `grok` were tested at Cursor 3.36.19 and `grok` 2.0.31.
+- Codex and other coding agents are not supported yet.
 
 ## Development
 
@@ -342,7 +376,8 @@ A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer a
 
 1. On a branch, set the new version in `package.json` and `package-lock.json`
    (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json`,
-   `plugin/plugin.json` and `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
+   `plugin/plugin.json`, `plugin/.cursor-plugin/plugin.json` and `src/config.ts`, then run
+   `npm run build` and commit the rebuilt bundle. Merge the pull request.
 2. Tag the merge commit on `main` and push the tag:
    `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
 3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs
