@@ -16,6 +16,7 @@ import {
   cursorHooksPath,
   cursorInstalled,
   cursorProblem,
+  cursorUnreadable,
   grokHooksPath,
   grokInstalled,
   grokProblem,
@@ -166,7 +167,9 @@ async function doctor(): Promise<number> {
     const problem = cursorProblem()
     line(!problem && current, `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
   } else {
-    console.log(hasCursor() ? '--    Cursor found; its hooks are not installed (agntz-scan init installs them)' : '--    Cursor not found')
+    const unreadable = cursorUnreadable()
+    if (unreadable) line(false, `Cursor hooks: ${unreadable}; fix or move it, then run agntz-scan init`)
+    else console.log(hasCursor() ? '--    Cursor found; its hooks are not installed (agntz-scan init installs them)' : '--    Cursor not found')
   }
   const grok = grokVersion()
   if (grokInstalled()) {

@@ -206,22 +206,13 @@ const releasesRecommended = (scan: Scan) =>
   scan.release.artifact?.type === scan.decision.recommended_artifact
 
 /**
- * The sanitized copy on disk and its sha256. A file already there is used only when its bytes hash
- * to `expected` (what was released); otherwise the copy is downloaded again, so a copy changed on
- * disk since (by anything on the machine) is never handed to an agent.
+ * Downloads the sanitized copy (or writes the bytes just downloaded) and returns its path and
+ * sha256, which the cache records: a copy changed on disk since is fetched again before reuse.
  */
-async function fetchSanitized(
-  token: string,
-  dir: string,
-  scan: Scan,
-  deadline: number,
-  downloaded?: Uint8Array,
-  expected?: string | null,
-): Promise<{ path: string; sha256: string }> {
+async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number, downloaded?: Uint8Array): Promise<{ path: string; sha256: string }> {
   // Bound to the scan that released it, so a later release never reuses an earlier copy.
   const name = basename(scan.release?.artifact?.filename || scan.filename || 'released')
   const path = join(dir, 'released', scan.id, name === '..' || name === '.' ? 'released' : name)
-  if (expected && fileSha256(path) === expected) return { path, sha256: expected }
   const bytes = downloaded ?? (await downloadReleased(token, scan.id, deadline))
   writeAtomic(path, bytes)
   return { path, sha256: sha256Of(bytes) }
@@ -232,11 +223,12 @@ async function fetchSanitized(
  * cache's `released/<scan>/` folder, recorded by one of that cache's entries, with the bytes the
  * entry recorded. A file merely placed there is not one.
  */
-export function isReleasedCopy(path: string): boolean {
-  const scanDir = dirname(path)
-  const releasedDir = dirname(scanDir)
-  if (basename(releasedDir) !== 'released') return false
-  const scansDir = join(dirname(releasedDir), 'scans')
+export function isReleasedCopy(path: string, credential: Credential): boolean {
+  // The records come from this account's own cache, never from beside the file: a folder holding
+  // a `released/` copy and a matching `scans/` record proves nothing about who wrote them.
+  const dir = root(credential)
+  if (dirname(dirname(path)) !== join(dir, 'released')) return false
+  const scansDir = join(dir, 'scans')
   let names: string[] = []
   try {
     names = readdirSync(scansDir)

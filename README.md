@@ -220,9 +220,11 @@ are ready** in the dashboard, or the first prompt after Cursor starts may run be
 
 For `grok`, put the hooks in `/etc/grok/requirements.toml` or `/etc/grok/managed_config.toml`,
 which a developer cannot disable: see Grok Build's hooks guide, "Enforced hooks". Use the entries
-of `~/.grok/hooks/agntz-scan.json` as `init` writes it, with the program path replaced by
-`plugin/dist/agntz-scan.mjs` in a release deployed to a directory only an administrator can write:
-the copy `init` makes lives in the user's own configuration folder.
+of `~/.grok/hooks/agntz-scan.json` as `init` writes it, with two changes: `command` names `node`
+by its absolute path in a location only an administrator can write (`init` writes plain `node`,
+found on the developer's `PATH`), and the program path names `plugin/dist/agntz-scan.mjs` in a
+release deployed to such a location (the copy `init` makes lives in the user's own configuration
+folder).
 
 ## For your own agent
 

@@ -3,7 +3,7 @@
 // bundle, since `npx` runs it from a cache that does not last.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { configDir } from './config.ts'
@@ -65,10 +65,11 @@ type CursorFile = { version: number; hooks: Record<string, CursorEntry[]> }
 /**
  * `path` as one literal word in the shell Cursor runs a hook command in: zsh, bash or sh on macOS
  * and Linux, PowerShell on Windows. Single quotes keep `$`, backticks and spaces literal in all of
- * them; a path holding a single quote is refused rather than escaped two ways.
+ * them; a path holding a single quote, or one PowerShell reads as one (‘ ’ ‚ ‛), is refused rather
+ * than escaped two ways.
  */
 function shellWord(path: string): string {
-  if (path.includes("'")) throw new Error(`cannot name ${path} in a hook command: it contains a single quote`)
+  if (/['\u2018-\u201B]/.test(path)) throw new Error(`cannot name ${path} in a hook command: it contains a single quote`)
   return `'${path}'`
 }
 
@@ -136,15 +137,17 @@ function writeAtomic(link: string, content: string): void {
     // a new file
   }
   mkdirSync(dirname(path), { recursive: true })
-  let mode: number | undefined
+  let mode = 0o666 & ~process.umask()
   try {
     mode = statSync(path).mode & 0o777
   } catch {
     // a new file
   }
+  // Created readable by the owner only, so the content is never more exposed than it ends up.
   const temp = `${path}.agntz-scan-${process.pid}`
-  writeFileSync(temp, content)
-  if (mode !== undefined) chmodSync(temp, mode)
+  rmSync(temp, { force: true })
+  writeFileSync(temp, content, { mode: 0o600, flag: 'wx' })
+  chmodSync(temp, mode)
   renameSync(temp, path)
 }
 
@@ -231,6 +234,17 @@ export function cursorInstalled(): boolean {
   }
 }
 
+/** Why the Cursor hooks file that is there cannot be read as one, or null (none, or it reads). */
+export function cursorUnreadable(): string | null {
+  if (!existsSync(cursorHooksPath())) return null
+  try {
+    JSON.parse(readFileSync(cursorHooksPath(), 'utf8'))
+    return null
+  } catch {
+    return `${cursorHooksPath()} is not valid JSON, so Cursor runs none of its hooks`
+  }
+}
+
 /** Whether our grok hook file is there. */
 export const grokInstalled = (): boolean => existsSync(grokHooksPath())
 
@@ -242,14 +256,29 @@ export function cursorProblem(): string | null {
   } catch {
     return `${cursorHooksPath()} is missing or not valid JSON`
   }
-  const problem = cursorFileProblem(file)
+  // init may fill in a missing version; the file on disk must carry it.
+  const problem = cursorFileProblem(file) ?? ((file as Partial<CursorFile>).version === undefined ? 'it has no "version"' : null)
   if (problem) return `Cursor would not load ${cursorHooksPath()}: ${problem}`
   const hooks = (file as Partial<CursorFile>).hooks ?? {}
   for (const [event, [entry]] of Object.entries(cursorHooks(bundlePath()).hooks)) {
-    const found = hooks[event]?.find((candidate) => candidate.command === entry?.command)
-    if (!found || found.failClosed !== entry?.failClosed || found.timeout !== entry?.timeout || found.matcher !== entry?.matcher) return `the ${event} hook is missing or changed`
+    const found = (hooks[event] as (CursorEntry & { type?: string })[] | undefined)?.find((candidate) => candidate.command === entry?.command)
+    const runs = found !== undefined && (found.type === undefined || found.type === 'command')
+    if (!runs || found.failClosed !== entry?.failClosed || found.timeout !== entry?.timeout || found.matcher !== entry?.matcher) return `the ${event} hook is missing or changed`
   }
   return null
+}
+
+/** `value` as JSON with object keys sorted, so two files that hold the same compare equal. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+  if (value && typeof value === 'object') {
+    const object = value as Record<string, unknown>
+    return `{${Object.keys(object)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`)
+      .join(',')}}`
+  }
+  return JSON.stringify(value)
 }
 
 /** What is wrong with our grok hook file, or null when it holds what init wrote (in any layout). */
@@ -260,5 +289,5 @@ export function grokProblem(): string | null {
   } catch {
     return `${grokHooksPath()} is missing or not valid JSON`
   }
-  return JSON.stringify(file) === JSON.stringify(grokHooks(bundlePath())) ? null : `${grokHooksPath()} was changed`
+  return canonical(file) === canonical(grokHooks(bundlePath())) ? null : `${grokHooksPath()} was changed`
 }
