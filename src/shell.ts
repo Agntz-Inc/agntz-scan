@@ -715,10 +715,11 @@ export function readPaths(command: string, startCwd: string, startKnown = true):
       const code = flag >= 0 ? words[flag + 1] : undefined
       if (code !== undefined) {
         if (WHOLE_EXPANSION.test(code)) unresolved.push('sh -c with code built at run time')
-        else if (!cwdKnown) unresolved.push('sh -c after a cd it cannot follow')
         else {
+          // Where the folder is unknown the code is read the same way: its relative names of
+          // types we scan are refused, and code that names none passes.
           for (const cwd of cwds) {
-            const inner = readPaths(code, cwd)
+            const inner = readPaths(code, cwd, cwdKnown)
             paths.push(...inner.paths)
             unresolved.push(...inner.unresolved)
           }

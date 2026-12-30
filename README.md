@@ -82,9 +82,10 @@ differs from Claude Code:
   it. Under Cursor the hook answers within its own deadline (at most 120 s, against the plugin's
   180 s), starts no new check after it, and exits 2 on any error of its own, so a slow or
   unreachable API is refused.
-- A shell command that names a PDF, image, archive or outside text file by a relative path is
-  refused in `grok`, whose shell keeps the folder of an earlier `cd` that the hook cannot see, and
-  in Cursor when the call names no folder. Absolute paths, and the read tool, are scanned.
+- In `grok` and Cursor a shell command is refused when it names, by a relative path, a PDF, image,
+  archive, Markdown or text file (tracked project files included) or a glob: their shell keeps the
+  folder of an earlier `cd`, which the hook cannot see, so it cannot tell which file that is. Use
+  an absolute path, or the read tool, which are scanned.
 - `grok` puts an `@` file into the prompt without reading it, so a mentioned file of a type we scan
   that cannot be found stops the prompt.
 - Neither shows a pasted image to the hook, so pasted images are not scanned there.

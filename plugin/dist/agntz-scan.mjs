@@ -4,7 +4,7 @@
 // src/cli.ts
 import { spawnSync as spawnSync3 } from "node:child_process";
 import { writeFileSync as writeFileSync4 } from "node:fs";
-import { resolve as resolve6 } from "node:path";
+import { resolve as resolve5 } from "node:path";
 import { setTimeout as sleep4 } from "node:timers/promises";
 
 // src/api.ts
@@ -478,8 +478,8 @@ function ensureSignInStarted(client, deadline) {
 }
 
 // src/hooks/claude.ts
-import { closeSync, openSync, readSync, realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
-import { basename as basename5, extname as extname3, resolve as resolve4 } from "node:path";
+import { closeSync, openSync, readSync, realpathSync as realpathSync3, statSync as statSync5 } from "node:fs";
+import { basename as basename6, extname as extname3 } from "node:path";
 
 // src/gate.ts
 import { basename as basename3 } from "node:path";
@@ -1569,10 +1569,9 @@ function readPaths(command, startCwd, startKnown = true) {
         const code = flag >= 0 ? words[flag + 1] : void 0;
         if (code !== void 0) {
           if (WHOLE_EXPANSION.test(code)) unresolved.push("sh -c with code built at run time");
-          else if (!cwdKnown) unresolved.push("sh -c after a cd it cannot follow");
           else {
             for (const cwd of cwds) {
-              const inner = readPaths(code, cwd);
+              const inner = readPaths(code, cwd, cwdKnown);
               paths.push(...inner.paths);
               unresolved.push(...inner.unresolved);
             }
@@ -1856,16 +1855,36 @@ function redirects(words, from, operand, skipTo = from) {
 }
 
 // src/hooks/verdicts.ts
-import { extname as extname2, isAbsolute as isAbsolute3, relative as relative3, resolve as resolve3 } from "node:path";
+import { realpathSync as realpathSync2 } from "node:fs";
+import { basename as basename5, dirname as dirname3, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep3 } from "node:path";
+function canonical(path) {
+  try {
+    return realpathSync2(path);
+  } catch {
+    try {
+      return join7(realpathSync2(dirname3(path)), basename5(path));
+    } catch {
+      return resolve3(path);
+    }
+  }
+}
 function rootOf(path, roots) {
   if (typeof roots === "string") return roots;
+  const real = canonical(path);
   let best;
-  for (const root2 of roots) if (inside2(path, root2) && (!best || root2.length > best.length)) best = root2;
+  let depth = -1;
+  for (const root2 of roots) {
+    const realRoot = canonical(root2);
+    if ((inside2(path, root2) || inside2(real, realRoot)) && realRoot.length > depth) {
+      best = root2;
+      depth = realRoot.length;
+    }
+  }
   return best ?? roots[0];
 }
 function inside2(path, root2) {
   const rel = relative3(root2, path);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute3(rel);
+  return rel !== "" && rel.split(sep3)[0] !== ".." && !isAbsolute3(rel);
 }
 function gateInTime(path, roots, host, deadline) {
   if (Date.now() >= deadline) return Promise.resolve({ kind: "deny", reason: `agntz ran out of time before checking ${path}, so it may not be read. Try again with fewer files.` });
@@ -1984,13 +2003,15 @@ async function sessionNotice(host, deadline) {
     return `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: ${host.login ?? "npx agntz-scan login"}`;
   }
 }
-function mentionedPaths(prompt, cwd) {
-  const paths = [];
-  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@!?(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
-    const raw = (match[1] ?? match[2] ?? "").replace(/[.,;:!?]+$/, "").replace(/(#L?|:)\d+(-\d+)?$/, "");
-    if (raw) paths.push(resolve3(cwd, home(raw)));
+function mentionCandidates(prompt, cwd) {
+  const mentions = [];
+  for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
+    const raw = (match[1] ?? match[2] ?? "").replace(/[.,;:!?]+$/, "");
+    const plain = raw.replace(/^!/, "").replace(/(#L?|:)\d+(-\d+)?$/, "");
+    const names = [.../* @__PURE__ */ new Set([raw, plain])].filter(Boolean);
+    if (names.length) mentions.push(names.map((name) => resolve3(cwd, home(name))));
   }
-  return paths;
+  return mentions;
 }
 function mentionProblem(host, name, result) {
   switch (result.kind) {
@@ -2007,14 +2028,25 @@ function mentionProblem(host, name, result) {
   }
 }
 async function mentionProblems(host, prompt, cwd, roots, deadline, strict = false) {
-  const results = await bounded(mentionedPaths(prompt, cwd), 2, async (path) => {
+  const mentions = mentionCandidates(prompt, cwd);
+  const checks = await bounded([...new Set(mentions.flat())], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline);
-    if (result) return mentionProblem(host, path, result);
+    if (result) return { path, problem: mentionProblem(host, path, result), known: true };
     const media = IN_SCOPE_EXTENSION.test(path) && !typeForExtension(extname2(path).toLowerCase())?.startsWith("text/");
-    if (strict && IN_SCOPE_EXTENSION.test(path) && (media || !exists(path))) return `agntz could not check ${path}: it could not be found or opened.`;
-    return null;
+    return { path, problem: null, known: !media && exists(path) };
   });
-  return results.filter((text) => Boolean(text));
+  const byPath = new Map(checks.map((check) => [check.path, check]));
+  const problems = /* @__PURE__ */ new Set();
+  for (const names of mentions) {
+    for (const name of names) {
+      const problem = byPath.get(name)?.problem;
+      if (problem) problems.add(problem);
+    }
+    if (strict && names.some((name) => IN_SCOPE_EXTENSION.test(name)) && !names.some((name) => byPath.get(name)?.known)) {
+      problems.add(`agntz could not check ${names.at(-1)}: it could not be found or opened.`);
+    }
+  }
+  return [...problems];
 }
 
 // src/hooks/claude.ts
@@ -2046,23 +2078,21 @@ var KEYS = {
   search: ["path", "file_path"],
   shell: ["command"]
 };
-function shellFolder(event, host, input, root2) {
-  if (host === CLAUDE) return { cwd: event.cwd || root2, known: true };
-  if (host === GROK) return { cwd: event.cwd || root2, known: false };
-  const named = [input.cwd, input.working_directory].find((value) => typeof value === "string" && value !== "");
-  return named ? { cwd: resolve4(event.cwd || root2, home(named)), known: true } : { cwd: root2, known: false };
+function shellFolder(event, host, root2) {
+  return { cwd: event.cwd || root2, known: host === CLAUDE };
 }
 function deny(reason) {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
 }
-function preToolUse(host, verdict2, input, key) {
+function preToolUse(host, verdict2, input, keys) {
   if (!verdict2) return null;
   if (verdict2.decision === "ask" && host.noAsk) {
     return deny(`${verdict2.reason} ${host.agent} cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`);
   }
   const output = { hookEventName: "PreToolUse", permissionDecision: verdict2.decision, permissionDecisionReason: verdict2.reason };
   if (verdict2.readFrom) {
-    output.updatedInput = { ...input, [key]: verdict2.readFrom };
+    const copy = verdict2.readFrom;
+    output.updatedInput = { ...input, ...Object.fromEntries(keys.map((key) => [key, copy])) };
     output.additionalContext = verdict2.reason;
   }
   return { hookSpecificOutput: output };
@@ -2079,20 +2109,23 @@ async function onTool(event, deadline) {
   if (new Set(named.map((name) => input[name])).size > 1) {
     return deny(`agntz could not tell which file this ${tool} call opens (it names ${named.join(" and ")}), so it cannot scan it first.`);
   }
+  const resolved = host === GROK && kind !== "shell" && typeof event.resolvedPath === "string" && event.resolvedPath !== "" ? event.resolvedPath : void 0;
   const key = named[0];
-  if (!key) {
+  if (!key && !resolved) {
     if (kind === "search") return null;
     return deny(`agntz could not tell which ${kind === "read" ? "file" : "command"} this ${tool} call ${kind === "read" ? "reads" : "runs"}, so it cannot scan it first.`);
   }
-  const value = input[key];
   if (kind === "shell") {
-    const { cwd: cwd2, known } = shellFolder(event, host, input, root2);
-    return preToolUse(host, await shellVerdict(host, value, cwd2, roots, deadline, known), input, key);
+    const { cwd: cwd2, known } = shellFolder(event, host, root2);
+    return preToolUse(host, await shellVerdict(host, input[key], cwd2, roots, deadline, known), input, named);
   }
-  const target = host === GROK && typeof event.resolvedPath === "string" && event.resolvedPath !== "" ? event.resolvedPath : value;
+  const target = resolved ?? input[key];
   const cwd = event.cwd || root2;
-  if (kind === "read") return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, key);
-  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, key);
+  if (kind === "read") {
+    if (!key) return deny(`agntz could not tell which argument of this ${tool} call names its file, so it cannot redirect it to the copy.`);
+    return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, named);
+  }
+  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, named);
 }
 function sniff(path) {
   if (!statSync5(path).isFile()) return null;
@@ -2160,20 +2193,20 @@ async function attachmentGate(host, attachment, root2, deadline) {
   }
   const found = scope(path, root2);
   if (found && "problem" in found) return { kind: "deny", reason: `agntz did not scan ${label}: ${found.problem}.` };
-  if (found) return gate(found.path, found.type, host.client, deadline, label, basename5(path));
+  if (found) return gate(found.path, found.type, host.client, deadline, label, basename6(path));
   const media = attachment.media_type;
   const claimed = attachment.type === "image" || Boolean(media && (media.startsWith("image/") || media === "application/pdf"));
   const work = projectWork(path, root2);
   if (work === null) return { kind: "deny", reason: `agntz did not scan ${label}: could not tell whether it is tracked by git.` };
   let target = path;
   try {
-    target = realpathSync2(path);
+    target = realpathSync3(path);
   } catch {
   }
-  const named = [target, path].some((name) => extname3(name) !== "" || basename5(name).startsWith("."));
+  const named = [target, path].some((name) => extname3(name) !== "" || basename6(name).startsWith("."));
   let realRoot = root2;
   try {
-    realRoot = realpathSync2(root2);
+    realRoot = realpathSync3(root2);
   } catch {
   }
   const inProject = inside2(target, realRoot);
@@ -2184,14 +2217,14 @@ async function attachmentGate(host, attachment, root2, deadline) {
     return { kind: "deny", reason: `agntz could not check ${label}: it could not be read.` };
   }
   if (inProject && !named && !claimed && !sniffed) return { kind: "pass" };
-  const dotfile = [target, path].every((name) => extname3(name) === "") && basename5(target).startsWith(".");
+  const dotfile = [target, path].every((name) => extname3(name) === "") && basename6(target).startsWith(".");
   const agrees = sniffed !== null && sniffed !== "application/octet-stream" && (!media || media === sniffed) && (attachment.type !== "image" || sniffed.startsWith("image/"));
-  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, host.client, deadline, label, basename5(path));
+  if (dotfile && sniffed && !work && (!claimed || agrees)) return gate(target, sniffed, host.client, deadline, label, basename6(path));
   if (work || named) {
     return claimed ? { kind: "deny", reason: `agntz did not scan ${label}: its name and its type disagree.` } : { kind: "pass" };
   }
   const type = sniffed ?? (media && ACCEPTED[media] ? media : "application/octet-stream");
-  return gate(target, type, host.client, deadline, label, basename5(path));
+  return gate(target, type, host.client, deadline, label, basename6(path));
 }
 async function onPrompt(event, deadline) {
   const host = hostOf(event);
@@ -2357,7 +2390,7 @@ async function handle2(name, event) {
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
-import { basename as basename6, extname as extname4 } from "node:path";
+import { basename as basename7, extname as extname4 } from "node:path";
 var DEFAULT_TIMEOUT_MS = 3e5;
 var TOKEN_FIX = "Create a token with scans:read and scans:write in the agntz app (Settings \u2192 API tokens) and set it in AGNTZ_API_TOKEN.";
 var AgntzScanError = class extends Error {
@@ -2560,7 +2593,7 @@ async function scanFile2(input, options = {}) {
   let data;
   let filename;
   if (typeof input === "string") {
-    filename = options.filename || basename6(input);
+    filename = options.filename || basename7(input);
     data = await readPath(input, filename, deadline);
   } else if (input instanceof Uint8Array) {
     filename = options.filename || "upload";
@@ -2615,7 +2648,7 @@ async function scanFile2(input, options = {}) {
 }
 
 // src/mcp.ts
-import { resolve as resolve5 } from "node:path";
+import { resolve as resolve4 } from "node:path";
 import { createInterface } from "node:readline";
 var MethodNotFound = class extends Error {
 };
@@ -2642,7 +2675,7 @@ function signedIn() {
 }
 async function callTool(name, args) {
   if (name === "scan_file") {
-    const path = resolve5(process.env.CLAUDE_PROJECT_DIR || process.cwd(), String(args.path ?? ""));
+    const path = resolve4(process.env.CLAUDE_PROJECT_DIR || process.cwd(), String(args.path ?? ""));
     const found = scope(path, "/nonexistent-project");
     if (!found) throw new Error(`${path} is not a file type agntz scans (PDF, images, SVG, archives, Markdown, text).`);
     if ("problem" in found) throw new Error(found.problem);
@@ -2871,7 +2904,7 @@ async function scanWithToken(path, out) {
     const released = await scanFile2(path, { timeoutMs: scanDeadlineMs() });
     if (out) writeFileSync4(out, released.data);
     const { scanId, decision: decision2, release, contentType, filename } = released;
-    console.log(JSON.stringify({ scanId, decision: decision2, release, contentType, filename, out: out ? resolve6(out) : null }, null, 2));
+    console.log(JSON.stringify({ scanId, decision: decision2, release, contentType, filename, out: out ? resolve5(out) : null }, null, 2));
     return 0;
   } catch (error) {
     if (!(error instanceof NotAllowedError)) throw error;
@@ -2888,13 +2921,13 @@ async function scan(args) {
     console.error("usage: agntz-scan scan <file> [--out <path>]");
     return 2;
   }
-  if (process.env.AGNTZ_API_TOKEN) return scanWithToken(resolve6(file), out);
+  if (process.env.AGNTZ_API_TOKEN) return scanWithToken(resolve5(file), out);
   const credential = load();
   if (!credential) {
     console.error("Not signed in: run agntz-scan login, or set AGNTZ_API_TOKEN");
     return 1;
   }
-  const path = resolve6(file);
+  const path = resolve5(file);
   const found = scope(path, "/nonexistent-project");
   if (!found || "problem" in found) {
     console.error(`${path}: ${found ? found.problem : "not a file type agntz scans"}`);

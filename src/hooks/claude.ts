@@ -1,10 +1,10 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, extname, resolve } from 'node:path'
+import { basename, extname } from 'node:path'
 import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { type Gate, gate } from '../gate.ts'
 import { ACCEPTED, projectWork, scope } from '../scope.ts'
-import { exists, home } from '../shell.ts'
+import { exists } from '../shell.ts'
 import { bounded, type Host, inside, mentionProblem, mentionProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, type Verdict } from './verdicts.ts'
 
 // The Claude plugin's hooks run in three hosts. Cursor (desktop) and Grok Build's terminal agent
@@ -83,16 +83,13 @@ const KEYS: Record<Kind, string[]> = {
 
 /**
  * Where a shell call runs, and whether the hook knows it. Claude Code's event cwd follows the
- * shell. Cursor names the call's folder in `tool_input` (`cwd`, or `working_directory` in its
- * docs), relative to the project, and sends it empty when the call names none. grok's shell keeps
- * a `cd` from an earlier call while its event cwd stays the session folder (observed, 2.0.31).
- * Where the folder may differ from the one given, it is unknown.
+ * shell. grok's shell keeps a `cd` from an earlier call while its event cwd stays the session
+ * folder (observed, 2.0.31). Cursor's shell also keeps its folder between calls, and a folder the
+ * call names (`cwd`, `working_directory`) may be overridden (Cursor forum, thread 158937). So for
+ * both the folder is unknown, and a relative name of a type we scan is refused.
  */
-function shellFolder(event: HookEvent, host: Host, input: Record<string, unknown>, root: string): { cwd: string; known: boolean } {
-  if (host === CLAUDE) return { cwd: event.cwd || root, known: true }
-  if (host === GROK) return { cwd: event.cwd || root, known: false }
-  const named = [input.cwd, input.working_directory].find((value) => typeof value === 'string' && value !== '') as string | undefined
-  return named ? { cwd: resolve(event.cwd || root, home(named)), known: true } : { cwd: root, known: false }
+function shellFolder(event: HookEvent, host: Host, root: string): { cwd: string; known: boolean } {
+  return { cwd: event.cwd || root, known: host === CLAUDE }
 }
 
 function deny(reason: string): Output {
@@ -100,17 +97,19 @@ function deny(reason: string): Output {
 }
 
 /**
- * The PreToolUse output for a verdict; a redirect rewrites `key` to the sanitized copy. Cursor lets
- * a call through when told to ask, so there a file to review is refused.
+ * The PreToolUse output for a verdict; a redirect rewrites every key that named the file to the
+ * sanitized copy, so none still points at the original. Cursor lets a call through when told to
+ * ask, so there a file to review is refused.
  */
-function preToolUse(host: Host, verdict: Verdict, input: Record<string, unknown>, key: string): Output {
+function preToolUse(host: Host, verdict: Verdict, input: Record<string, unknown>, keys: string[]): Output {
   if (!verdict) return null
   if (verdict.decision === 'ask' && host.noAsk) {
     return deny(`${verdict.reason} ${host.agent} cannot ask you to confirm here, so agntz refused it. If you trust the file, open it yourself.`)
   }
   const output: Record<string, unknown> = { hookEventName: 'PreToolUse', permissionDecision: verdict.decision, permissionDecisionReason: verdict.reason }
   if (verdict.readFrom) {
-    output.updatedInput = { ...input, [key]: verdict.readFrom }
+    const copy = verdict.readFrom
+    output.updatedInput = { ...input, ...Object.fromEntries(keys.map((key) => [key, copy])) }
     output.additionalContext = verdict.reason
   }
   return { hookSpecificOutput: output }
@@ -130,22 +129,26 @@ async function onTool(event: HookEvent, deadline: number): Promise<Output> {
   if (new Set(named.map((name) => input[name])).size > 1) {
     return deny(`agntz could not tell which file this ${tool} call opens (it names ${named.join(' and ')}), so it cannot scan it first.`)
   }
+  // grok resolves a file tool's path itself (`~`, `file://`, `..`) and names the result; gate that.
+  const resolved = host === GROK && kind !== 'shell' && typeof event.resolvedPath === 'string' && event.resolvedPath !== '' ? event.resolvedPath : undefined
   const key = named[0]
-  if (!key) {
+  if (!key && !resolved) {
     // A search with no path searches the project (accepted, as for Claude's Grep).
     if (kind === 'search') return null
     return deny(`agntz could not tell which ${kind === 'read' ? 'file' : 'command'} this ${tool} call ${kind === 'read' ? 'reads' : 'runs'}, so it cannot scan it first.`)
   }
-  const value = input[key] as string
   if (kind === 'shell') {
-    const { cwd, known } = shellFolder(event, host, input, root)
-    return preToolUse(host, await shellVerdict(host, value, cwd, roots, deadline, known), input, key)
+    const { cwd, known } = shellFolder(event, host, root)
+    return preToolUse(host, await shellVerdict(host, input[key as string] as string, cwd, roots, deadline, known), input, named)
   }
-  // grok resolves a file tool's path itself (`~`, `file://`, `..`) and names the result; gate that.
-  const target = host === GROK && typeof event.resolvedPath === 'string' && event.resolvedPath !== '' ? event.resolvedPath : value
+  const target = resolved ?? (input[key as string] as string)
   const cwd = event.cwd || root
-  if (kind === 'read') return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, key)
-  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, key)
+  if (kind === 'read') {
+    // A redirect needs the argument to rewrite: a read grok resolved without one is refused.
+    if (!key) return deny(`agntz could not tell which argument of this ${tool} call names its file, so it cannot redirect it to the copy.`)
+    return preToolUse(host, await readVerdict(host, target, cwd, roots, deadline), input, named)
+  }
+  return preToolUse(host, await searchVerdict(host, target, cwd, roots, deadline), input, named)
 }
 
 /**
