@@ -7,9 +7,10 @@ name: Release
 # holds the OIDC permission and only hands that tarball to `npm stage publish`, running no package
 # code. npm authenticates it through trusted publishing (no npm token in this repository) and
 # attaches provenance. Nothing is public until a maintainer approves the staged version with 2FA
-# on npmjs.com. The trusted publisher on npm names this file and the `npm` environment; the checks
-# below hold only while `v*` tags are restricted to maintainers and only those tags may deploy to
-# `npm` (README, "One-time setup").
+# on npmjs.com. The trusted publisher on npm names this file and the `npm` environment, and only
+# `v*` tags may deploy to `npm`. Anyone with write access may create such a tag, and the tagged
+# commit's own copy of this file runs, so the checks below catch mistakes, not intent: the
+# approver's check that the commit is on main is the gate (README, "Releasing").
 
 on:
   push:

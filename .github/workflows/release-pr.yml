@@ -20,8 +20,8 @@ name: Release PR
 #
 # It runs with GITHUB_TOKEN: the organization does not let it open pull requests, so a person opens
 # the release pull request; a tag it creates starts no workflow, so it starts `Release` itself
-# (workflow_dispatch is exempt). The `v*` tag ruleset lets the GitHub Actions app create release
-# tags (README, "One-time setup").
+# (workflow_dispatch is exempt). The `v*` tag ruleset leaves creating release tags to anyone with
+# write access and keeps moving or deleting them for maintainers (README, "One-time setup").
 
 on:
   push:

@@ -431,17 +431,16 @@ leaves `release/next` alone until a plain version is set the same way.
 
 #### One-time setup
 
-The workflow's checks run inside the workflow, so they hold only if nobody else can push a
-release tag or use its environment:
+The workflow's checks run inside the workflow, so they hold only together with these settings:
 
 - GitHub, repository settings:
-  - a tag ruleset on `v*` that restricts updating and deleting those tags to maintainers, and a
-    second one restricting their creation to maintainers and the GitHub Actions app, so the
-    `Release PR` workflow can tag a merged release but not move or delete a tag. The bypass
-    belongs to the app, not to one workflow or branch: anyone with write access can push a
-    workflow that creates a release tag, or change the version on `main`, and so stage a release.
-    Staging publishes nothing; the approval on npm, with its check that the commit is on `main`,
-    is what gates a release;
+  - a tag ruleset on `v*` ("Protect release tags") that restricts updating and deleting those
+    tags to maintainers. Creating one is open to anyone with write access, so the `Release PR`
+    workflow can tag a merged release: GitHub does not accept the GitHub Actions app as a bypass
+    actor here (HTTP 422). Anyone with write access can therefore stage a release, by pushing a
+    tag or by changing the version on `main`. Staging publishes nothing; the approval on npm, with
+    its check that the commit is on `main`, is what gates a release, and a published tag cannot be
+    moved or deleted except by a maintainer;
   - the labels `release:minor` and `release:major`;
   - the `npm` environment, with deployment limited to tags matching `v*`.
 - npm, package settings → Trusted publishing: GitHub Actions with organization `Agntz-Inc`,
