@@ -7,6 +7,7 @@ import { beginLogin, openBrowser, type Pending, pending, recordSignInError, runt
 import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
+import { handleInput as handleCopilot } from './hooks/copilot.ts'
 import { NotAllowedError, scanFile as scanReleased } from './index.ts'
 import { serve } from './mcp.ts'
 import { scanFile } from './scan.ts'
@@ -15,7 +16,7 @@ import { scope } from './scope.ts'
 const HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
 
 Usage:
-  agntz-scan init             install the Claude Code plugin and sign in
+  agntz-scan init             install the plugin into Claude Code and Copilot CLI, sign in
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
@@ -23,6 +24,9 @@ Usage:
                               scan one file, print the decision, write what was released
                               to <path>; exits 0 only when the scan allowed the file
   agntz-scan hook claude      Claude Code hook (reads the event on stdin)
+  agntz-scan hook copilot <event>
+                              GitHub Copilot hook for <event> (preToolUse,
+                              userPromptTransformed, sessionStart)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
@@ -81,6 +85,20 @@ function claudeVersion(): number[] | null {
   return match ? match.slice(1, 4).map(Number) : null
 }
 
+/**
+ * The newest Copilot CLI release on 2026-12-29, which the hooks are built and checked against:
+ * older ones may not read the Agent Plugins layout (and would load the Claude hooks), and before
+ * 1.0.57 a crashed preToolUse hook let the call through.
+ */
+const MIN_COPILOT = [1, 0, 129]
+
+/** Copilot CLI's version, or null when it is not on PATH. */
+function copilotVersion(): number[] | null {
+  const result = spawnSync('copilot', ['--version'], { encoding: 'utf8', timeout: 15_000 })
+  const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null
+  return match ? match.slice(1, 4).map(Number) : null
+}
+
 function atLeast(version: number[], minimum: number[]): boolean {
   for (let i = 0; i < minimum.length; i++) {
     const a = version[i] ?? 0
@@ -117,35 +135,69 @@ async function doctor(): Promise<number> {
   } else {
     console.log('--    Claude Code not found on PATH')
   }
+  const copilot = copilotVersion()
+  if (copilot) {
+    line(atLeast(copilot, MIN_COPILOT), `Copilot CLI ${copilot.join('.')} (${MIN_COPILOT.join('.')} or later)`)
+  } else {
+    console.log('--    Copilot CLI not found on PATH')
+  }
   return ok ? 0 : 1
 }
 
-function init(): Promise<number> | number {
-  const version = claudeVersion()
-  if (!version) {
-    console.error('Claude Code is not on PATH. Install it first: https://code.claude.com/docs/en/setup')
+/**
+ * Installs the plugin into every supported agent on PATH, then signs in once for all of them. An
+ * agent that is too old or whose install fails is reported and skipped; the others still get it.
+ */
+async function init(): Promise<number> {
+  const claude = claudeVersion()
+  const copilot = copilotVersion()
+  if (!claude && !copilot) {
+    console.error('Neither Claude Code nor Copilot CLI is on PATH. Install one first: https://code.claude.com/docs/en/setup or https://docs.github.com/copilot/how-tos/copilot-cli')
     return 1
   }
-  if (!atLeast(version, MIN_CLAUDE)) {
-    console.error(`Claude Code ${version.join('.')} is older than ${MIN_CLAUDE.join('.')}. Run: claude update`)
-    return 1
+  let installed = 0
+  let failed = 0
+  let claudeInstalled = false
+  if (claude && !atLeast(claude, MIN_CLAUDE)) {
+    console.error(`Claude Code ${claude.join('.')} is older than ${MIN_CLAUDE.join('.')}: skipped. Run claude update, then agntz-scan init again.`)
+    failed++
+  } else if (claude) {
+    const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
+    claudeInstalled = install.status === 0
+    claudeInstalled ? installed++ : failed++
   }
-  const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
-  if (install.status !== 0) return install.status ?? 1
-  return load() ? doctor() : login([]).then(doctor)
+  if (copilot && !atLeast(copilot, MIN_COPILOT)) {
+    console.error(`Copilot CLI ${copilot.join('.')} is older than ${MIN_COPILOT.join('.')}: skipped. Update it, then agntz-scan init again.`)
+    failed++
+  } else if (copilot) {
+    // Adding a marketplace that is already there fails; the install below says whether it is usable.
+    spawnSync('copilot', ['plugin', 'marketplace', 'add', MARKETPLACE], { stdio: 'inherit' })
+    const install = spawnSync('copilot', ['plugin', 'install', 'agntz-scan@agntz'], { stdio: 'inherit' })
+    install.status === 0 ? installed++ : failed++
+  }
+  if (!installed) return 1
+  if (!load()) {
+    // The token is named after the agent it serves; with both installed, Claude Code's name stays.
+    if (!process.env.AGNTZ_SCAN_CLIENT && !claudeInstalled) process.env.AGNTZ_SCAN_CLIENT = 'GitHub Copilot'
+    await login([])
+  }
+  const health = await doctor()
+  return failed ? 1 : health
 }
 
-async function hook(agent: string | undefined): Promise<number> {
-  if (agent !== 'claude') {
-    console.error(`unknown agent ${agent ?? ''}: only "claude" is supported`)
+async function hook(agent: string | undefined, name: string | undefined): Promise<number> {
+  if (agent !== 'claude' && !(agent === 'copilot' && name)) {
+    console.error(`usage: agntz-scan hook claude | agntz-scan hook copilot <event>`)
     return 2
   }
   const chunks: Buffer[] = []
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
-  const event = JSON.parse(Buffer.concat(chunks).toString('utf8')) as HookEvent
-  const output = await handle(event)
+  const input = Buffer.concat(chunks).toString('utf8')
+  const output = agent === 'claude' ? await handle(JSON.parse(input) as HookEvent) : await handleCopilot(name as string, input)
   if (output) process.stdout.write(JSON.stringify(output))
-  return 0
+  // Copilot denies a preToolUse that exits 2 whatever it makes of the output, so a denial holds
+  // even if a Copilot release fails to parse it.
+  return agent === 'copilot' && output?.permissionDecision === 'deny' ? 2 : 0
 }
 
 /** `scan` with `AGNTZ_API_TOKEN`: the library's rules, so every file is scanned and nothing cached. */
@@ -216,7 +268,7 @@ async function main(argv: string[]): Promise<number> {
     case 'scan':
       return scan(args)
     case 'hook':
-      return hook(args[0])
+      return hook(args[0], args[1])
     case 'mcp':
       await serve()
       return 0

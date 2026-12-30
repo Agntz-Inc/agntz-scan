@@ -29,11 +29,44 @@ Start Claude Code. The first session shows a code and opens the agntz app: check
 click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
 `/agntz-scan:doctor`.
 
-From npm instead (installs the same plugin, then signs in):
+From npm instead (installs the same plugin into Claude Code and Copilot CLI, whichever is on
+`PATH`, then signs in):
 
 ```bash
 npx agntz-scan init
 ```
+
+### GitHub Copilot
+
+Copilot CLI, and VS Code agent mode and the Copilot app, which share its hook runtime. Node.js 20
+or later on `PATH`.
+
+```bash
+copilot plugin marketplace add Agntz-Inc/agntz-scan
+copilot plugin install agntz-scan@agntz
+```
+
+The plugin is the same one: Copilot reads its Copilot hooks (`com.github.copilot/hooks/hooks.json`)
+and Claude Code its own. What differs from Claude Code:
+
+- Files are scanned when Copilot reads them with `view`, the editor's `view` or `grep`, when a
+  `bash` command names them (the same check as for Claude Code, below), and when you mention them
+  with `@`.
+- PowerShell commands, and input typed into a shell Copilot keeps running, are not parsed: any
+  PDF, image, archive or outside text file they name is refused, and Copilot is told to read it
+  with `view`, which scans first.
+- To sign in again, run `npx agntz-scan login`; `npx agntz-scan doctor` checks the setup. At the
+  start of a session that is not signed in, the sign-in code goes to Copilot with a request to
+  pass it on, since Copilot shows nothing a session hook prints; a read it refuses names the fix.
+- A scan shows no status line: Copilot drops a hook's answer when one is printed, so the read
+  waits the few seconds of the scan without a message.
+- Copilot reads a PDF as raw bytes. A cleaned PDF is rebuilt as page images with an invisible OCR
+  layer, whose text does not come through raw bytes; Copilot may report a larger copy as too large
+  to read at once.
+- `review` and `indeterminate` ask you in an interactive session; in autopilot, `-p` and the cloud
+  agent, Copilot cannot ask and refuses the read.
+- Copilot cannot stop a submitted prompt, so a refused `@` file replaces what the model receives
+  with the refusal instead.
 
 ## What is scanned, and what is never sent
 
@@ -106,6 +139,30 @@ release commit to a directory only an administrator can write (parent directorie
 declare it instead: `"source": { "source": "directory", "path": "<that absolute path>" }`. The
 plugin is listed by relative path and needs no packages installed. See Claude Code's
 [Make force-enabled plugin hooks harder to edit](https://code.claude.com/docs/en/settings-reference#make-force-enabled-plugin-hooks-harder-to-edit).
+
+For Copilot CLI, install the hooks as a policy hook, which a developer cannot disable
+(`disableAllHooks` does not apply to it) and which runs on the host even in a sandboxed session.
+Deploy a release of this repository to a directory only an administrator can write, then a
+root-owned file that is not group- or world-writable at `/etc/github-copilot/policy.d/agntz-scan.json`
+(Windows: `C:\ProgramData\GitHub\Copilot\policy.d\agntz-scan.json`):
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "sessionStart"], "timeoutSec": 20 }],
+    "preToolUse": [{ "type": "command", "matcher": "view|str_replace_editor|grep|rg|bash|powershell|write_bash|write_powershell", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"], "timeoutSec": 180 }],
+    "userPromptTransformed": [{ "type": "command", "exec": "node", "args": ["<release>/plugin/dist/agntz-scan.mjs", "hook", "copilot", "userPromptTransformed"], "timeoutSec": 180 }]
+  }
+}
+```
+
+Keep `timeoutSec` at 180: Copilot lets a call through when a hook times out, and without the field
+it waits only 30 s, less than a slow scan.
+
+Alternatively, require the plugin through Copilot's managed settings (`extraKnownMarketplaces` and
+`enabledPlugins`, the same keys as Claude Code's); hooks of a required plugin keep running under
+`allowManagedHooksOnly`.
 
 ## For your own agent
 
@@ -233,6 +290,15 @@ scanned and nothing is cached.
 - A file replaced on disk between the scan and the read is read as replaced.
 - Node's `fetch` does not use `HTTPS_PROXY`. Behind a proxy, start Claude Code with
   `NODE_USE_ENV_PROXY=1` (Node 22.21 or 24.5 and later).
+- Copilot lets a tool call through when it times a hook out, even a policy hook. The hook answers
+  within its own deadline (at most 120 s, against Copilot's 180 s) and starts no new check after
+  it, so a slow or unreachable API is refused; only a hook process that freezes is not.
+- Copilot does not list pasted files or images to a prompt hook, so they are not scanned; files
+  mentioned with `@` and files Copilot reads are. Copilot's cloud agent runs in GitHub's sandbox,
+  whose firewall does not reach agntz by default, and is not supported. Copilot CLI older than
+  1.0.129 is not supported: `doctor` says so and `init` skips it.
+- Under Copilot, give the MCP tool `scan_file` an absolute path: its server may start in the plugin's
+  directory, where a relative path does not point into the project.
 - Codex, Cursor and other coding agents are not supported yet.
 
 ## Development
@@ -252,8 +318,8 @@ node scripts/check-version.mjs
 A release is a tag on `main`; GitHub Actions stages it on npm and a maintainer approves it there.
 
 1. On a branch, set the new version in `package.json` and `package-lock.json`
-   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json` and
-   `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
+   (`npm version <x.y.z> --no-git-tag-version`), `plugin/.claude-plugin/plugin.json`,
+   `plugin/plugin.json` and `src/config.ts`, then run `npm run build` and commit the rebuilt bundle. Merge the pull request.
 2. Tag the merge commit on `main` and push the tag:
    `git tag v<x.y.z> <commit> && git push origin v<x.y.z>`.
 3. The `Release` workflow checks that the tag is on `main` and matches every version above, runs

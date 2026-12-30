@@ -35,7 +35,7 @@ const TOOLS = [
 
 function signedIn(): Credential {
   const credential = load()
-  if (!credential) throw new Error('This machine is not signed in to agntz. Run: agntz-scan login')
+  if (!credential) throw new Error('This machine is not signed in to agntz. Run: npx agntz-scan login')
   return credential
 }
 

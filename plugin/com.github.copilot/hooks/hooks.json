@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "exec": "node",
+        "args": ["${PLUGIN_ROOT}/dist/agntz-scan.mjs", "hook", "copilot", "sessionStart"],
+        "timeoutSec": 20
+      }
+    ],
+    "preToolUse": [
+      {
+        "type": "command",
+        "matcher": "view|str_replace_editor|grep|rg|bash|powershell|write_bash|write_powershell",
+        "exec": "node",
+        "args": ["${PLUGIN_ROOT}/dist/agntz-scan.mjs", "hook", "copilot", "preToolUse"],
+        "timeoutSec": 180
+      }
+    ],
+    "userPromptTransformed": [
+      {
+        "type": "command",
+        "exec": "node",
+        "args": ["${PLUGIN_ROOT}/dist/agntz-scan.mjs", "hook", "copilot", "userPromptTransformed"],
+        "timeoutSec": 180
+      }
+    ]
+  }
+}
