@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
-import { bumpOf, firstUnused, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
+import { bumpBase, bumpOf, isPlain, landedSince, nextVersion, releaseBody, releaseTitle, ticketOf, versionTransition } from '../scripts/release-plan.ts'
 
 describe('release plan', () => {
   test('the next version is a patch unless a label asks for a minor or major step', () => {
@@ -9,10 +9,12 @@ describe('release plan', () => {
     assert.equal(nextVersion('0.2.4', bumpOf(['release:minor', 'release:major'])), '1.0.0')
   })
 
-  test('after a version was rolled back on main, the plan skips versions already released', () => {
-    const released = new Set(['0.2.4', '0.2.5'])
-    assert.equal(firstUnused(nextVersion('0.2.3', 'patch'), (v) => released.has(v)), '0.2.6')
-    assert.equal(firstUnused('0.3.0', (v) => released.has(v)), '0.3.0')
+  test('after main was rolled back, the next release is bumped from the highest one released, which npm requires', () => {
+    const released = ['0.2.2', '0.2.10', '0.3.0', '0.3.0-rc.1', '0.2.4']
+    assert.equal(nextVersion(bumpBase('0.2.4', released), 'patch'), '0.3.1')
+    assert.equal(nextVersion(bumpBase('0.2.4', released), 'minor'), '0.4.0')
+    assert.equal(nextVersion(bumpBase('0.3.0', ['0.2.10', '0.3.0']), 'patch'), '0.3.1')
+    assert.equal(bumpBase('0.2.4', ['0.2.3', '0.2.10']), '0.2.10')
   })
 
   test('a prerelease on main is left for a person to bump', () => {

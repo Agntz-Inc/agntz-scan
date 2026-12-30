@@ -38,14 +38,22 @@ export function nextVersion(current: string, bump: Bump): string {
 /** The bump the release pull request's labels ask for: the largest one. */
 export const bumpOf = (labels: string[]): Bump => (labels.includes('release:major') ? 'major' : labels.includes('release:minor') ? 'minor' : 'patch')
 
+const parts = (version: string): number[] => (PLAIN.exec(version)?.slice(1) ?? []).map(Number)
+
+/** Compares two plain versions. */
+export function compareVersions(a: string, b: string): number {
+  const [x, y] = [parts(a), parts(b)]
+  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0)
+  return 0
+}
+
 /**
- * `next`, or the first patch after it that has no tag: after a version was rolled back on main,
- * the plain next one may have been released already.
+ * The version to bump from: main's, or the highest plain release when main was rolled back below
+ * it. npm stages a stable version under `latest` only above every one published, so the next
+ * release must be bumped from the top.
  */
-export function firstUnused(next: string, tagged: (version: string) => boolean): string {
-  let version = next
-  while (tagged(version)) version = nextVersion(version, 'patch')
-  return version
+export function bumpBase(current: string, released: string[]): string {
+  return released.filter(isPlain).reduce((top, version) => (compareVersions(version, top) > 0 ? version : top), current)
 }
 
 /**
@@ -141,15 +149,10 @@ function plan(current: string, labels: string[]): void {
     prs: JSON.parse(run('gh', ['api', `repos/${repo}/commits/${sha}/pulls`, '--jq', '[.[] | select(.merged_at != null and .base.ref == "main") | {number, title}]'])) as Pr[],
   }))
   const { prs, direct } = landedSince(commits)
-  const tagged = (version: string) => {
-    try {
-      run('git', ['rev-parse', '-q', '--verify', `refs/tags/v${version}`])
-      return true
-    } catch {
-      return false
-    }
-  }
-  const next = firstUnused(nextVersion(current, bumpOf(labels)), tagged)
+  const released = run('git', ['tag', '--list', 'v*'])
+    .split('\n')
+    .map((tag) => tag.slice(1))
+  const next = nextVersion(bumpBase(current, released), bumpOf(labels))
   writeFileSync('release-pr-body.md', releaseBody(next, prs, direct))
   out('action=update')
   out(`next=${next}`)
