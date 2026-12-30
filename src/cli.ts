@@ -8,7 +8,23 @@ import { apiBase, MARKETPLACE, scanDeadlineMs, VERSION } from './config.ts'
 import { load, remove, store } from './credentials.ts'
 import { handle, type HookEvent } from './hooks/claude.ts'
 import { handleInput as handleCopilot } from './hooks/copilot.ts'
+import { handleInput as handleCursor } from './hooks/cursor.ts'
 import { NotAllowedError, scanFile as scanReleased } from './index.ts'
+import {
+  bundleCurrent,
+  bundleVersion,
+  cursorHooksPath,
+  cursorInstalled,
+  cursorProblem,
+  cursorUnreadable,
+  grokHooksPath,
+  grokInstalled,
+  grokProblem,
+  grokVersion,
+  hasCursor,
+  installCursor,
+  installGrok,
+} from './install.ts'
 import { serve } from './mcp.ts'
 import { scanFile } from './scan.ts'
 import { scope } from './scope.ts'
@@ -16,7 +32,7 @@ import { scope } from './scope.ts'
 const HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
 
 Usage:
-  agntz-scan init             install the plugin into Claude Code and Copilot CLI, sign in
+  agntz-scan init             install into Claude Code, Copilot CLI, Cursor and grok, sign in
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
@@ -27,6 +43,9 @@ Usage:
   agntz-scan hook copilot <event>
                               GitHub Copilot hook for <event> (preToolUse,
                               userPromptTransformed, sessionStart)
+  agntz-scan hook cursor <event>
+                              Cursor hook for <event> (preToolUse, beforeShellExecution,
+                              beforeReadFile, beforeSubmitPrompt, sessionStart)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
@@ -141,23 +160,44 @@ async function doctor(): Promise<number> {
   } else {
     console.log('--    Copilot CLI not found on PATH')
   }
+  // The Cursor and grok hooks run the bundle copy init made: it must be there and be this program.
+  const current = bundleCurrent(runtime.script)
+  const copy = () => `bundle ${bundleVersion() ?? 'missing'}${current ? '' : `, not the one running now (${VERSION}): run agntz-scan init`}`
+  if (cursorInstalled()) {
+    const problem = cursorProblem()
+    line(!problem && current, `Cursor hooks in ${cursorHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
+  } else {
+    const unreadable = cursorUnreadable()
+    if (unreadable) line(false, `Cursor hooks: ${unreadable}; fix or move it, then run agntz-scan init`)
+    else console.log(hasCursor() ? '--    Cursor found; its hooks are not installed (agntz-scan init installs them)' : '--    Cursor not found')
+  }
+  const grok = grokVersion()
+  if (grokInstalled()) {
+    const problem = grokProblem()
+    line(!problem && current, `grok hooks in ${grokHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`)
+  } else {
+    console.log(grok ? `--    grok ${grok} found; its hooks are not installed (agntz-scan init installs them)` : '--    grok not found on PATH')
+  }
   return ok ? 0 : 1
 }
 
 /**
- * Installs the plugin into every supported agent on PATH, then signs in once for all of them. An
- * agent that is too old or whose install fails is reported and skipped; the others still get it.
+ * Installs into every supported agent found here, then signs in once for all of them. An agent
+ * that is too old or whose install fails is reported and skipped; the others still get it.
  */
 async function init(): Promise<number> {
   const claude = claudeVersion()
   const copilot = copilotVersion()
-  if (!claude && !copilot) {
-    console.error('Neither Claude Code nor Copilot CLI is on PATH. Install one first: https://code.claude.com/docs/en/setup or https://docs.github.com/copilot/how-tos/copilot-cli')
+  const cursor = hasCursor()
+  const grok = grokVersion()
+  if (!claude && !copilot && !cursor && !grok) {
+    console.error('No supported coding agent found: Claude Code, Copilot CLI, Cursor or grok. Install one first, then run agntz-scan init again.')
     return 1
   }
   let installed = 0
   let failed = 0
   let claudeInstalled = false
+  const clients: string[] = []
   if (claude && !atLeast(claude, MIN_CLAUDE)) {
     console.error(`Claude Code ${claude.join('.')} is older than ${MIN_CLAUDE.join('.')}: skipped. Run claude update, then agntz-scan init again.`)
     failed++
@@ -165,6 +205,7 @@ async function init(): Promise<number> {
     const install = spawnSync('claude', ['plugin', 'install', 'agntz-scan', '--marketplace', MARKETPLACE], { stdio: 'inherit' })
     claudeInstalled = install.status === 0
     claudeInstalled ? installed++ : failed++
+    if (claudeInstalled) clients.push('Claude Code')
   }
   if (copilot && !atLeast(copilot, MIN_COPILOT)) {
     console.error(`Copilot CLI ${copilot.join('.')} is older than ${MIN_COPILOT.join('.')}: skipped. Update it, then agntz-scan init again.`)
@@ -174,11 +215,30 @@ async function init(): Promise<number> {
     spawnSync('copilot', ['plugin', 'marketplace', 'add', MARKETPLACE], { stdio: 'inherit' })
     const install = spawnSync('copilot', ['plugin', 'install', 'agntz-scan@agntz'], { stdio: 'inherit' })
     install.status === 0 ? installed++ : failed++
+    if (install.status === 0) clients.push('GitHub Copilot')
+  }
+  // Cursor and grok get a hooks file that runs a stable copy of this bundle.
+  const script = runtime.script
+  for (const [found, name, install, path] of [
+    [cursor, 'Cursor', installCursor, cursorHooksPath()],
+    [Boolean(grok), 'Grok Build', installGrok, grokHooksPath()],
+  ] as const) {
+    if (!found) continue
+    try {
+      if (!script) throw new Error('cannot tell where this program is')
+      install(script)
+      console.log(`${name}: hooks installed in ${path}`)
+      clients.push(name)
+      installed++
+    } catch (error) {
+      console.error(`${name}: not installed: ${describe(error)}`)
+      failed++
+    }
   }
   if (!installed) return 1
   if (!load()) {
-    // The token is named after the agent it serves; with both installed, Claude Code's name stays.
-    if (!process.env.AGNTZ_SCAN_CLIENT && !claudeInstalled) process.env.AGNTZ_SCAN_CLIENT = 'GitHub Copilot'
+    // The token is named after the first agent it serves.
+    if (!process.env.AGNTZ_SCAN_CLIENT && clients[0]) process.env.AGNTZ_SCAN_CLIENT = clients[0]
     await login([])
   }
   const health = await doctor()
@@ -186,13 +246,19 @@ async function init(): Promise<number> {
 }
 
 async function hook(agent: string | undefined, name: string | undefined): Promise<number> {
-  if (agent !== 'claude' && !(agent === 'copilot' && name)) {
-    console.error(`usage: agntz-scan hook claude | agntz-scan hook copilot <event>`)
+  if (agent !== 'claude' && !((agent === 'copilot' || agent === 'cursor') && name)) {
+    console.error(`usage: agntz-scan hook claude | agntz-scan hook copilot <event> | agntz-scan hook cursor <event>`)
     return 2
   }
   const chunks: Buffer[] = []
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
   const input = Buffer.concat(chunks).toString('utf8')
+  if (agent === 'cursor') {
+    // Cursor treats exit 2 as a denial whatever it makes of the output.
+    const answer = await handleCursor(name, input)
+    process.stdout.write(JSON.stringify(answer.output))
+    return answer.exit
+  }
   const output = agent === 'claude' ? await handle(JSON.parse(input) as HookEvent) : await handleCopilot(name as string, input)
   if (output) process.stdout.write(JSON.stringify(output))
   // Copilot denies a preToolUse that exits 2 whatever it makes of the output, so a denial holds

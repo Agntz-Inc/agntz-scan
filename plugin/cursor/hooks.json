@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "node './dist/agntz-scan.mjs' hook cursor sessionStart",
+        "timeout": 20
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "node './dist/agntz-scan.mjs' hook cursor preToolUse",
+        "matcher": "^(Read|Grep)$",
+        "timeout": 180,
+        "failClosed": true
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "node './dist/agntz-scan.mjs' hook cursor beforeShellExecution",
+        "timeout": 180,
+        "failClosed": true
+      }
+    ],
+    "beforeReadFile": [
+      {
+        "command": "node './dist/agntz-scan.mjs' hook cursor beforeReadFile",
+        "timeout": 180,
+        "failClosed": true
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "node './dist/agntz-scan.mjs' hook cursor beforeSubmitPrompt",
+        "timeout": 180,
+        "failClosed": true
+      }
+    ]
+  }
+}

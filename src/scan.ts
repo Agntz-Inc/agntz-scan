@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ApiError, downloadReleased, json, type Scan, StorageError, TERMINAL, upload } from './api.ts'
 import { account, cacheDir, configDir } from './config.ts'
-import type { Credential } from './credentials.ts'
+import { type Credential, load } from './credentials.ts'
 import { MAX_BYTES } from './scope.ts'
 import type { Decision, Release } from './types.ts'
 
@@ -58,6 +58,8 @@ type Entry = {
   sha256: string
   cached_at: number
   sanitized_path: string | null
+  /** The sanitized copy's bytes when released: a copy changed on disk since is fetched again. */
+  sanitized_sha256?: string | null
   engine_version: string | null
   /** Set when an older engine's result was accepted as the server's answer while this was the newest seen. */
   accepted_under?: string | null
@@ -66,6 +68,17 @@ type Entry = {
 const RETENTION_MS = 30 * 24 * 3600 * 1000
 
 const hash = (text: string, length: number) => createHash('sha256').update(text).digest('hex').slice(0, length)
+
+const sha256Of = (data: Uint8Array) => createHash('sha256').update(data).digest('hex')
+
+/** The file's sha256, or null when it cannot be read. */
+function fileSha256(path: string): string | null {
+  try {
+    return sha256Of(readFileSync(path))
+  } catch {
+    return null
+  }
+}
 
 /** One cache per API host and account: a later sign-in as someone else inherits nothing. */
 const root = (credential: Credential) => join(cacheDir(), account(), hash(credential.account_email, 16))
@@ -192,13 +205,61 @@ const releasesRecommended = (scan: Scan) =>
   scan.decision.recommended_artifact !== 'none' &&
   scan.release.artifact?.type === scan.decision.recommended_artifact
 
-async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number, downloaded?: Uint8Array): Promise<string> {
+/**
+ * Downloads the sanitized copy (or writes the bytes just downloaded) and returns its path and
+ * sha256, which the cache records: a copy changed on disk since is fetched again before reuse.
+ */
+async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: number, downloaded?: Uint8Array): Promise<{ path: string; sha256: string }> {
   // Bound to the scan that released it, so a later release never reuses an earlier copy.
   const name = basename(scan.release?.artifact?.filename || scan.filename || 'released')
   const path = join(dir, 'released', scan.id, name === '..' || name === '.' ? 'released' : name)
-  if (existsSync(path)) return path
-  writeAtomic(path, downloaded ?? (await downloadReleased(token, scan.id, deadline)))
-  return path
+  const bytes = downloaded ?? (await downloadReleased(token, scan.id, deadline))
+  writeAtomic(path, bytes)
+  return { path, sha256: sha256Of(bytes) }
+}
+
+/**
+ * Whether `path` is a sanitized copy released to the signed-in account: `released` when it sits in
+ * this account's cache under `released/<scan>/`, an entry there records it with these bytes, and
+ * the API still releases it as that scan's sanitized copy; `withdrawn` when recorded but the API no
+ * longer releases it; null when it is not a copy we recorded (check it like any file). Throws when
+ * the API cannot answer or refuses the token: a stale sign-in confirms nothing.
+ */
+export async function releasedCopy(path: string, deadline: number): Promise<'released' | 'withdrawn' | null> {
+  // Outside the cache, no copy of ours: answered before the credential store is touched.
+  if (!path.startsWith(cacheDir() + sep)) return null
+  const credential = load()
+  if (!credential) return null
+  // The records come from this account's own cache, never from beside the file: a folder holding
+  // a `released/` copy and a matching `scans/` record proves nothing about who wrote them.
+  const dir = root(credential)
+  if (dirname(dirname(path)) !== join(dir, 'released')) return null
+  const scansDir = join(dir, 'scans')
+  let names: string[] = []
+  try {
+    names = readdirSync(scansDir)
+  } catch {
+    return null
+  }
+  const actual = fileSha256(path)
+  if (!actual) return null
+  let entry: Entry | null = null
+  for (const name of names) {
+    const candidate = readJson<Entry>(join(scansDir, name))
+    if (candidate?.sanitized_path === path && candidate.sanitized_sha256 === actual) {
+      entry = candidate
+      break
+    }
+  }
+  if (!entry) return null
+  try {
+    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline })
+    // The recommendation is advice; the release is what was handed on.
+    return scan.status === 'succeeded' && wantsCopy(scan) && releasesRecommended(scan) ? 'released' : 'withdrawn'
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return 'withdrawn'
+    throw error
+  }
 }
 
 function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean, released?: Uint8Array): Verdict {
@@ -263,16 +324,23 @@ export async function scanFile(credential: Credential, path: string, contentType
         prune(dir)
         return verdict(scan, null, true, released)
       }
-      if (!gone && hit.sanitized_path && existsSync(hit.sanitized_path)) {
+      if (!gone && hit.sanitized_path && hit.sanitized_sha256 && fileSha256(hit.sanitized_path) === hit.sanitized_sha256) {
         prune(dir)
         return verdict(scan, hit.sanitized_path, true, released)
       }
-      // The local copy is gone but its bytes were just downloaded: put it back from them.
-      if (!gone && released && wantsCopy(scan)) {
-        const restored = await fetchSanitized(token, dir, scan, deadline, released)
-        writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored }))
-        prune(dir)
-        return verdict(scan, restored, true, released)
+      // The local copy is gone, changed, or recorded without its hash: fetch it again (from the
+      // bytes just downloaded when there are some). A release past its retention is scanned anew.
+      if (!gone && wantsCopy(scan)) {
+        try {
+          const restored = await fetchSanitized(token, dir, scan, deadline, released)
+          writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored.path, sanitized_sha256: restored.sha256 }))
+          prune(dir)
+          return verdict(scan, restored.path, true, released)
+        } catch (error) {
+          if (tokenRejected(error)) throw error
+          if (!(error instanceof ApiError && error.code === 'file_expired')) throw new ScanRequestFailed(scan.id, error)
+          gone = true
+        }
       }
     }
   }
@@ -324,7 +392,7 @@ export async function scanFile(credential: Credential, path: string, contentType
       const acceptedUnder = version && newest && compareVersions(version, newest) < 0 ? newest : null
       if (version) recordEngine(credential, version)
       if (version && uploaded) recordServed(credential, version)
-      let sanitized: string | null = null
+      let sanitized: { path: string; sha256: string } | null = null
       let released: Uint8Array | undefined
       if (wantsCopy(scan) || (withBytes && releasesRecommended(scan))) {
         try {
@@ -339,10 +407,18 @@ export async function scanFile(credential: Credential, path: string, contentType
           throw error
         }
       }
-      const entry: Entry = { scan_id: scan.id, sha256: sha, cached_at: Date.now(), sanitized_path: sanitized, engine_version: version, accepted_under: acceptedUnder }
+      const entry: Entry = {
+        scan_id: scan.id,
+        sha256: sha,
+        cached_at: Date.now(),
+        sanitized_path: sanitized?.path ?? null,
+        sanitized_sha256: sanitized?.sha256 ?? null,
+        engine_version: version,
+        accepted_under: acceptedUnder,
+      }
       writeAtomic(entryPath, JSON.stringify(entry))
       prune(dir)
-      return verdict(scan, sanitized, false, released)
+      return verdict(scan, sanitized?.path ?? null, false, released)
     } catch (error) {
       if (error instanceof ScanFailed || error instanceof ScanTimeout || tokenRejected(error)) throw error
       throw new ScanRequestFailed(ref.id, error)
