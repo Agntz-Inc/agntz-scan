@@ -13,9 +13,29 @@ import { exists, home, readPaths } from '../shell.ts'
  * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, how
  * its user signs in (default: the CLI), `noAsk` when it cannot ask the user to confirm a read, and
  * `mentions: 'grok'` when it reads `@` mentions in grok's syntax. `noCopy` when its hooks cannot
- * serve a sanitized copy in place of the original.
+ * serve a sanitized copy in place of the original. No `readTool` when the agent has none (Codex
+ * reads through its shell): a refusal then names the sanitized copy to read instead.
  */
-export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true; mentions?: 'grok'; noCopy?: true }
+export type Host = { client: string; agent: string; readTool?: string; login?: string; noAsk?: true; mentions?: 'grok'; noCopy?: true }
+
+/** A file released only as a sanitized copy, and where that copy is. */
+type Copy = { path: string; copy: string }
+
+/**
+ * What to do instead of reading files released only as their sanitized copy: the agent's read
+ * tool (redirected to the copy; `shell` when the refused call was a shell command), or, without
+ * one, the copies themselves.
+ */
+function copiesAdvice(host: Host, copies: Copy[], shell: boolean): string {
+  const names = copies.map((c) => c.path).join(', ')
+  const it = copies.length > 1 ? 'them' : 'it'
+  if (!host.readTool) {
+    const where = copies.length > 1 ? copies.map((c) => `${c.path}: ${c.copy}`).join('; ') : (copies[0] as Copy).copy
+    return `agntz releases only a sanitized copy of ${names}. Read the copy instead: ${where}`
+  }
+  if (shell) return `agntz releases only a sanitized copy of ${names}. Use the ${host.readTool} tool on ${it} instead of a shell command: the read is redirected to the copy.`
+  return `agntz releases only a sanitized copy of ${names}. Read ${it} with the ${host.readTool} tool instead.`
+}
 
 /**
  * The project folders: one, or a workspace's several. What lies in none of them is outside the
@@ -126,41 +146,34 @@ export async function searchVerdict(host: Host, path: string, cwd: string, roots
   const target = resolve(cwd, path)
   const result = await gateFile(target, rootOf(target, roots), host.client, deadline)
   if (!result || result.kind === 'pass') return null
-  if (result.kind === 'sanitized') {
-    return { decision: 'deny', reason: `agntz releases only a sanitized copy of ${path}. Read it with the ${host.readTool} tool instead.` }
-  }
+  if (result.kind === 'sanitized') return { decision: 'deny', reason: copiesAdvice(host, [{ path, copy: result.path }], false) }
   return { decision: result.kind === 'ask' ? 'ask' : 'deny', reason: result.reason }
 }
 
 /**
  * Gates several files at once and decides for all of them, the reason naming every one refused or
- * to review (D-12). `copiesOnly` says how to read files released only as a sanitized copy.
+ * to review (D-12). `shell`: the call was a shell command, which says how to read a file released
+ * only as its sanitized copy (`copiesAdvice`).
  */
-async function gateAll(paths: string[], roots: Roots, host: Host, deadline: number, copiesOnly: (copies: string[]) => string): Promise<Verdict> {
+async function gateAll(paths: string[], roots: Roots, host: Host, deadline: number, shell: boolean): Promise<Verdict> {
   const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, roots, host, deadline) }))
   const denies: string[] = []
-  const copies: string[] = []
+  const copies: Copy[] = []
   const asks: string[] = []
   for (const { path, result } of gates) {
     if (!result || result.kind === 'pass') continue
     if (result.kind === 'deny' || result.kind === 'sign-in') denies.push(result.reason)
-    else if (result.kind === 'sanitized') copies.push(path)
+    else if (result.kind === 'sanitized') copies.push({ path, copy: result.path })
     else asks.push(result.reason)
   }
-  if (copies.length) denies.push(copiesOnly(copies))
+  if (copies.length) denies.push(copiesAdvice(host, copies, shell))
   if (denies.length) return { decision: 'deny', reason: [...denies, ...asks].join(' ') }
   return asks.length ? { decision: 'ask', reason: asks.join(' ') } : null
 }
 
 /** A search over several named paths: every file among them is gated like a single search target. */
 export function searchManyVerdict(host: Host, paths: string[], cwd: string, roots: Roots, deadline: number): Promise<Verdict> {
-  return gateAll(
-    paths.map((path) => resolve(cwd, path)),
-    roots,
-    host,
-    deadline,
-    (copies) => `agntz releases only a sanitized copy of ${copies.join(', ')}. Read ${copies.length > 1 ? 'them' : 'it'} with the ${host.readTool} tool instead.`,
-  )
+  return gateAll(paths.map((path) => resolve(cwd, path)), roots, host, deadline, false)
 }
 
 /**
@@ -173,17 +186,10 @@ export async function shellVerdict(host: Host, command: string, cwd: string, roo
   if (unresolved.length) {
     return {
       decision: 'deny',
-      reason: `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`,
+      reason: `agntz cannot tell which files this command reads (${unresolved.join(', ')}), so it cannot scan them first. ${host.readTool ? `Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.` : 'Name each file in the command.'}`,
     }
   }
-  return gateAll(
-    paths,
-    roots,
-    host,
-    deadline,
-    (copies) =>
-      `agntz releases only a sanitized copy of ${copies.join(', ')}. Use the ${host.readTool} tool on ${copies.length > 1 ? 'them' : 'it'} instead of a shell command: the read is redirected to the copy.`,
-  )
+  return gateAll(paths, roots, host, deadline, true)
 }
 
 /**
@@ -216,7 +222,7 @@ export function unparsedVerdict(host: Host, code: string, cwd: string, roots: Ro
   if (!refused.size) return null
   return {
     decision: 'deny',
-    reason: `agntz cannot check files named in this code (${[...refused].join(', ')}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? 'them' : 'it'} with the ${host.readTool} tool, which scans first.`,
+    reason: `agntz cannot check files named in this code (${[...refused].join(', ')}): it scans what a shell command reads only for POSIX shells. ${host.readTool ? `Read ${refused.size > 1 ? 'them' : 'it'} with the ${host.readTool} tool, which scans first.` : `Name ${refused.size > 1 ? 'them' : 'it'} in a POSIX shell command, which scans first.`}`,
   }
 }
 

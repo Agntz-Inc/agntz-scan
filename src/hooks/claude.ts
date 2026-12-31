@@ -16,6 +16,11 @@ import { bounded, type Host, inside, mentionProblem, mentionProblems, readVerdic
 const CLAUDE: Host = { client: 'Claude Code', agent: 'Claude', readTool: 'Read', login: '/agntz-scan:login' }
 const CURSOR: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', login: '/agntz-scan:login', noAsk: true }
 const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', login: '/agntz-scan:login', mentions: 'grok' }
+// Codex runs these handlers through `agntz-scan hook codex`, from hooks `init` writes (its events
+// are Claude-shaped; observed with codex-cli 0.180.0, 2026-12-31). It has no read tool: files are
+// read with its shell or `view_image`. It continues a call it was told to ask about, and it runs
+// each shell command in a fresh shell in the folder the event's `cwd` names.
+const CODEX: Host = { client: 'Codex', agent: 'Codex', noAsk: true }
 
 /** The fields of a hook event this integration reads, as Claude Code, Cursor or grok send them. */
 export type HookEvent = {
@@ -29,6 +34,8 @@ export type HookEvent = {
   cursor_version?: string
   /** Cursor's workspace folders, the first being the project. */
   workspace_roots?: string[]
+  /** Codex: the call runs on a remote machine, whose files this one cannot see. */
+  tool_target_is_remote?: boolean
   /** grok's own spelling of the event (`pre_tool_use`), beside the Claude one: sent by grok only. */
   hookEventName?: string
   /** grok: the absolute path a file tool opens, where the tool's own argument may be relative. */
@@ -49,6 +56,9 @@ function hostOf(event: HookEvent): Host {
  * against the folder that holds it. Claude Code and grok set CLAUDE_PROJECT_DIR.
  */
 function projectRoots(event: HookEvent, host: Host): string[] {
+  // Codex starts its hooks in the session's folder, while an event's cwd is the folder of the one
+  // call, which the model picks: the project is the session's, the cwd only resolves names.
+  if (host === CODEX) return [process.cwd()]
   const roots = host === CURSOR ? (event.workspace_roots ?? []).filter((root) => typeof root === 'string' && root !== '') : []
   return roots.length ? roots : [process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()]
 }
@@ -63,6 +73,8 @@ const KINDS: Record<string, Kind> = {
   Read: 'read',
   read_file: 'read',
   hashline_read: 'read',
+  // Codex's image viewer, which opens `path`.
+  view_image: 'read',
   Grep: 'search',
   grep: 'search',
   hashline_grep: 'search',
@@ -89,7 +101,7 @@ const KEYS: Record<Kind, string[]> = {
  * both the folder is unknown, and a relative name of a type we scan is refused.
  */
 function shellFolder(event: HookEvent, host: Host, root: string): { cwd: string; known: boolean } {
-  return { cwd: event.cwd || root, known: host === CLAUDE }
+  return { cwd: event.cwd || root, known: host === CLAUDE || host === CODEX }
 }
 
 function deny(reason: string): Output {
@@ -115,8 +127,7 @@ function preToolUse(host: Host, verdict: Verdict, input: Record<string, unknown>
   return { hookSpecificOutput: output }
 }
 
-async function onTool(event: HookEvent, deadline: number): Promise<Output> {
-  const host = hostOf(event)
+async function onTool(event: HookEvent, host: Host, deadline: number): Promise<Output> {
   const tool = event.tool_name ?? ''
   const kind = KINDS[tool]
   // Our matcher selects only these tools in Claude Code; Cursor and grok widen it with their
@@ -288,8 +299,7 @@ async function attachmentGate(host: Host, attachment: NonNullable<HookEvent['att
  * (observed), so there a mentioned file of a type we scan that cannot be looked up stops the prompt.
  * Past the deadline no new check starts: the file is refused.
  */
-async function onPrompt(event: HookEvent, deadline: number): Promise<Output> {
-  const host = hostOf(event)
+async function onPrompt(event: HookEvent, host: Host, deadline: number): Promise<Output> {
   const roots = projectRoots(event, host)
   const cwd = event.cwd || (roots[0] as string)
   const pasted = await bounded(event.attachments ?? [], 2, async (attachment) => {
@@ -312,21 +322,47 @@ async function onSessionStart(host: Host, deadline: number): Promise<Output> {
 /** `timeout` of the plugin's hooks file. */
 const HOOK_TIMEOUT_MS = 180_000
 
-export async function handle(event: HookEvent): Promise<Output> {
+/** The Codex events our hooks file registers. */
+export const CODEX_EVENTS = ['PreToolUse', 'SessionStart'] as const
+
+/**
+ * The Codex hook registered for `name` (`init`'s hooks name it), given what Codex sent. An event it
+ * cannot read, or one naming another event, throws: the hook fails, and Codex blocks the call of a
+ * gating hook that fails (`onFailure: block`), where an empty answer would let it run.
+ */
+export function handleCodex(name: string, event: unknown): Promise<Output> {
+  if (!(CODEX_EVENTS as readonly string[]).includes(name)) throw new Error(`agntz has no Codex hook for ${name}`)
+  if (!event || typeof event !== 'object' || Array.isArray(event)) throw new Error('agntz could not read this hook event')
+  const e = event as HookEvent
+  if (e.hook_event_name !== name) throw new Error(`agntz was registered for ${name}, but Codex sent ${String(e.hook_event_name)}`)
+  if (name === 'PreToolUse') {
+    const input = e.tool_input
+    if (typeof e.tool_name !== 'string' || !input || typeof input !== 'object' || Array.isArray(input) || typeof e.cwd !== 'string' || !e.cwd) {
+      throw new Error('agntz could not read this tool call: its tool, input or folder is missing')
+    }
+    // A call on a remote machine names files there, while the event carries this machine's
+    // folder (codex-rs 0.180.0): the files checked here would not be the ones read.
+    if (e.tool_target_is_remote === true) {
+      return Promise.resolve(deny('agntz cannot check files on a remote machine before Codex reads them, so this call is refused.'))
+    }
+  }
+  return handle(e, CODEX)
+}
+
+export async function handle(event: HookEvent, host: Host = hostOf(event)): Promise<Output> {
   // One deadline for the whole hook, inside the 180 s timeout of our hooks file, so a slow scan
   // ends in a denial that names the scan rather than a killed hook. Cursor lets a call through
   // when it times a hook out (it ignores `onFailure`), so there the deadline keeps the 60 s margin
   // Copilot's does: a check admitted just before it may still run git lookups and keyring calls.
-  const host = hostOf(event)
   const deadline = Date.now() + (host === CURSOR ? Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 60_000) : scanDeadlineMs())
   // Cursor may name the event in its own spelling when it runs a Claude plugin's hook.
   switch (event.hook_event_name) {
     case 'PreToolUse':
     case 'preToolUse':
-      return onTool(event, deadline)
+      return onTool(event, host, deadline)
     case 'UserPromptSubmit':
     case 'beforeSubmitPrompt':
-      return onPrompt(event, deadline)
+      return onPrompt(event, host, deadline)
     case 'SessionStart':
     case 'sessionStart':
       return onSessionStart(host, Date.now() + 15_000)
