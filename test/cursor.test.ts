@@ -208,6 +208,26 @@ describe('Cursor beforeSubmitPrompt', () => {
     assert.equal((await handle(undefined, prompt([{ type: 'rule', file_path: '/x/.cursor/rules/a.mdc' }]))).output.continue, true)
   })
 
+  test('run by grok, an @ file in the prompt is checked: a blocked or missing one stops it', async () => {
+    const grok = (text: unknown): CursorEvent => ({ ...base(), cursor_version: 'headless', hook_event_name: 'beforeSubmitPrompt', prompt: text, attachments: [] })
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    file('docs/brief.pdf')
+    const blocked = (await handle('beforeSubmitPrompt', grok('@docs/brief.pdf:1-2 summarize'))).output
+    assert.equal(blocked.continue, false)
+    assert.match(String(blocked.user_message), /finding:x/)
+    assert.equal((await handle('beforeSubmitPrompt', grok('@docs/gone.pdf summarize'))).output.continue, false)
+    assert.equal((await handle('beforeSubmitPrompt', grok(undefined))).output.continue, false)
+    assert.equal((await handle('beforeSubmitPrompt', grok('no files here'))).output.continue, true)
+  })
+
+  test('in the desktop app an @ file is left to the read that follows, so the prompt goes through', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    file('docs/brief.pdf')
+    const event = { ...base(), hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] }
+    assert.equal((await handle('beforeSubmitPrompt', event)).output.continue, true)
+    assert.equal(api.count('POST /scans'), 0)
+  })
+
   test('attachments it cannot read, classify or find stop the prompt', async () => {
     assert.equal((await handle(undefined, prompt('x'))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ type: 'file' }]))).output.continue, false)
@@ -236,6 +256,8 @@ describe('Cursor input', () => {
     const result = spawnSync(process.execPath, ['plugin/dist/agntz-scan.mjs', 'hook', 'cursor', 'preToolUse'], { input: 'not json', encoding: 'utf8', env: process.env })
     assert.equal(result.status, 2)
     assert.equal(JSON.parse(result.stdout).permission, 'deny')
+    // grok gives the model a denying hook's stderr line.
+    assert.match(result.stderr, /could not read this hook event/)
   })
 })
 

@@ -14,9 +14,17 @@ import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
 import { releasedCopy } from '../scan.ts'
-import { gateInTime, type Host, mentionProblem, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
+import { gateInTime, type Host, mentionProblem, mentionProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk: true }
+
+/**
+ * `grok` runs these entries too when its `[features] cursor_hook_entries` is on (Grok Build's hooks
+ * guide, "Cursor Hook Compatibility"; observed with `grok` 2.0.31). It sends `cursor_version:
+ * "headless"` and an empty `attachments`, and puts an `@` file into the prompt with no read call,
+ * so there the prompt's own `@` mentions are checked, in grok's syntax.
+ */
+const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok' }
 
 /**
  * `timeout` of our hooks file. The scan deadline stays at least 60 s inside it, as for Copilot: a
@@ -145,15 +153,19 @@ async function onReadFile(event: CursorEvent, roots: string[], deadline: number)
 /**
  * Files attached to the prompt. Cursor 3.36.19 sends `@` files as text in the prompt and reads
  * them with `Read` (gated there); an entry in `attachments` is a file it may hand over without a
- * read, so it is checked here and the prompt stopped if it may not go through.
+ * read, so it is checked here and the prompt stopped if it may not go through. Run by `grok`, the
+ * prompt's `@` files are checked as well: `grok` has already put them into the prompt.
  */
 async function onPrompt(event: CursorEvent, roots: string[], deadline: number): Promise<Answer> {
   const stop = (why: string): Answer => ({ output: { continue: false, user_message: why }, exit: 0 })
   try {
-    const attachments = event.attachments
-    if (attachments === undefined) return { output: { continue: true }, exit: 0 }
-    if (!Array.isArray(attachments)) return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
     const problems: string[] = []
+    if (event.cursor_version === 'headless') {
+      if (typeof event.prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
+      problems.push(...(await mentionProblems(GROK, event.prompt, roots[0] as string, roots, deadline, true)))
+    }
+    const attachments = event.attachments ?? []
+    if (!Array.isArray(attachments)) return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== 'object') return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
       const { type, file_path: path } = attachment as Record<string, unknown>

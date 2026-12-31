@@ -254,9 +254,11 @@ async function hook(agent: string | undefined, name: string | undefined): Promis
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer)
   const input = Buffer.concat(chunks).toString('utf8')
   if (agent === 'cursor') {
-    // Cursor treats exit 2 as a denial whatever it makes of the output.
+    // Cursor treats exit 2 as a denial whatever it makes of the output. `grok`, running these
+    // entries, gives the model the stderr line of a hook that exits 2, so the reason goes there too.
     const answer = await handleCursor(name, input)
     process.stdout.write(JSON.stringify(answer.output))
+    if (answer.exit === 2) process.stderr.write(`${String(answer.output.agent_message)}\n`)
     return answer.exit
   }
   const output = agent === 'claude' ? await handle(JSON.parse(input) as HookEvent) : await handleCopilot(name as string, input)

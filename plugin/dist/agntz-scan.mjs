@@ -2458,6 +2458,7 @@ async function handle2(name, event) {
 // src/hooks/cursor.ts
 import { isAbsolute as isAbsolute4, resolve as resolve4 } from "node:path";
 var HOST2 = { client: "Cursor", agent: "Cursor", readTool: "Read", noAsk: true };
+var GROK2 = { client: "Grok Build", agent: "Grok", readTool: "read_file", noAsk: true, mentions: "grok" };
 var HOOK_TIMEOUT_MS3 = 18e4;
 var MARGIN_MS2 = 6e4;
 var ALLOW = { output: { permission: "allow" }, exit: 0 };
@@ -2538,10 +2539,13 @@ async function onReadFile(event, roots, deadline) {
 async function onPrompt2(event, roots, deadline) {
   const stop2 = (why) => ({ output: { continue: false, user_message: why }, exit: 0 });
   try {
-    const attachments = event.attachments;
-    if (attachments === void 0) return { output: { continue: true }, exit: 0 };
-    if (!Array.isArray(attachments)) return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
     const problems = [];
+    if (event.cursor_version === "headless") {
+      if (typeof event.prompt !== "string") return stop2("agntz could not read this prompt to check the files it mentions.");
+      problems.push(...await mentionProblems(GROK2, event.prompt, roots[0], roots, deadline, true));
+    }
+    const attachments = event.attachments ?? [];
+    if (!Array.isArray(attachments)) return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== "object") return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
       const { type, file_path: path } = attachment;
@@ -3364,6 +3368,8 @@ async function hook(agent, name) {
   if (agent === "cursor") {
     const answer2 = await handleInput2(name, input);
     process.stdout.write(JSON.stringify(answer2.output));
+    if (answer2.exit === 2) process.stderr.write(`${String(answer2.output.agent_message)}
+`);
     return answer2.exit;
   }
   const output = agent === "claude" ? await handle(JSON.parse(input)) : await handleInput(name, input);
