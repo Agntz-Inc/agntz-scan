@@ -1,6 +1,6 @@
 {
   "name": "agntz-scan",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Scan files with agntz before an agent reads them: a library for your own agent, a CLI, and a Claude Code plugin with read hooks and an MCP server.",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Agntz-Inc/agntz-scan#readme",
