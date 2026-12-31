@@ -21,6 +21,8 @@ export type Script = {
   released?: boolean
   /** `download` answers 410 `file_expired`, as for a release past its 24 h retention. */
   downloadExpired?: boolean
+  /** How long ago the scan finished, in hours (`finished_at`); default just now. */
+  finishedHoursAgo?: number
 }
 
 type FakeScan = {
@@ -161,6 +163,7 @@ export class FakeApi {
       ...this.ref(scan),
       upload: undefined,
       error: scan.status === 'failed' ? { code: scan.script.errorCode ?? 'internal_error' } : null,
+      finished_at: done ? new Date(Date.now() - (scan.script.finishedHoursAgo ?? 0) * 3_600_000).toISOString() : null,
       decision: done
         ? failed
           ? { outcome: 'indeterminate', reasons: [scan.status === 'failed' ? 'scan_failed' : 'scan_canceled'], recommended_artifact: 'none' }

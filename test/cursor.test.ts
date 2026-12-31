@@ -153,7 +153,8 @@ describe('Cursor beforeReadFile', () => {
     const copy = redirected.file_path as string
     const gets = api.count('GET /scans/msr_')
     assert.deepEqual((await handle(undefined, readFile(copy))).output, { permission: 'allow' })
-    assert.equal(api.count('GET /scans/msr_'), gets + 1)
+    // One lookup of the release, and one download to compare its bytes.
+    assert.equal(api.count('GET /scans/msr_'), gets + 2)
     ;(api.scripts.default as { released?: boolean }).released = false
     assert.match(String((await handle(undefined, readFile(copy))).output.user_message), /no longer releases/)
     api.unauthorized = true

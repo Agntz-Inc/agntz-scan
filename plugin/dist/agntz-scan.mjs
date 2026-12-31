@@ -767,13 +767,25 @@ async function releasedCopy(path, deadline) {
     }
   }
   if (!entry) return null;
+  let scan2;
   try {
-    const scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
-    return scan2.status === "succeeded" && wantsCopy(scan2) && releasesRecommended(scan2) ? "released" : "withdrawn";
+    scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
+    if (!(scan2.status === "succeeded" && wantsCopy(scan2) && releasesRecommended(scan2))) return "withdrawn";
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return "withdrawn";
     throw error;
   }
+  try {
+    return sha256Of(await downloadReleased(credential.token, entry.scan_id, deadline)) === actual ? "released" : null;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.code === "file_expired")) return null;
+    throw error;
+  }
+}
+var RELEASE_WINDOW_MS = 24 * 60 * 60 * 1e3;
+function pastWindow(scan2) {
+  const finished = scan2.finished_at ? Date.parse(scan2.finished_at) : Number.NaN;
+  return Number.isFinite(finished) && Date.now() - finished >= RELEASE_WINDOW_MS;
 }
 function verdict(scan2, sanitizedPath, cached, released) {
   return { scanId: scan2.id, decision: scan2.decision, release: scan2.release ?? null, sanitizedPath, cached, ...released && { released } };
@@ -818,21 +830,30 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         prune(dir);
         return verdict(scan2, null, true, released);
       }
-      if (!gone && hit.sanitized_path && hit.sanitized_sha256 && fileSha256(hit.sanitized_path) === hit.sanitized_sha256) {
-        prune(dir);
-        return verdict(scan2, hit.sanitized_path, true, released);
-      }
       if (!gone && wantsCopy(scan2)) {
-        try {
-          const restored = await fetchSanitized(token, dir, scan2, deadline, released);
+        let bytes = released;
+        let expired = false;
+        if (!bytes) {
+          try {
+            bytes = await downloadReleased(token, scan2.id, deadline);
+          } catch (error) {
+            if (tokenRejected(error)) throw error;
+            if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
+            expired = pastWindow(scan2);
+          }
+        }
+        const local = hit.sanitized_path ? fileSha256(hit.sanitized_path) : null;
+        if (local && (bytes ? local === sha256Of(bytes) : expired && local === hit.sanitized_sha256)) {
+          prune(dir);
+          return verdict(scan2, hit.sanitized_path, true, released);
+        }
+        if (bytes) {
+          const restored = await fetchSanitized(token, dir, scan2, deadline, bytes);
           writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored.path, sanitized_sha256: restored.sha256 }));
           prune(dir);
           return verdict(scan2, restored.path, true, released);
-        } catch (error) {
-          if (tokenRejected(error)) throw error;
-          if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
-          gone = true;
         }
+        gone = true;
       }
     }
   }
@@ -986,6 +1007,13 @@ async function gate(path, contentType, client, deadline, name = basename3(path),
   }
 }
 async function gateFile(path, projectDir, client, deadline) {
+  try {
+    const copy = await releasedCopy(path, deadline);
+    if (copy === "released") return { kind: "pass" };
+    if (copy === "withdrawn") return { kind: "deny", reason: `agntz no longer releases ${basename3(path)}, so it may not be read.` };
+  } catch (error) {
+    return { kind: "deny", reason: `agntz could not confirm that ${basename3(path)} is still released (${describe(error)}), so it may not be read.` };
+  }
   const found = scope(path, projectDir);
   if (!found) return null;
   if ("problem" in found) return { kind: "deny", reason: `agntz did not scan ${basename3(path)}: ${found.problem}, so it may not be read.` };
@@ -2531,10 +2559,6 @@ async function onReadFile(event, roots, deadline) {
   const path = text(event.file_path);
   if (!path) return deny3("agntz could not tell which file this read opens, so it cannot scan it first.");
   const target = isAbsolute4(path) ? path : resolve4(roots[0], path);
-  const copy = await releasedCopy(target, deadline).catch(() => "unconfirmed");
-  if (copy === "unconfirmed") return deny3(`agntz could not confirm that ${path} is still released (sign-in or API), so it cannot be read.`);
-  if (copy === "released") return ALLOW;
-  if (copy === "withdrawn") return deny3(`agntz no longer releases ${path}.`);
   const result = await gateFile(target, rootOf(target, roots), HOST2.client, deadline);
   if (!result) return uncheckable(target) ? deny3(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW;
   if (result.kind === "pass") return ALLOW;

@@ -220,10 +220,11 @@ async function fetchSanitized(token: string, dir: string, scan: Scan, deadline: 
 
 /**
  * Whether `path` is a sanitized copy released to the signed-in account: `released` when it sits in
- * this account's cache under `released/<scan>/`, an entry there records it with these bytes, and
- * the API still releases it as that scan's sanitized copy; `withdrawn` when recorded but the API no
- * longer releases it; null when it is not a copy we recorded (check it like any file). Throws when
- * the API cannot answer or refuses the token: a stale sign-in confirms nothing.
+ * this account's cache under `released/<scan>/`, an entry there records it with these bytes, the
+ * API still releases it as that scan's sanitized copy, and its bytes are the ones the API hands out
+ * now; `withdrawn` when recorded but the API no longer releases it; null when it is not a copy we
+ * can prove, a release past its download window included (check it like any file). Throws when the
+ * API cannot answer or refuses the token: a stale sign-in confirms nothing.
  */
 export async function releasedCopy(path: string, deadline: number): Promise<'released' | 'withdrawn' | null> {
   // Outside the cache, no copy of ours: answered before the credential store is touched.
@@ -252,14 +253,36 @@ export async function releasedCopy(path: string, deadline: number): Promise<'rel
     }
   }
   if (!entry) return null
+  let scan: Scan
   try {
-    const scan = await json<Scan>('GET', `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline })
+    scan = await json<Scan>('GET', `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline })
     // The recommendation is advice; the release is what was handed on.
-    return scan.status === 'succeeded' && wantsCopy(scan) && releasesRecommended(scan) ? 'released' : 'withdrawn'
+    if (!(scan.status === 'succeeded' && wantsCopy(scan) && releasesRecommended(scan))) return 'withdrawn'
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return 'withdrawn'
     throw error
   }
+  // Anything that can write the cache can write a copy and its record, so only the bytes the API
+  // hands out prove a copy. When it no longer hands them out nothing does: the file is scanned
+  // like any other (once; its own scan is then cached).
+  try {
+    return sha256Of(await downloadReleased(credential.token, entry.scan_id, deadline)) === actual ? 'released' : null
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.code === 'file_expired')) return null
+    throw error
+  }
+}
+
+/** The API's default release window after a scan finished (docs/public-api.md); a deployment can keep releases longer. */
+const RELEASE_WINDOW_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Whether a release the API reports gone (`file_expired`) can have expired on time: before the
+ * default window ends it was lost, or kept for less, and proves nothing about a local copy.
+ */
+function pastWindow(scan: Scan): boolean {
+  const finished = scan.finished_at ? Date.parse(scan.finished_at) : Number.NaN
+  return Number.isFinite(finished) && Date.now() - finished >= RELEASE_WINDOW_MS
 }
 
 function verdict(scan: Scan, sanitizedPath: string | null, cached: boolean, released?: Uint8Array): Verdict {
@@ -324,23 +347,35 @@ export async function scanFile(credential: Credential, path: string, contentType
         prune(dir)
         return verdict(scan, null, true, released)
       }
-      if (!gone && hit.sanitized_path && hit.sanitized_sha256 && fileSha256(hit.sanitized_path) === hit.sanitized_sha256) {
-        prune(dir)
-        return verdict(scan, hit.sanitized_path, true, released)
-      }
-      // The local copy is gone, changed, or recorded without its hash: fetch it again (from the
-      // bytes just downloaded when there are some). A release past its retention is scanned anew.
+      // The local copy and its record sit in a folder the agent can write: while the API hands the
+      // release out, the copy handed on must be its bytes, and one gone or changed is written again
+      // from them. Once the release has expired the record is the proof left, accepted to spare a
+      // paid rescan: anything that can write the cache can then forge the copy (TAGN-309 removes
+      // this). A copy that no longer matches its record, or a release lost early, is scanned anew.
       if (!gone && wantsCopy(scan)) {
-        try {
-          const restored = await fetchSanitized(token, dir, scan, deadline, released)
+        let bytes = released
+        let expired = false
+        if (!bytes) {
+          try {
+            bytes = await downloadReleased(token, scan.id, deadline)
+          } catch (error) {
+            if (tokenRejected(error)) throw error
+            if (!(error instanceof ApiError && error.code === 'file_expired')) throw new ScanRequestFailed(scan.id, error)
+            expired = pastWindow(scan)
+          }
+        }
+        const local = hit.sanitized_path ? fileSha256(hit.sanitized_path) : null
+        if (local && (bytes ? local === sha256Of(bytes) : expired && local === hit.sanitized_sha256)) {
+          prune(dir)
+          return verdict(scan, hit.sanitized_path, true, released)
+        }
+        if (bytes) {
+          const restored = await fetchSanitized(token, dir, scan, deadline, bytes)
           writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored.path, sanitized_sha256: restored.sha256 }))
           prune(dir)
           return verdict(scan, restored.path, true, released)
-        } catch (error) {
-          if (tokenRejected(error)) throw error
-          if (!(error instanceof ApiError && error.code === 'file_expired')) throw new ScanRequestFailed(scan.id, error)
-          gone = true
         }
+        gone = true
       }
     }
   }
