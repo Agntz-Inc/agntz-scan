@@ -14,9 +14,29 @@ import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
 import { releasedCopy } from '../scan.ts'
-import { gateInTime, type Host, mentionProblem, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
+import { home } from '../shell.ts'
+import { gateInTime, type Host, mentionNames, mentionProblem, pathProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk: true }
+
+/**
+ * `grok` runs these entries too when its `[features] cursor_hook_entries` is on (Grok Build's hooks
+ * guide, "Cursor Hook Compatibility"; observed with `grok` 2.0.31). It sends `cursor_version`
+ * `1.0.0`, or `headless` on its daemon route, as Cursor's own headless runner also does, where the
+ * desktop app sends its release. It sends an empty `attachments` and puts an `@` file into the
+ * prompt with no read call, so the prompt's own `@` mentions are checked, in grok's syntax. It
+ * resolves a relative name from the folder it was started in, which these entries are not told
+ * (observed), so a relative name is refused: whatever it is called, it may be a link to a file we
+ * scan. Its read hook runs after the read, so a sanitized copy cannot be served through these
+ * entries. An event that does not say its version is treated the same way.
+ */
+const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok', noCopy: true }
+const DESKTOP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
+
+/** Whether the desktop app sent the event; otherwise `grok` or a headless runner did. */
+function fromDesktop(event: CursorEvent): boolean {
+  return typeof event.cursor_version === 'string' && event.cursor_version !== '1.0.0' && DESKTOP_VERSION.test(event.cursor_version)
+}
 
 /**
  * `timeout` of our hooks file. The scan deadline stays at least 60 s inside it, as for Copilot: a
@@ -133,6 +153,7 @@ async function onReadFile(event: CursorEvent, roots: string[], deadline: number)
   if (result.kind === 'pass') return ALLOW
   switch (result.kind) {
     case 'sanitized':
+      if (!fromDesktop(event)) return deny(`agntz releases only a sanitized copy of ${path}, and these hooks cannot give the agent the copy, so it may not be read here.`)
       return deny(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`)
     case 'ask':
       return deny(`${result.reason} ${NO_ASK}`)
@@ -145,15 +166,25 @@ async function onReadFile(event: CursorEvent, roots: string[], deadline: number)
 /**
  * Files attached to the prompt. Cursor 3.36.19 sends `@` files as text in the prompt and reads
  * them with `Read` (gated there); an entry in `attachments` is a file it may hand over without a
- * read, so it is checked here and the prompt stopped if it may not go through.
+ * read, so it is checked here and the prompt stopped if it may not go through. Run by `grok`, the
+ * prompt's `@` files are checked as well: `grok` has already put them into the prompt.
  */
 async function onPrompt(event: CursorEvent, roots: string[], deadline: number): Promise<Answer> {
   const stop = (why: string): Answer => ({ output: { continue: false, user_message: why }, exit: 0 })
   try {
-    const attachments = event.attachments
-    if (attachments === undefined) return { output: { continue: true }, exit: 0 }
-    if (!Array.isArray(attachments)) return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
     const problems: string[] = []
+    if (!fromDesktop(event)) {
+      if (typeof event.prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
+      const paths: string[] = []
+      for (const name of mentionNames(event.prompt, 'grok')) {
+        const path = home(name)
+        if (isAbsolute(path)) paths.push(path)
+        else problems.push(`agntz cannot check "@${name}": grok may attach a file of that name from the folder it was started in, which agntz is not told. Type the file's full path after the "@", or leave the "@" out if it is not a file.`)
+      }
+      problems.push(...(await pathProblems(GROK, paths, roots, deadline, true)))
+    }
+    const attachments = event.attachments === undefined ? [] : event.attachments
+    if (!Array.isArray(attachments)) return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== 'object') return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
       const { type, file_path: path } = attachment as Record<string, unknown>

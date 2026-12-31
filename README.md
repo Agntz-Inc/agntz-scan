@@ -94,6 +94,14 @@ check them. What differs from Claude Code:
   `grok` puts into the prompt without reading it, is checked before the prompt is sent. `grok` runs
   your hooks only in a folder you have trusted, and lists the entries of `~/.cursor/hooks.json` as
   hooks it does not run; that is expected.
+- Leave `grok`'s `[features] cursor_hook_entries` off: `~/.grok/hooks/agntz-scan.json` already
+  covers `grok`. With it on, `grok` also runs the Cursor hooks, which then check its `@` files too
+  and stop a prompt with any `@` name that is not a full path, such as `@docs/a.pdf` or
+  `@dataclass`, since they are not told the folder `grok` was started in (type the full path after
+  the `@`, or leave the `@` out). A file that may be read only as its
+  sanitized copy is no longer served: alone, the Cursor
+  hooks refuse it, since `grok` runs Cursor's read hook only after the read; beside `grok`'s own
+  hooks, reading the copy needs your approval, which a `grok -p` run cannot give.
 - In `grok` and Cursor a shell command is refused when it names, by a relative path, a PDF, image,
   archive, Markdown or text file (tracked project files included) or a glob: their shell keeps the
   folder of an earlier `cd`, which the hook cannot see, so it cannot tell which file that is. Use

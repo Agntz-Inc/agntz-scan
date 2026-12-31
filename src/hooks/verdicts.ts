@@ -12,9 +12,10 @@ import { exists, home, readPaths } from '../shell.ts'
 /**
  * The agent an adapter serves: its name for sign-in and messages, the name of its read tool, how
  * its user signs in (default: the CLI), `noAsk` when it cannot ask the user to confirm a read, and
- * `mentions: 'grok'` when it reads `@` mentions in grok's syntax.
+ * `mentions: 'grok'` when it reads `@` mentions in grok's syntax. `noCopy` when its hooks cannot
+ * serve a sanitized copy in place of the original.
  */
-export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true; mentions?: 'grok' }
+export type Host = { client: string; agent: string; readTool: string; login?: string; noAsk?: true; mentions?: 'grok'; noCopy?: true }
 
 /**
  * The project folders: one, or a workspace's several. What lies in none of them is outside the
@@ -239,20 +240,27 @@ export async function sessionNotice(host: Host, deadline: number): Promise<strin
 }
 
 /**
- * `@path` mentions in a prompt; agents inline those files without a read call. A line range is
- * dropped from the name as the agent reads it: `#L5-10` for Claude Code and Copilot, `:5-10` for
- * grok, whose `@!name` also names `name`. Elsewhere a `!` or a `:` is part of the file's name.
+ * The file names of `@` mentions in a prompt, as typed; agents inline those files without a read
+ * call. A line range is dropped from the name as the agent reads it: `#L5-10` for Claude Code and
+ * Copilot, `:5-10` for grok, whose `@!name` also names `name` and which attaches nothing for a name
+ * that starts with two slashes or backslashes. Elsewhere a `!` or a `:` is part of the file's name.
  */
-export function mentionedPaths(prompt: string, cwd: string, syntax?: 'grok'): string[] {
-  const paths: string[] = []
+export function mentionNames(prompt: string, syntax?: 'grok'): string[] {
+  const names: string[] = []
   // Plain, in brackets or quotes, or wrapped in `<…>` or backticks, which Copilot also expands.
   for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(!?)(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
     const bang = syntax === 'grok' ? '' : (match[1] ?? '')
     const name = (bang + (match[2] ?? match[3] ?? '')).replace(/[.,;:!?]+$/, '')
     const raw = name.replace(syntax === 'grok' ? /:\d+(-\d+)?$/ : /#L?\d+(-\d+)?$/, '')
-    if (raw && raw !== '!') paths.push(resolve(cwd, home(raw)))
+    if (syntax === 'grok' && /^(\/\/|\\\\)/.test(raw)) continue
+    if (raw && raw !== '!') names.push(raw)
   }
-  return paths
+  return names
+}
+
+/** `@path` mentions in a prompt, resolved against `cwd` (see `mentionNames`). */
+export function mentionedPaths(prompt: string, cwd: string, syntax?: 'grok'): string[] {
+  return mentionNames(prompt, syntax).map((raw) => resolve(cwd, home(raw)))
 }
 
 /**
@@ -277,6 +285,7 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
     case 'pass':
       return null
     case 'sanitized':
+      if (host.noCopy) return `${name}: only its sanitized copy is safe, and these hooks cannot give ${host.agent} the copy, so it may not be used here.`
       return `${name}: only its sanitized copy is safe. Mention it without "@" and ask ${host.agent} to read it; the read gets the copy.`
     case 'ask':
       if (host.noAsk) return `${result.reason} ${host.agent} cannot ask you to confirm a read, so it may not be read here; if you trust it, open it yourself.`
@@ -292,8 +301,13 @@ export function mentionProblem(host: Host, name: string, result: Gate): string |
  * of a type we scan that cannot be looked up is a problem too, for an agent that has already
  * inlined the file by the time the hook runs.
  */
-export async function mentionProblems(host: Host, prompt: string, cwd: string, roots: Roots, deadline: number, strict = false): Promise<string[]> {
-  const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
+export function mentionProblems(host: Host, prompt: string, cwd: string, roots: Roots, deadline: number, strict = false): Promise<string[]> {
+  return pathProblems(host, mentionedPaths(prompt, cwd, host.mentions), roots, deadline, strict)
+}
+
+/** The problems of files a prompt hands over, as `mentionProblems` judges them. */
+export async function pathProblems(host: Host, paths: string[], roots: Roots, deadline: number, strict = false): Promise<string[]> {
+  const results = await bounded([...new Set(paths)], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline)
     if (result) return mentionProblem(host, path, result)
     return strict && uncheckable(path) ? `agntz could not check ${path}: it could not be found or opened.` : null

@@ -208,8 +208,72 @@ describe('Cursor beforeSubmitPrompt', () => {
     assert.equal((await handle(undefined, prompt([{ type: 'rule', file_path: '/x/.cursor/rules/a.mdc' }]))).output.continue, true)
   })
 
+  describe('run by grok', () => {
+    // grok sends cursor_version 1.0.0, or headless on its daemon route, and attachments always empty.
+    const grok = (text: unknown, version = 'headless'): CursorEvent => ({ ...base(), cursor_version: version, hook_event_name: 'beforeSubmitPrompt', prompt: text, attachments: [] })
+    const goes = async (text: unknown, version?: string) => (await handle('beforeSubmitPrompt', grok(text, version))).output
+
+    test('an @ file in the prompt is checked on both routes: a blocked or missing one stops it, a clean one goes', async () => {
+      api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+      const brief = file('docs/brief.pdf')
+      for (const version of ['headless', '1.0.0']) {
+        const blocked = await goes(`@${brief}:1-2 summarize`, version)
+        assert.equal(blocked.continue, false)
+        assert.match(String(blocked.user_message), /finding:x/)
+      }
+      assert.equal((await goes(`@${join(project, 'docs/gone.pdf')} summarize`)).continue, false)
+      assert.equal((await goes(undefined)).continue, false)
+      api.scripts.default = { outcome: 'allow', recommended: 'original' }
+      assert.equal((await goes(`@${file('docs/clean.pdf', 'clean')} summarize`)).continue, true)
+    })
+
+    test('a relative name is refused, whatever it is called: grok resolves it from a folder the hook is not told', async () => {
+      file('docs/brief.pdf')
+      const out = await goes('@docs/brief.pdf summarize')
+      assert.equal(out.continue, false)
+      assert.match(String(out.user_message), /cannot check "@docs\/brief\.pdf"/)
+      // A plain name may be a link to a PDF.
+      assert.equal((await goes('@slides explain')).continue, false)
+      assert.equal(api.count('POST /scans'), 0)
+    })
+
+    test('only a desktop release takes the desktop path: no version or a malformed one is checked as grok', async () => {
+      const event = (cursor_version?: string): CursorEvent => ({ workspace_roots: [project], cursor_version, hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] })
+      for (const version of [undefined, '3.36.19 (unknown format)', '2.0']) assert.equal((await handle('beforeSubmitPrompt', event(version))).output.continue, false, String(version))
+      assert.equal((await handle('beforeSubmitPrompt', event('3.36.19-nightly'))).output.continue, true)
+    })
+
+    test('a read grok makes of a sanitized-only file is refused without promising the copy', async () => {
+      api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+      const out = await handle('beforeReadFile', { ...readFile(file('docs/order.pdf')), cursor_version: '1.0.0' })
+      assert.equal(out.output.permission, 'deny')
+      assert.match(String(out.output.user_message), /cannot give the agent the copy/)
+    })
+
+    test('a name grok does not attach is left alone', async () => {
+      assert.equal((await goes('@//server/share/notes.pdf and @\\\\server\\share\\notes.pdf')).continue, true)
+      assert.equal(api.count('POST /scans'), 0)
+    })
+
+    test('a file that may be read only as its sanitized copy stops the prompt, without promising the copy', async () => {
+      api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+      const out = await goes(`@${file('docs/order.pdf')} summarize`)
+      assert.equal(out.continue, false)
+      assert.match(String(out.user_message), /cannot give Grok the copy/)
+    })
+  })
+
+  test('in the desktop app an @ file is left to the read that follows, so the prompt goes through', async () => {
+    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+    file('docs/brief.pdf')
+    const event = { ...base(), hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] }
+    assert.equal((await handle('beforeSubmitPrompt', event)).output.continue, true)
+    assert.equal(api.count('POST /scans'), 0)
+  })
+
   test('attachments it cannot read, classify or find stop the prompt', async () => {
     assert.equal((await handle(undefined, prompt('x'))).output.continue, false)
+    assert.equal((await handle(undefined, prompt(null))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ type: 'file' }]))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ file_path: file('a.pdf') }]))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ type: 'image', file_path: file('b.png') }]))).output.continue, false)
@@ -236,6 +300,8 @@ describe('Cursor input', () => {
     const result = spawnSync(process.execPath, ['plugin/dist/agntz-scan.mjs', 'hook', 'cursor', 'preToolUse'], { input: 'not json', encoding: 'utf8', env: process.env })
     assert.equal(result.status, 2)
     assert.equal(JSON.parse(result.stdout).permission, 'deny')
+    // grok gives the model a denying hook's stderr line.
+    assert.match(result.stderr, /could not read this hook event/)
   })
 })
 

@@ -2076,15 +2076,19 @@ async function sessionNotice(host, deadline) {
     return `agntz-scan: not signed in, and the sign-in could not start (${describe(error)}). Run: ${host.login ?? "npx agntz-scan login"}`;
   }
 }
-function mentionedPaths(prompt, cwd, syntax) {
-  const paths = [];
+function mentionNames(prompt, syntax) {
+  const names = [];
   for (const match of prompt.matchAll(/(?:^|[\s(\[{"'<`])@(!?)(?:"([^"]+)"|([^\s)\]}"'>`]+))/g)) {
     const bang = syntax === "grok" ? "" : match[1] ?? "";
     const name = (bang + (match[2] ?? match[3] ?? "")).replace(/[.,;:!?]+$/, "");
     const raw = name.replace(syntax === "grok" ? /:\d+(-\d+)?$/ : /#L?\d+(-\d+)?$/, "");
-    if (raw && raw !== "!") paths.push(resolve3(cwd, home(raw)));
+    if (syntax === "grok" && /^(\/\/|\\\\)/.test(raw)) continue;
+    if (raw && raw !== "!") names.push(raw);
   }
-  return paths;
+  return names;
+}
+function mentionedPaths(prompt, cwd, syntax) {
+  return mentionNames(prompt, syntax).map((raw) => resolve3(cwd, home(raw)));
 }
 function uncheckable(path) {
   if (!IN_SCOPE_EXTENSION.test(path)) return false;
@@ -2100,6 +2104,7 @@ function mentionProblem(host, name, result) {
     case "pass":
       return null;
     case "sanitized":
+      if (host.noCopy) return `${name}: only its sanitized copy is safe, and these hooks cannot give ${host.agent} the copy, so it may not be used here.`;
       return `${name}: only its sanitized copy is safe. Mention it without "@" and ask ${host.agent} to read it; the read gets the copy.`;
     case "ask":
       if (host.noAsk) return `${result.reason} ${host.agent} cannot ask you to confirm a read, so it may not be read here; if you trust it, open it yourself.`;
@@ -2109,8 +2114,11 @@ function mentionProblem(host, name, result) {
       return result.reason;
   }
 }
-async function mentionProblems(host, prompt, cwd, roots, deadline, strict = false) {
-  const results = await bounded([...new Set(mentionedPaths(prompt, cwd, host.mentions))], 2, async (path) => {
+function mentionProblems(host, prompt, cwd, roots, deadline, strict = false) {
+  return pathProblems(host, mentionedPaths(prompt, cwd, host.mentions), roots, deadline, strict);
+}
+async function pathProblems(host, paths, roots, deadline, strict = false) {
+  const results = await bounded([...new Set(paths)], 2, async (path) => {
     const result = await gateInTime(path, roots, host, deadline);
     if (result) return mentionProblem(host, path, result);
     return strict && uncheckable(path) ? `agntz could not check ${path}: it could not be found or opened.` : null;
@@ -2458,6 +2466,11 @@ async function handle2(name, event) {
 // src/hooks/cursor.ts
 import { isAbsolute as isAbsolute4, resolve as resolve4 } from "node:path";
 var HOST2 = { client: "Cursor", agent: "Cursor", readTool: "Read", noAsk: true };
+var GROK2 = { client: "Grok Build", agent: "Grok", readTool: "read_file", noAsk: true, mentions: "grok", noCopy: true };
+var DESKTOP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+function fromDesktop(event) {
+  return typeof event.cursor_version === "string" && event.cursor_version !== "1.0.0" && DESKTOP_VERSION.test(event.cursor_version);
+}
 var HOOK_TIMEOUT_MS3 = 18e4;
 var MARGIN_MS2 = 6e4;
 var ALLOW = { output: { permission: "allow" }, exit: 0 };
@@ -2527,6 +2540,7 @@ async function onReadFile(event, roots, deadline) {
   if (result.kind === "pass") return ALLOW;
   switch (result.kind) {
     case "sanitized":
+      if (!fromDesktop(event)) return deny3(`agntz releases only a sanitized copy of ${path}, and these hooks cannot give the agent the copy, so it may not be read here.`);
       return deny3(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`);
     case "ask":
       return deny3(`${result.reason} ${NO_ASK}`);
@@ -2538,10 +2552,19 @@ async function onReadFile(event, roots, deadline) {
 async function onPrompt2(event, roots, deadline) {
   const stop2 = (why) => ({ output: { continue: false, user_message: why }, exit: 0 });
   try {
-    const attachments = event.attachments;
-    if (attachments === void 0) return { output: { continue: true }, exit: 0 };
-    if (!Array.isArray(attachments)) return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
     const problems = [];
+    if (!fromDesktop(event)) {
+      if (typeof event.prompt !== "string") return stop2("agntz could not read this prompt to check the files it mentions.");
+      const paths = [];
+      for (const name of mentionNames(event.prompt, "grok")) {
+        const path = home(name);
+        if (isAbsolute4(path)) paths.push(path);
+        else problems.push(`agntz cannot check "@${name}": grok may attach a file of that name from the folder it was started in, which agntz is not told. Type the file's full path after the "@", or leave the "@" out if it is not a file.`);
+      }
+      problems.push(...await pathProblems(GROK2, paths, roots, deadline, true));
+    }
+    const attachments = event.attachments === void 0 ? [] : event.attachments;
+    if (!Array.isArray(attachments)) return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== "object") return stop2("agntz could not read the files attached to this prompt, so it cannot check them.");
       const { type, file_path: path } = attachment;
@@ -3364,6 +3387,8 @@ async function hook(agent, name) {
   if (agent === "cursor") {
     const answer2 = await handleInput2(name, input);
     process.stdout.write(JSON.stringify(answer2.output));
+    if (answer2.exit === 2) process.stderr.write(`${String(answer2.output.agent_message)}
+`);
     return answer2.exit;
   }
   const output = agent === "claude" ? await handle(JSON.parse(input)) : await handleInput(name, input);
