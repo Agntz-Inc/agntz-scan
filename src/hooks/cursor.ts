@@ -14,7 +14,6 @@ import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
 import { releasedCopy } from '../scan.ts'
-import { IN_SCOPE_EXTENSION } from '../scope.ts'
 import { home } from '../shell.ts'
 import { gateInTime, type Host, mentionNames, mentionProblem, pathProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
@@ -27,11 +26,17 @@ const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk:
  * desktop app sends its release. It sends an empty `attachments` and puts an `@` file into the
  * prompt with no read call, so the prompt's own `@` mentions are checked, in grok's syntax. It
  * resolves a relative name from the folder it was started in, which these entries are not told
- * (observed), so such a name of a file we scan is refused. Its read hook runs after the read, so a
- * sanitized copy cannot be served through these entries.
+ * (observed), so a relative name is refused: whatever it is called, it may be a link to a file we
+ * scan. Its read hook runs after the read, so a sanitized copy cannot be served through these
+ * entries. An event that does not say its version is treated the same way.
  */
 const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok', noCopy: true }
-const INLINES_MENTIONS: Record<string, true> = { '1.0.0': true, headless: true }
+const DESKTOP_VERSION = /^\d+\.\d+\.\d+/
+
+/** Whether the desktop app sent the event; otherwise `grok` or a headless runner did. */
+function fromDesktop(event: CursorEvent): boolean {
+  return typeof event.cursor_version === 'string' && event.cursor_version !== '1.0.0' && DESKTOP_VERSION.test(event.cursor_version)
+}
 
 /**
  * `timeout` of our hooks file. The scan deadline stays at least 60 s inside it, as for Copilot: a
@@ -148,6 +153,7 @@ async function onReadFile(event: CursorEvent, roots: string[], deadline: number)
   if (result.kind === 'pass') return ALLOW
   switch (result.kind) {
     case 'sanitized':
+      if (!fromDesktop(event)) return deny(`agntz releases only a sanitized copy of ${path}, and these hooks cannot give the agent the copy, so it may not be read here.`)
       return deny(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`)
     case 'ask':
       return deny(`${result.reason} ${NO_ASK}`)
@@ -167,13 +173,13 @@ async function onPrompt(event: CursorEvent, roots: string[], deadline: number): 
   const stop = (why: string): Answer => ({ output: { continue: false, user_message: why }, exit: 0 })
   try {
     const problems: string[] = []
-    if (typeof event.cursor_version === 'string' && INLINES_MENTIONS[event.cursor_version]) {
+    if (!fromDesktop(event)) {
       if (typeof event.prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
       const paths: string[] = []
       for (const name of mentionNames(event.prompt, 'grok')) {
         const path = home(name)
         if (isAbsolute(path)) paths.push(path)
-        else if (IN_SCOPE_EXTENSION.test(path)) problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Pick the file from the @ list, which gives its full path, or type the full path.`)
+        else problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Type its full path after the "@".`)
       }
       problems.push(...(await pathProblems(GROK, paths, roots, deadline, true)))
     }

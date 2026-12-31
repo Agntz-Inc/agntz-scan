@@ -227,13 +227,26 @@ describe('Cursor beforeSubmitPrompt', () => {
       assert.equal((await goes(`@${file('docs/clean.pdf', 'clean')} summarize`)).continue, true)
     })
 
-    test('a relative name of a file we scan is refused: grok resolves it from a folder the hook is not told', async () => {
+    test('a relative name is refused, whatever it is called: grok resolves it from a folder the hook is not told', async () => {
       file('docs/brief.pdf')
       const out = await goes('@docs/brief.pdf summarize')
       assert.equal(out.continue, false)
       assert.match(String(out.user_message), /cannot tell which folder docs\/brief\.pdf is in/)
-      assert.equal((await goes('@src/app.ts explain')).continue, true)
+      // A plain name may be a link to a PDF.
+      assert.equal((await goes('@slides explain')).continue, false)
       assert.equal(api.count('POST /scans'), 0)
+    })
+
+    test('an event that does not say its version is checked as grok', async () => {
+      const event = { workspace_roots: [project], hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] }
+      assert.equal((await handle('beforeSubmitPrompt', event)).output.continue, false)
+    })
+
+    test('a read grok makes of a sanitized-only file is refused without promising the copy', async () => {
+      api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+      const out = await handle('beforeReadFile', { ...readFile(file('docs/order.pdf')), cursor_version: '1.0.0' })
+      assert.equal(out.output.permission, 'deny')
+      assert.match(String(out.output.user_message), /cannot give the agent the copy/)
     })
 
     test('a name grok does not attach is left alone', async () => {

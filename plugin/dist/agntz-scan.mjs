@@ -2467,7 +2467,10 @@ async function handle2(name, event) {
 import { isAbsolute as isAbsolute4, resolve as resolve4 } from "node:path";
 var HOST2 = { client: "Cursor", agent: "Cursor", readTool: "Read", noAsk: true };
 var GROK2 = { client: "Grok Build", agent: "Grok", readTool: "read_file", noAsk: true, mentions: "grok", noCopy: true };
-var INLINES_MENTIONS = { "1.0.0": true, headless: true };
+var DESKTOP_VERSION = /^\d+\.\d+\.\d+/;
+function fromDesktop(event) {
+  return typeof event.cursor_version === "string" && event.cursor_version !== "1.0.0" && DESKTOP_VERSION.test(event.cursor_version);
+}
 var HOOK_TIMEOUT_MS3 = 18e4;
 var MARGIN_MS2 = 6e4;
 var ALLOW = { output: { permission: "allow" }, exit: 0 };
@@ -2537,6 +2540,7 @@ async function onReadFile(event, roots, deadline) {
   if (result.kind === "pass") return ALLOW;
   switch (result.kind) {
     case "sanitized":
+      if (!fromDesktop(event)) return deny3(`agntz releases only a sanitized copy of ${path}, and these hooks cannot give the agent the copy, so it may not be read here.`);
       return deny3(`agntz releases only a sanitized copy of ${path}. Read it with the Read tool, which reads the copy.`);
     case "ask":
       return deny3(`${result.reason} ${NO_ASK}`);
@@ -2549,13 +2553,13 @@ async function onPrompt2(event, roots, deadline) {
   const stop2 = (why) => ({ output: { continue: false, user_message: why }, exit: 0 });
   try {
     const problems = [];
-    if (typeof event.cursor_version === "string" && INLINES_MENTIONS[event.cursor_version]) {
+    if (!fromDesktop(event)) {
       if (typeof event.prompt !== "string") return stop2("agntz could not read this prompt to check the files it mentions.");
       const paths = [];
       for (const name of mentionNames(event.prompt, "grok")) {
         const path = home(name);
         if (isAbsolute4(path)) paths.push(path);
-        else if (IN_SCOPE_EXTENSION.test(path)) problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Pick the file from the @ list, which gives its full path, or type the full path.`);
+        else problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Type its full path after the "@".`);
       }
       problems.push(...await pathProblems(GROK2, paths, roots, deadline, true));
     }
