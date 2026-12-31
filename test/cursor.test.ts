@@ -231,15 +231,16 @@ describe('Cursor beforeSubmitPrompt', () => {
       file('docs/brief.pdf')
       const out = await goes('@docs/brief.pdf summarize')
       assert.equal(out.continue, false)
-      assert.match(String(out.user_message), /cannot tell which folder docs\/brief\.pdf is in/)
+      assert.match(String(out.user_message), /cannot check "@docs\/brief\.pdf"/)
       // A plain name may be a link to a PDF.
       assert.equal((await goes('@slides explain')).continue, false)
       assert.equal(api.count('POST /scans'), 0)
     })
 
-    test('an event that does not say its version is checked as grok', async () => {
-      const event = { workspace_roots: [project], hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] }
-      assert.equal((await handle('beforeSubmitPrompt', event)).output.continue, false)
+    test('only a desktop release takes the desktop path: no version or a malformed one is checked as grok', async () => {
+      const event = (cursor_version?: string): CursorEvent => ({ workspace_roots: [project], cursor_version, hook_event_name: 'beforeSubmitPrompt', prompt: '@docs/brief.pdf summarize', attachments: [] })
+      for (const version of [undefined, '3.36.19 (unknown format)', '2.0']) assert.equal((await handle('beforeSubmitPrompt', event(version))).output.continue, false, String(version))
+      assert.equal((await handle('beforeSubmitPrompt', event('3.36.19-nightly'))).output.continue, true)
     })
 
     test('a read grok makes of a sanitized-only file is refused without promising the copy', async () => {

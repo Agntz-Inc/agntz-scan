@@ -31,7 +31,7 @@ const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk:
  * entries. An event that does not say its version is treated the same way.
  */
 const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok', noCopy: true }
-const DESKTOP_VERSION = /^\d+\.\d+\.\d+/
+const DESKTOP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 
 /** Whether the desktop app sent the event; otherwise `grok` or a headless runner did. */
 function fromDesktop(event: CursorEvent): boolean {
@@ -179,7 +179,7 @@ async function onPrompt(event: CursorEvent, roots: string[], deadline: number): 
       for (const name of mentionNames(event.prompt, 'grok')) {
         const path = home(name)
         if (isAbsolute(path)) paths.push(path)
-        else problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Type its full path after the "@".`)
+        else problems.push(`agntz cannot check "@${name}": grok may attach a file of that name from the folder it was started in, which agntz is not told. Type the file's full path after the "@", or leave the "@" out if it is not a file.`)
       }
       problems.push(...(await pathProblems(GROK, paths, roots, deadline, true)))
     }

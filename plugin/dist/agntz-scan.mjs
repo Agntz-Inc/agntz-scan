@@ -2467,7 +2467,7 @@ async function handle2(name, event) {
 import { isAbsolute as isAbsolute4, resolve as resolve4 } from "node:path";
 var HOST2 = { client: "Cursor", agent: "Cursor", readTool: "Read", noAsk: true };
 var GROK2 = { client: "Grok Build", agent: "Grok", readTool: "read_file", noAsk: true, mentions: "grok", noCopy: true };
-var DESKTOP_VERSION = /^\d+\.\d+\.\d+/;
+var DESKTOP_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 function fromDesktop(event) {
   return typeof event.cursor_version === "string" && event.cursor_version !== "1.0.0" && DESKTOP_VERSION.test(event.cursor_version);
 }
@@ -2559,7 +2559,7 @@ async function onPrompt2(event, roots, deadline) {
       for (const name of mentionNames(event.prompt, "grok")) {
         const path = home(name);
         if (isAbsolute4(path)) paths.push(path);
-        else problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Type its full path after the "@".`);
+        else problems.push(`agntz cannot check "@${name}": grok may attach a file of that name from the folder it was started in, which agntz is not told. Type the file's full path after the "@", or leave the "@" out if it is not a file.`);
       }
       problems.push(...await pathProblems(GROK2, paths, roots, deadline, true));
     }
