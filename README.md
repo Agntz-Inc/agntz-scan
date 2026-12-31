@@ -29,8 +29,8 @@ Start Claude Code. The first session shows a code and opens the agntz app: check
 click **Approve**. That is all. To sign in again later, run `/agntz-scan:login`; to check the setup,
 `/agntz-scan:doctor`.
 
-From npm instead (installs into Claude Code, Copilot CLI, Cursor and Grok Build's `grok`, whichever
-is on this machine, then signs in):
+From npm instead (installs into Claude Code, Copilot CLI, Cursor, Grok Build's `grok` and Codex,
+whichever is on this machine, then signs in):
 
 ```bash
 npx agntz-scan init
@@ -119,6 +119,48 @@ call through when the hook cannot start (no `node` on `PATH`), is killed or time
 that hook answers within its own deadline (at most 120 s, against the plugin's 180 s), starts no
 new check after it, and exits 2 on any error of its own, so a slow or unreachable API is refused.
 
+### Codex
+
+Codex CLI 0.180.0 or later, and Node.js 20 or later on `PATH`.
+
+```bash
+npx agntz-scan init
+```
+
+`init` copies the program to `~/.config/agntz-scan/agntz-scan.mjs` and adds its hooks to
+`~/.codex/hooks.json` (`$CODEX_HOME/hooks.json`), next to your own hooks there. **Then open Codex
+and trust them in `/hooks`**: Codex skips a hook it has not reviewed, so nothing is scanned until
+you do. Running `init` again updates the program and leaves our hooks where they are, with the
+same definitions: Codex ties trust to a hook's definition and its place in the file. `npx
+agntz-scan doctor` asks Codex whether it loads and trusts them. What differs from Claude Code:
+
+- Codex has no file-reading tool: it reads files with shell commands. The files a command names
+  when Codex starts it are scanned as in Claude Code, read from the folder the command runs in.
+  Images it opens with `view_image` are scanned too, and redirected to their sanitized copy.
+- Codex can type into a program it started (`write_stdin`) without running a hook, so what an
+  interactive program (a `python3` or `node` prompt, a shell) is told to read afterwards is not
+  scanned. Only the command that starts it is.
+- A call Codex runs on a remote machine is refused: its files are not on this one.
+- A file agntz releases only as a sanitized copy is refused when a shell command reads it, with
+  the copy's path to read instead. The copy then passes while the API confirms the release and
+  hands out the same bytes (24 hours after the scan by default); after that it is scanned like
+  any file.
+- Codex cannot ask you to confirm a read: it runs a call it is told to ask about. So a file
+  flagged for review is refused.
+- The gating hook is declared with `onFailure: "block"`: without it, Codex runs the call when the
+  hook crashes or times out. An event the hook cannot read fails it, so the call is blocked too.
+- An `@` file in a prompt is not given to the model as content: Codex reads it with a shell
+  command, which is scanned. Not scanned: images attached when Codex starts (`--image`) or pasted,
+  instruction files Codex loads itself (`AGENTS.md`), files edited with `apply_patch`, and MCP
+  tools that read files.
+- The Codex app and IDE extension run their own Codex: it must be 0.180.0 or later for
+  `onFailure` to hold; `doctor` checks only the `codex` on `PATH`.
+
+The plugin is not used for Codex: Codex asks for a new review of a plugin's hooks after every
+update and skips them until then. If the Codex app imports your Claude Code configuration
+(external agent import, plugins and hooks), turn that off for agntz-scan: the plugin's hooks are
+written in Claude Code's form, which Codex cannot run, so every shell command would be blocked.
+
 ## What is scanned, and what is never sent
 
 | File | Scanned |
@@ -150,7 +192,11 @@ command line is refused, with a pointer to the Read tool:
 A file is uploaded once: the decision is cached on this machine by the file's SHA-256, type and name,
 and a repeat on the same token replays the earlier scan. Each read of a cached file still makes one
 small request, so a revoked token or an unreachable API stops it too, and the decision applied is
-the one the API holds. When the scanning engine is updated, files are scanned again by the new one;
+the one the API holds. A file released as a sanitized copy also downloads that copy, to check that
+the copy on disk is the one released, for as long as the API hands it out (24 hours after the scan
+by default). Once the release has expired, at least 24 hours after the scan, the copy on disk is
+used while it matches the hash recorded with it, so anything able to write the cache could replace
+both. When the scanning engine is updated, files are scanned again by the new one;
 while the service runs an older engine again (a rollback), a file is scanned once by it and that
 result is kept until the newer engine is back.
 
@@ -233,6 +279,35 @@ by its absolute path in a location only an administrator can write (`init` write
 found on the developer's `PATH`), and the program path names `plugin/dist/agntz-scan.mjs` in a
 release deployed to such a location (the copy `init` makes lives in the user's own configuration
 folder).
+
+For Codex, declare the hooks in `requirements.toml`, where they are trusted by policy and
+`[features].hooks = true` keeps a developer from turning hooks off (see Codex's hooks guide,
+"Managed hooks in local Codex"). Name `node` and the program by absolute paths in a folder only
+an administrator can write, and this environment's scan API:
+
+```toml
+[features]
+hooks = true
+
+[hooks]
+managed_dir = "/opt/agntz-scan"
+
+[[hooks.PreToolUse]]
+matcher = "^(Bash|view_image)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "AGNTZ_API_URL=https://app.agntz.io/api/public/v1 /opt/node/bin/node /opt/agntz-scan/plugin/dist/agntz-scan.mjs hook codex PreToolUse"
+timeout = 180
+onFailure = "block"
+
+[[hooks.SessionStart]]
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "AGNTZ_API_URL=https://app.agntz.io/api/public/v1 /opt/node/bin/node /opt/agntz-scan/plugin/dist/agntz-scan.mjs hook codex SessionStart"
+timeout = 20
+```
 
 ## For your own agent
 
@@ -373,7 +448,9 @@ scanned and nothing is cached.
   run only a repository's `.cursor/hooks.json` and hooks set in Cursor's dashboard, and none in
   their first, read-only turns. Tab completions are not gated. Cursor and `grok` were tested at
   Cursor 3.36.19 and `grok` 2.0.31.
-- Codex and other coding agents are not supported yet.
+- Codex skips hooks nobody has trusted in `/hooks`, so after `init` nothing is scanned there until
+  you trust them; hooks deployed in `requirements.toml` need no review. Codex was tested at 0.180.0.
+- Agents other than Claude Code, Copilot, Cursor, `grok` and Codex are not supported yet.
 
 ## Development
 

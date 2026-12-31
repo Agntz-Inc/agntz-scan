@@ -3,7 +3,7 @@
 
 // src/cli.ts
 import { spawnSync as spawnSync4 } from "node:child_process";
-import { writeFileSync as writeFileSync5 } from "node:fs";
+import { existsSync as existsSync3, writeFileSync as writeFileSync5 } from "node:fs";
 import { resolve as resolve6 } from "node:path";
 import { setTimeout as sleep4 } from "node:timers/promises";
 
@@ -767,13 +767,25 @@ async function releasedCopy(path, deadline) {
     }
   }
   if (!entry) return null;
+  let scan2;
   try {
-    const scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
-    return scan2.status === "succeeded" && wantsCopy(scan2) && releasesRecommended(scan2) ? "released" : "withdrawn";
+    scan2 = await json("GET", `/scans/${encodeURIComponent(entry.scan_id)}`, { token: credential.token, deadline });
+    if (!(scan2.status === "succeeded" && wantsCopy(scan2) && releasesRecommended(scan2))) return "withdrawn";
   } catch (error) {
     if (error instanceof ApiError && (error.status === 404 || error.status === 410)) return "withdrawn";
     throw error;
   }
+  try {
+    return sha256Of(await downloadReleased(credential.token, entry.scan_id, deadline)) === actual ? "released" : null;
+  } catch (error) {
+    if (error instanceof ApiError && (error.status === 404 || error.code === "file_expired")) return null;
+    throw error;
+  }
+}
+var RELEASE_WINDOW_MS = 24 * 60 * 60 * 1e3;
+function pastWindow(scan2) {
+  const finished = scan2.finished_at ? Date.parse(scan2.finished_at) : Number.NaN;
+  return Number.isFinite(finished) && Date.now() - finished >= RELEASE_WINDOW_MS;
 }
 function verdict(scan2, sanitizedPath, cached, released) {
   return { scanId: scan2.id, decision: scan2.decision, release: scan2.release ?? null, sanitizedPath, cached, ...released && { released } };
@@ -818,21 +830,30 @@ async function scanFile(credential, path, contentType, deadline, name = basename
         prune(dir);
         return verdict(scan2, null, true, released);
       }
-      if (!gone && hit.sanitized_path && hit.sanitized_sha256 && fileSha256(hit.sanitized_path) === hit.sanitized_sha256) {
-        prune(dir);
-        return verdict(scan2, hit.sanitized_path, true, released);
-      }
       if (!gone && wantsCopy(scan2)) {
-        try {
-          const restored = await fetchSanitized(token, dir, scan2, deadline, released);
+        let bytes = released;
+        let expired = false;
+        if (!bytes) {
+          try {
+            bytes = await downloadReleased(token, scan2.id, deadline);
+          } catch (error) {
+            if (tokenRejected(error)) throw error;
+            if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
+            expired = pastWindow(scan2);
+          }
+        }
+        const local = hit.sanitized_path ? fileSha256(hit.sanitized_path) : null;
+        if (local && (bytes ? local === sha256Of(bytes) : expired && local === hit.sanitized_sha256)) {
+          prune(dir);
+          return verdict(scan2, hit.sanitized_path, true, released);
+        }
+        if (bytes) {
+          const restored = await fetchSanitized(token, dir, scan2, deadline, bytes);
           writeAtomic(entryPath, JSON.stringify({ ...hit, sanitized_path: restored.path, sanitized_sha256: restored.sha256 }));
           prune(dir);
           return verdict(scan2, restored.path, true, released);
-        } catch (error) {
-          if (tokenRejected(error)) throw error;
-          if (!(error instanceof ApiError && error.code === "file_expired")) throw new ScanRequestFailed(scan2.id, error);
-          gone = true;
         }
+        gone = true;
       }
     }
   }
@@ -986,6 +1007,13 @@ async function gate(path, contentType, client, deadline, name = basename3(path),
   }
 }
 async function gateFile(path, projectDir, client, deadline) {
+  try {
+    const copy = await releasedCopy(path, deadline);
+    if (copy === "released") return { kind: "pass" };
+    if (copy === "withdrawn") return { kind: "deny", reason: `agntz no longer releases ${basename3(path)}, so it may not be read.` };
+  } catch (error) {
+    return { kind: "deny", reason: `agntz could not confirm that ${basename3(path)} is still released (${describe(error)}), so it may not be read.` };
+  }
   const found = scope(path, projectDir);
   if (!found) return null;
   if ("problem" in found) return { kind: "deny", reason: `agntz did not scan ${basename3(path)}: ${found.problem}, so it may not be read.` };
@@ -1924,6 +1952,16 @@ function redirects(words, from, operand, skipTo = from) {
 // src/hooks/verdicts.ts
 import { realpathSync as realpathSync2, statSync as statSync5 } from "node:fs";
 import { basename as basename5, dirname as dirname4, extname as extname2, isAbsolute as isAbsolute3, join as join7, relative as relative3, resolve as resolve3, sep as sep4 } from "node:path";
+function copiesAdvice(host, copies, shell) {
+  const names = copies.map((c) => c.path).join(", ");
+  const it = copies.length > 1 ? "them" : "it";
+  if (!host.readTool) {
+    const where = copies.length > 1 ? copies.map((c) => `${c.path}: ${c.copy}`).join("; ") : copies[0].copy;
+    return `agntz releases only a sanitized copy of ${names}. Read the copy instead: ${where}`;
+  }
+  if (shell) return `agntz releases only a sanitized copy of ${names}. Use the ${host.readTool} tool on ${it} instead of a shell command: the read is redirected to the copy.`;
+  return `agntz releases only a sanitized copy of ${names}. Read ${it} with the ${host.readTool} tool instead.`;
+}
 function canonical(path) {
   try {
     return realpathSync2(path);
@@ -1994,12 +2032,10 @@ async function searchVerdict(host, path, cwd, roots, deadline) {
   const target = resolve3(cwd, path);
   const result = await gateFile(target, rootOf(target, roots), host.client, deadline);
   if (!result || result.kind === "pass") return null;
-  if (result.kind === "sanitized") {
-    return { decision: "deny", reason: `agntz releases only a sanitized copy of ${path}. Read it with the ${host.readTool} tool instead.` };
-  }
+  if (result.kind === "sanitized") return { decision: "deny", reason: copiesAdvice(host, [{ path, copy: result.path }], false) };
   return { decision: result.kind === "ask" ? "ask" : "deny", reason: result.reason };
 }
-async function gateAll(paths, roots, host, deadline, copiesOnly) {
+async function gateAll(paths, roots, host, deadline, shell) {
   const gates = await bounded(paths, 2, async (path) => ({ path, result: await gateInTime(path, roots, host, deadline) }));
   const denies = [];
   const copies = [];
@@ -2007,37 +2043,25 @@ async function gateAll(paths, roots, host, deadline, copiesOnly) {
   for (const { path, result } of gates) {
     if (!result || result.kind === "pass") continue;
     if (result.kind === "deny" || result.kind === "sign-in") denies.push(result.reason);
-    else if (result.kind === "sanitized") copies.push(path);
+    else if (result.kind === "sanitized") copies.push({ path, copy: result.path });
     else asks.push(result.reason);
   }
-  if (copies.length) denies.push(copiesOnly(copies));
+  if (copies.length) denies.push(copiesAdvice(host, copies, shell));
   if (denies.length) return { decision: "deny", reason: [...denies, ...asks].join(" ") };
   return asks.length ? { decision: "ask", reason: asks.join(" ") } : null;
 }
 function searchManyVerdict(host, paths, cwd, roots, deadline) {
-  return gateAll(
-    paths.map((path) => resolve3(cwd, path)),
-    roots,
-    host,
-    deadline,
-    (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Read ${copies.length > 1 ? "them" : "it"} with the ${host.readTool} tool instead.`
-  );
+  return gateAll(paths.map((path) => resolve3(cwd, path)), roots, host, deadline, false);
 }
 async function shellVerdict(host, command, cwd, roots, deadline, cwdKnown = true) {
   const { paths, unresolved } = readPaths(command, cwd, cwdKnown);
   if (unresolved.length) {
     return {
       decision: "deny",
-      reason: `agntz cannot tell which files this command reads (${unresolved.join(", ")}), so it cannot scan them first. Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.`
+      reason: `agntz cannot tell which files this command reads (${unresolved.join(", ")}), so it cannot scan them first. ${host.readTool ? `Read PDFs, images, archives and outside text with the ${host.readTool} tool, or name each file in the command.` : "Name each file in the command."}`
     };
   }
-  return gateAll(
-    paths,
-    roots,
-    host,
-    deadline,
-    (copies) => `agntz releases only a sanitized copy of ${copies.join(", ")}. Use the ${host.readTool} tool on ${copies.length > 1 ? "them" : "it"} instead of a shell command: the read is redirected to the copy.`
-  );
+  return gateAll(paths, roots, host, deadline, true);
 }
 function unparsedVerdict(host, code, cwd, roots, deadline) {
   const words = /* @__PURE__ */ new Set();
@@ -2059,7 +2083,7 @@ function unparsedVerdict(host, code, cwd, roots, deadline) {
   if (!refused.size) return null;
   return {
     decision: "deny",
-    reason: `agntz cannot check files named in this code (${[...refused].join(", ")}): it scans what a shell command reads only for POSIX shells. Read ${refused.size > 1 ? "them" : "it"} with the ${host.readTool} tool, which scans first.`
+    reason: `agntz cannot check files named in this code (${[...refused].join(", ")}): it scans what a shell command reads only for POSIX shells. ${host.readTool ? `Read ${refused.size > 1 ? "them" : "it"} with the ${host.readTool} tool, which scans first.` : `Name ${refused.size > 1 ? "them" : "it"} in a POSIX shell command, which scans first.`}`
   };
 }
 async function sessionNotice(host, deadline) {
@@ -2130,12 +2154,14 @@ async function pathProblems(host, paths, roots, deadline, strict = false) {
 var CLAUDE = { client: "Claude Code", agent: "Claude", readTool: "Read", login: "/agntz-scan:login" };
 var CURSOR = { client: "Cursor", agent: "Cursor", readTool: "Read", login: "/agntz-scan:login", noAsk: true };
 var GROK = { client: "Grok Build", agent: "Grok", readTool: "read_file", login: "/agntz-scan:login", mentions: "grok" };
+var CODEX = { client: "Codex", agent: "Codex", noAsk: true };
 function hostOf(event) {
   if (typeof event.cursor_version === "string") return CURSOR;
   if (typeof event.hookEventName === "string") return GROK;
   return CLAUDE;
 }
 function projectRoots(event, host) {
+  if (host === CODEX) return [process.cwd()];
   const roots = host === CURSOR ? (event.workspace_roots ?? []).filter((root2) => typeof root2 === "string" && root2 !== "") : [];
   return roots.length ? roots : [process.env.CLAUDE_PROJECT_DIR || event.cwd || process.cwd()];
 }
@@ -2143,6 +2169,8 @@ var KINDS = {
   Read: "read",
   read_file: "read",
   hashline_read: "read",
+  // Codex's image viewer, which opens `path`.
+  view_image: "read",
   Grep: "search",
   grep: "search",
   hashline_grep: "search",
@@ -2156,7 +2184,7 @@ var KEYS = {
   shell: ["command"]
 };
 function shellFolder(event, host, root2) {
-  return { cwd: event.cwd || root2, known: host === CLAUDE };
+  return { cwd: event.cwd || root2, known: host === CLAUDE || host === CODEX };
 }
 function deny(reason) {
   return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
@@ -2174,8 +2202,7 @@ function preToolUse(host, verdict2, input, keys) {
   }
   return { hookSpecificOutput: output };
 }
-async function onTool(event, deadline) {
-  const host = hostOf(event);
+async function onTool(event, host, deadline) {
   const tool = event.tool_name ?? "";
   const kind = KINDS[tool];
   if (!kind) return deny(`agntz does not know the ${tool || "unnamed"} tool, so it cannot scan what it reads.`);
@@ -2303,8 +2330,7 @@ async function attachmentGate(host, attachment, root2, deadline) {
   const type = sniffed ?? (media && ACCEPTED[media] ? media : "application/octet-stream");
   return gate(target, type, host.client, deadline, label, basename6(path));
 }
-async function onPrompt(event, deadline) {
-  const host = hostOf(event);
+async function onPrompt(event, host, deadline) {
   const roots = projectRoots(event, host);
   const cwd = event.cwd || roots[0];
   const pasted = await bounded(event.attachments ?? [], 2, async (attachment) => {
@@ -2322,16 +2348,32 @@ async function onSessionStart(host, deadline) {
   return host === CURSOR ? { additional_context: `Tell the user, before anything else: ${message}` } : { systemMessage: message };
 }
 var HOOK_TIMEOUT_MS = 18e4;
-async function handle(event) {
-  const host = hostOf(event);
+var CODEX_EVENTS = ["PreToolUse", "SessionStart"];
+function handleCodex(name, event) {
+  if (!CODEX_EVENTS.includes(name)) throw new Error(`agntz has no Codex hook for ${name}`);
+  if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("agntz could not read this hook event");
+  const e = event;
+  if (e.hook_event_name !== name) throw new Error(`agntz was registered for ${name}, but Codex sent ${String(e.hook_event_name)}`);
+  if (name === "PreToolUse") {
+    const input = e.tool_input;
+    if (typeof e.tool_name !== "string" || !input || typeof input !== "object" || Array.isArray(input) || typeof e.cwd !== "string" || !e.cwd) {
+      throw new Error("agntz could not read this tool call: its tool, input or folder is missing");
+    }
+    if (e.tool_target_is_remote === true) {
+      return Promise.resolve(deny("agntz cannot check files on a remote machine before Codex reads them, so this call is refused."));
+    }
+  }
+  return handle(e, CODEX);
+}
+async function handle(event, host = hostOf(event)) {
   const deadline = Date.now() + (host === CURSOR ? Math.min(scanDeadlineMs(), HOOK_TIMEOUT_MS - 6e4) : scanDeadlineMs());
   switch (event.hook_event_name) {
     case "PreToolUse":
     case "preToolUse":
-      return onTool(event, deadline);
+      return onTool(event, host, deadline);
     case "UserPromptSubmit":
     case "beforeSubmitPrompt":
-      return onPrompt(event, deadline);
+      return onPrompt(event, host, deadline);
     case "SessionStart":
     case "sessionStart":
       return onSessionStart(host, Date.now() + 15e3);
@@ -2531,10 +2573,6 @@ async function onReadFile(event, roots, deadline) {
   const path = text(event.file_path);
   if (!path) return deny3("agntz could not tell which file this read opens, so it cannot scan it first.");
   const target = isAbsolute4(path) ? path : resolve4(roots[0], path);
-  const copy = await releasedCopy(target, deadline).catch(() => "unconfirmed");
-  if (copy === "unconfirmed") return deny3(`agntz could not confirm that ${path} is still released (sign-in or API), so it cannot be read.`);
-  if (copy === "released") return ALLOW;
-  if (copy === "withdrawn") return deny3(`agntz no longer releases ${path}.`);
   const result = await gateFile(target, rootOf(target, roots), HOST2.client, deadline);
   if (!result) return uncheckable(target) ? deny3(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW;
   if (result.kind === "pass") return ALLOW;
@@ -3093,6 +3131,242 @@ function grokProblem() {
   }
   return canonical2(file) === canonical2(grokHooks(bundlePath())) ? null : `${grokHooksPath()} was changed`;
 }
+var codexHome = () => process.env.CODEX_HOME || join8(homedir3(), ".codex");
+var codexHooksPath = () => join8(codexHome(), "hooks.json");
+function codexHooks(script) {
+  const command = (event) => `node ${shellWord(script)} hook codex ${event}`;
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: "^(Bash|view_image)$", hooks: [{ type: "command", command: command("PreToolUse"), timeout: GATE_TIMEOUT, onFailure: "block" }] }],
+      SessionStart: [{ hooks: [{ type: "command", command: command("SessionStart"), timeout: 20 }] }]
+    }
+  };
+}
+var isObject = (value) => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+var isCount = (value) => typeof value === "number" && Number.isInteger(value) && value >= 0;
+var given = (value) => value !== void 0 && value !== null;
+var representable = (value) => value !== null && (Array.isArray(value) ? value.every(representable) : isObject(value) ? Object.values(value).every(representable) : true);
+function codexHandlerProblem(handler) {
+  if (!isObject(handler)) return "a handler is not an object";
+  const { type } = handler;
+  if (type === "prompt" || type === "agent") return null;
+  if (type !== "command" && type !== "mcp_tool") return `a handler has type ${JSON.stringify(type)}, which Codex does not know`;
+  if (type === "command" && typeof handler.command !== "string") return "a command handler has no string `command`";
+  if (type === "mcp_tool" && (typeof handler.server !== "string" || typeof handler.tool !== "string")) return "an mcp_tool handler has no string `server` and `tool`";
+  if (type === "mcp_tool" && handler.input !== void 0 && !(isObject(handler.input) && representable(handler.input))) {
+    return "an mcp_tool handler has an `input` that is not an object without nulls";
+  }
+  if (given(handler.timeout) && !isCount(handler.timeout)) return "a handler has a `timeout` that is not a whole number of seconds";
+  if (given(handler.onFailure) && handler.onFailure !== "block" && handler.onFailure !== "continue") return 'a handler has an `onFailure` other than "block" or "continue"';
+  for (const key of type === "command" ? ["commandWindows", "command_windows", "statusMessage"] : ["statusMessage"]) {
+    if (given(handler[key]) && typeof handler[key] !== "string") return `a handler has a \`${key}\` that is not text`;
+  }
+  for (const key of type === "command" ? ["async", "includeWorkspaceRoots"] : ["includeWorkspaceRoots"]) {
+    if (handler[key] !== void 0 && typeof handler[key] !== "boolean") return `a handler has an \`${key}\` that is not true or false`;
+  }
+  if (given(handler.additionalContextLimit) && !isCount(handler.additionalContextLimit)) return "a handler has an `additionalContextLimit` that is not a whole number";
+  return null;
+}
+function codexFile(value) {
+  if (!isObject(value)) return "it is not a JSON object";
+  const extra = Object.keys(value).filter((key) => key !== "description" && key !== "hooks");
+  if (extra.length) return `it has ${extra.map((key) => `\`${key}\``).join(", ")}, which Codex does not allow beside \`description\` and \`hooks\``;
+  if (given(value.description) && typeof value.description !== "string") return "`description` is not text";
+  const hooks = value.hooks === void 0 ? {} : value.hooks;
+  if (!isObject(hooks)) return "`hooks` is not an object";
+  for (const [event, groups] of Object.entries(hooks)) {
+    if (!Array.isArray(groups)) return `\`hooks.${event}\` is not a list`;
+    for (const group of groups) {
+      if (!isObject(group)) return `\`hooks.${event}\` holds something that is not a group`;
+      if (group.matcher !== void 0 && group.matcher !== null && typeof group.matcher !== "string") return `a group under \`hooks.${event}\` has a \`matcher\` that is not text`;
+      if (group.hooks !== void 0 && !Array.isArray(group.hooks)) return `a group under \`hooks.${event}\` has a \`hooks\` that is not a list`;
+      for (const handler of group.hooks ?? []) {
+        const problem = codexHandlerProblem(handler);
+        if (problem) return `under \`hooks.${event}\`, ${problem}`;
+      }
+    }
+  }
+  return { ...value, hooks };
+}
+var unsafeNumber = (value) => typeof value === "number" ? Number.isInteger(value) && !Number.isSafeInteger(value) : Array.isArray(value) ? value.some(unsafeNumber) : isObject(value) && Object.values(value).some(unsafeNumber);
+function readCodexFile() {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync4(codexHooksPath(), "utf8"));
+  } catch {
+    return "it is missing or not valid JSON";
+  }
+  if (unsafeNumber(parsed)) return "it holds an integer too large to rewrite exactly";
+  return codexFile(parsed);
+}
+var CODEX_EVENTS_KNOWN = /* @__PURE__ */ new Set([
+  "PreModelRequest",
+  "PostModelRequest",
+  "PreToolUse",
+  "PermissionRequest",
+  "PostToolUse",
+  "PreCompact",
+  "PostCompact",
+  "SessionStart",
+  "SessionEnd",
+  "UserPromptSubmit",
+  "SubagentStart",
+  "SubagentStop",
+  "Stop",
+  "Interrupt"
+]);
+function codexHandlerCount() {
+  const checked = readCodexFile();
+  if (typeof checked === "string") return null;
+  let count = 0;
+  for (const [event, groups] of Object.entries(checked.hooks)) {
+    if (!CODEX_EVENTS_KNOWN.has(event)) continue;
+    for (const group of groups) count += (group.hooks ?? []).filter((handler) => handler.type === "command" || handler.type === "mcp_tool").length;
+  }
+  return count;
+}
+function findOurs(file, event, command) {
+  const groups = file.hooks[event] ?? [];
+  for (let group = 0; group < groups.length; group++) {
+    const handler = (groups[group]?.hooks ?? []).findIndex((entry) => entry.command === command);
+    if (handler !== -1) return { group, handler };
+  }
+  return null;
+}
+function installCodex(script) {
+  const path = codexHooksPath();
+  let file = { hooks: {} };
+  if (existsSync2(path)) {
+    const checked = readCodexFile();
+    if (typeof checked === "string") throw new Error(`${path}: ${checked}; fix or move it, then run agntz-scan init again`);
+    file = { ...checked, hooks: { ...checked.hooks } };
+  }
+  for (const [event, [ours]] of Object.entries(codexHooks(bundlePath()).hooks)) {
+    const groups = [...file.hooks[event] ?? []];
+    const handler = ours.hooks?.[0];
+    const at = findOurs(file, event, handler.command);
+    const matcher = ours.matcher ?? null;
+    if (at) {
+      const { matcher: theirs = null, ...group } = groups[at.group];
+      if ((theirs ?? null) !== matcher && (group.hooks ?? []).length > 1) {
+        throw new Error(
+          `${path}: our ${event} hook shares a group with your hooks under another matcher; move ours to a group of its own with the matcher ${JSON.stringify(matcher)}, then run agntz-scan init again`
+        );
+      }
+      const handlers = [...group.hooks ?? []];
+      handlers[at.handler] = handler;
+      groups[at.group] = { ...matcher ? { matcher } : {}, ...group, hooks: handlers };
+    } else {
+      groups.push(ours);
+    }
+    file.hooks[event] = groups;
+  }
+  copyBundle(script);
+  mkdirSync4(dirname5(path), { recursive: true });
+  writeAtomic2(path, `${JSON.stringify(file, null, 2)}
+`);
+}
+function codexVersion() {
+  const result = spawnSync3("codex", ["--version"], { encoding: "utf8", timeout: 15e3 });
+  const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null;
+  return match ? match.slice(1, 4).map(Number) : null;
+}
+function codexUnreadable() {
+  if (!existsSync2(codexHooksPath())) return null;
+  const checked = readCodexFile();
+  return typeof checked === "string" ? `${codexHooksPath()}: ${checked}` : null;
+}
+function codexInstalled() {
+  const checked = readCodexFile();
+  if (typeof checked === "string") return false;
+  return Object.entries(codexHooks(bundlePath()).hooks).some(([event, [ours]]) => findOurs(checked, event, ours.hooks?.[0]?.command) !== null);
+}
+function codexProblem() {
+  const checked = readCodexFile();
+  if (typeof checked === "string") return `${codexHooksPath()}: ${checked}`;
+  for (const [event, [ours]] of Object.entries(codexHooks(bundlePath()).hooks)) {
+    const expected = ours;
+    const at = findOurs(checked, event, expected.hooks?.[0]?.command);
+    if (!at) return `our ${event} hook is missing from ${codexHooksPath()}`;
+    const group = checked.hooks[event]?.[at.group];
+    if (canonical2(group.hooks?.[at.handler]) !== canonical2(expected.hooks?.[0]) || (group.matcher ?? null) !== (expected.matcher ?? null)) {
+      return `our ${event} hook in ${codexHooksPath()} was changed`;
+    }
+  }
+  return null;
+}
+var CODEX_HOOK_EVENTS = ["PreToolUse", "SessionStart"];
+var CODEX_EVENT_NAMES = { PreToolUse: "preToolUse", SessionStart: "sessionStart" };
+async function codexHookStatus(timeoutMs = 2e4) {
+  const { spawn: spawn2 } = await import("node:child_process");
+  const commands = Object.fromEntries(Object.entries(codexHooks(bundlePath()).hooks).map(([event, [group]]) => [event, group.hooks?.[0]?.command]));
+  return new Promise((done) => {
+    let settled = false;
+    const child = spawn2("codex", ["app-server"], { stdio: ["pipe", "pipe", "ignore"] });
+    const finish2 = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      done(value);
+    };
+    const timer = setTimeout(() => finish2(null), timeoutMs);
+    child.on("error", () => finish2(null));
+    child.on("exit", () => finish2(null));
+    let buffer = "";
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString("utf8");
+      let newline;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if ((message.id === 1 || message.id === 2) && (message.error !== void 0 || !message.result)) {
+          finish2(null);
+        } else if (message.id === 1) {
+          child.stdin.write(`${JSON.stringify({ method: "initialized" })}
+`);
+          child.stdin.write(`${JSON.stringify({ id: 2, method: "hooks/list", params: { cwds: [process.cwd()] } })}
+`);
+        } else if (message.id === 2) {
+          if (!Array.isArray(message.result?.data)) {
+            finish2(null);
+            continue;
+          }
+          const entries = message.result.data;
+          const hooks = entries.flatMap((entry) => entry.hooks ?? []);
+          const real = (path) => {
+            try {
+              return realpathSync4(String(path));
+            } catch {
+              return String(path);
+            }
+          };
+          const ourFile = real(codexHooksPath());
+          const trust = Object.fromEntries(
+            CODEX_HOOK_EVENTS.map((event) => {
+              const hook2 = hooks.find((entry) => entry.command === commands[event] && entry.eventName === CODEX_EVENT_NAMES[event] && real(entry.sourcePath) === ourFile);
+              return [event, !hook2 ? "missing" : hook2.enabled === false ? "disabled" : String(hook2.trustStatus)];
+            })
+          );
+          finish2({
+            trust,
+            listed: hooks.filter((entry) => real(entry.sourcePath) === ourFile).length,
+            errors: entries.flatMap((entry) => entry.errors ?? []).filter((error) => real(error.path) === ourFile).map((error) => error.message ?? "unknown error"),
+            warnings: entries.flatMap((entry) => entry.warnings ?? []).filter((warning) => warning.includes(codexHooksPath()) || warning.includes(ourFile))
+          });
+        }
+      }
+    });
+    child.stdin.write(`${JSON.stringify({ id: 1, method: "initialize", params: { clientInfo: { name: "agntz-scan", version: "0" } } })}
+`);
+  });
+}
 
 // src/mcp.ts
 import { resolve as resolve5 } from "node:path";
@@ -3188,7 +3462,8 @@ async function serve() {
 var HELP = `agntz-scan ${VERSION}: scan files with agntz before a coding agent reads them.
 
 Usage:
-  agntz-scan init             install into Claude Code, Copilot CLI, Cursor and grok, sign in
+  agntz-scan init             install into Claude Code, Copilot CLI, Cursor, grok and Codex,
+                              sign in
   agntz-scan login            sign in by approving a code in the browser
   agntz-scan logout           forget this machine's token
   agntz-scan doctor           check the setup
@@ -3202,6 +3477,8 @@ Usage:
   agntz-scan hook cursor <event>
                               Cursor hook for <event> (preToolUse, beforeShellExecution,
                               beforeReadFile, beforeSubmitPrompt, sessionStart)
+  agntz-scan hook codex <event>
+                              Codex hook for <event> (PreToolUse, SessionStart)
   agntz-scan mcp              MCP server on stdio
 
 Environment:
@@ -3255,6 +3532,14 @@ function claudeVersion() {
   return match ? match.slice(1, 4).map(Number) : null;
 }
 var MIN_COPILOT = [1, 0, 129];
+var MIN_CODEX = [0, 180, 0];
+function codexLoadProblem(status) {
+  if (status.errors[0]) return status.errors[0];
+  const parse3 = status.warnings.find((warning) => /failed to parse/i.test(warning));
+  if (parse3) return parse3;
+  if ((codexHandlerCount() ?? 0) > 0 && status.listed === 0) return status.warnings[0] ?? "Codex lists none of its hooks";
+  return null;
+}
 function copilotVersion() {
   const result = spawnSync4("copilot", ["--version"], { encoding: "utf8", timeout: 15e3 });
   const match = result.status === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(result.stdout) : null;
@@ -3318,6 +3603,29 @@ async function doctor() {
   } else {
     console.log(grok ? `--    grok ${grok} found; its hooks are not installed (agntz-scan init installs them)` : "--    grok not found on PATH");
   }
+  const codex = codexVersion();
+  if (codex) line(atLeast(codex, MIN_CODEX), `Codex ${codex.join(".")} (${MIN_CODEX.join(".")} or later)`);
+  if (codexInstalled()) {
+    const problem = codexProblem();
+    line(!problem && current, `Codex hooks in ${codexHooksPath()} (${problem ? `${problem}: run agntz-scan init` : copy()})`);
+    const status = codex ? await codexHookStatus() : null;
+    if (!status) {
+      line(false, "Codex could not be asked whether it runs them (codex app-server, hooks/list): open Codex and check /hooks");
+    } else {
+      const problem2 = codexLoadProblem(status);
+      if (problem2) line(false, `Codex could not load its hooks: ${problem2}`);
+      for (const warning of status.warnings) if (warning !== problem2) console.log(`--    Codex: ${warning}`);
+      const off = Object.entries(status.trust).filter(([, trust]) => trust !== "trusted" && trust !== "managed");
+      line(
+        off.length === 0,
+        off.length === 0 ? "Codex runs them (enabled and trusted)" : `Codex skips them until you turn them on and trust them: open Codex and review them in /hooks (${off.map(([event, trust]) => `${event} ${trust}`).join(", ")})`
+      );
+    }
+  } else {
+    const unreadable3 = codexUnreadable();
+    if (unreadable3) line(false, `Codex loads none of its hooks: ${unreadable3}; fix or move it, then run agntz-scan init`);
+    else console.log(codex ? `--    Codex found; its hooks are not installed (agntz-scan init installs them)` : "--    Codex not found on PATH");
+  }
   return ok ? 0 : 1;
 }
 async function init() {
@@ -3325,8 +3633,9 @@ async function init() {
   const copilot = copilotVersion();
   const cursor = hasCursor();
   const grok = grokVersion();
-  if (!claude && !copilot && !cursor && !grok) {
-    console.error("No supported coding agent found: Claude Code, Copilot CLI, Cursor or grok. Install one first, then run agntz-scan init again.");
+  const codex = codexVersion();
+  if (!claude && !copilot && !cursor && !grok && !codex) {
+    console.error("No supported coding agent found: Claude Code, Copilot CLI, Cursor, grok or Codex. Install one first, then run agntz-scan init again.");
     return 1;
   }
   let installed = 0;
@@ -3351,16 +3660,33 @@ async function init() {
     install.status === 0 ? installed++ : failed++;
     if (install.status === 0) clients.push("GitHub Copilot");
   }
+  if (codex && !atLeast(codex, MIN_CODEX)) {
+    console.error(`Codex ${codex.join(".")} is older than ${MIN_CODEX.join(".")}: skipped. Run codex update, then agntz-scan init again.`);
+    failed++;
+  }
+  const codexOk = Boolean(codex && atLeast(codex, MIN_CODEX));
+  let codexRefusal = null;
+  if (codexOk && existsSync3(codexHooksPath())) {
+    const status = await codexHookStatus();
+    const problem = status ? codexLoadProblem(status) : null;
+    if (!status) codexRefusal = `Codex could not be asked whether it loads ${codexHooksPath()} (codex app-server); left as it is`;
+    else if (problem) codexRefusal = `Codex cannot load ${codexHooksPath()}: ${problem}; fix or move it`;
+  }
+  const codexInstall = (script2) => {
+    if (codexRefusal) throw new Error(`${codexRefusal}, then run agntz-scan init again`);
+    installCodex(script2);
+  };
   const script = runtime.script;
-  for (const [found, name, install, path] of [
-    [cursor, "Cursor", installCursor, cursorHooksPath()],
-    [Boolean(grok), "Grok Build", installGrok, grokHooksPath()]
+  for (const [found, name, install, path, note] of [
+    [cursor, "Cursor", installCursor, cursorHooksPath(), ""],
+    [Boolean(grok), "Grok Build", installGrok, grokHooksPath(), ""],
+    [codexOk, "Codex", codexInstall, codexHooksPath(), ". Open Codex and trust them in /hooks: until then Codex skips them"]
   ]) {
     if (!found) continue;
     try {
       if (!script) throw new Error("cannot tell where this program is");
       install(script);
-      console.log(`${name}: hooks installed in ${path}`);
+      console.log(`${name}: hooks installed in ${path}${note}`);
       clients.push(name);
       installed++;
     } catch (error) {
@@ -3377,8 +3703,8 @@ async function init() {
   return failed ? 1 : health;
 }
 async function hook(agent, name) {
-  if (agent !== "claude" && !((agent === "copilot" || agent === "cursor") && name)) {
-    console.error(`usage: agntz-scan hook claude | agntz-scan hook copilot <event> | agntz-scan hook cursor <event>`);
+  if (agent !== "claude" && !((agent === "copilot" || agent === "cursor" || agent === "codex") && name)) {
+    console.error(`usage: agntz-scan hook claude | agntz-scan hook codex <event> | agntz-scan hook copilot <event> | agntz-scan hook cursor <event>`);
     return 2;
   }
   const chunks = [];
@@ -3390,6 +3716,18 @@ async function hook(agent, name) {
     if (answer2.exit === 2) process.stderr.write(`${String(answer2.output.agent_message)}
 `);
     return answer2.exit;
+  }
+  if (agent === "codex") {
+    let output2;
+    try {
+      output2 = await handleCodex(name, JSON.parse(input));
+    } catch (error) {
+      process.stderr.write(`${error instanceof SyntaxError ? "agntz could not read this hook event" : describe(error)}
+`);
+      return 2;
+    }
+    if (output2) process.stdout.write(JSON.stringify(output2));
+    return 0;
   }
   const output = agent === "claude" ? await handle(JSON.parse(input)) : await handleInput(name, input);
   if (output) process.stdout.write(JSON.stringify(output));

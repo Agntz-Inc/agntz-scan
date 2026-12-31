@@ -13,7 +13,6 @@ import { isAbsolute, resolve } from 'node:path'
 import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
-import { releasedCopy } from '../scan.ts'
 import { home } from '../shell.ts'
 import { gateInTime, type Host, mentionNames, mentionProblem, pathProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
@@ -144,10 +143,7 @@ async function onReadFile(event: CursorEvent, roots: string[], deadline: number)
   const path = text(event.file_path)
   if (!path) return deny('agntz could not tell which file this read opens, so it cannot scan it first.')
   const target = isAbsolute(path) ? path : resolve(roots[0] as string, path)
-  const copy = await releasedCopy(target, deadline).catch(() => 'unconfirmed' as const)
-  if (copy === 'unconfirmed') return deny(`agntz could not confirm that ${path} is still released (sign-in or API), so it cannot be read.`)
-  if (copy === 'released') return ALLOW
-  if (copy === 'withdrawn') return deny(`agntz no longer releases ${path}.`)
+  // gateFile passes a released copy it can prove and refuses one withdrawn or unconfirmed.
   const result = await gateFile(target, rootOf(target, roots), HOST.client, deadline)
   if (!result) return uncheckable(target) ? deny(`agntz could not check ${path}: it could not be found or opened.`) : ALLOW
   if (result.kind === 'pass') return ALLOW

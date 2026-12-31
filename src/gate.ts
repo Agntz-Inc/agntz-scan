@@ -3,7 +3,7 @@ import { ApiError, describe, UnreachableError } from './api.ts'
 import { ensureSignInStarted, takeSignInError } from './auth.ts'
 import { SUPPORT } from './config.ts'
 import { load, remove } from './credentials.ts'
-import { ScanFailed, scanFile, ScanRequestFailed, ScanTimeout, TooLarge, type Verdict } from './scan.ts'
+import { releasedCopy, ScanFailed, scanFile, ScanRequestFailed, ScanTimeout, TooLarge, type Verdict } from './scan.ts'
 import { scope } from './scope.ts'
 
 /** What an agent should do with one file, whatever the agent. */
@@ -98,8 +98,19 @@ export async function gate(path: string, contentType: string, client: string, de
   }
 }
 
-/** Null when the file is not one we scan; otherwise what the agent should do with it. */
+/**
+ * Null when the file is not one we scan; otherwise what the agent should do with it. A sanitized
+ * copy agntz released to this account passes as itself once the API confirms it still releases
+ * it, so an agent sent to the copy can read it with any tool (Codex has only its shell).
+ */
 export async function gateFile(path: string, projectDir: string, client: string, deadline: number): Promise<Gate | null> {
+  try {
+    const copy = await releasedCopy(path, deadline)
+    if (copy === 'released') return { kind: 'pass' }
+    if (copy === 'withdrawn') return { kind: 'deny', reason: `agntz no longer releases ${basename(path)}, so it may not be read.` }
+  } catch (error) {
+    return { kind: 'deny', reason: `agntz could not confirm that ${basename(path)} is still released (${describe(error)}), so it may not be read.` }
+  }
   const found = scope(path, projectDir)
   if (!found) return null
   if ('problem' in found) return { kind: 'deny', reason: `agntz did not scan ${basename(path)}: ${found.problem}, so it may not be read.` }

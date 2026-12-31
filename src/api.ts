@@ -32,6 +32,8 @@ export type Scan = {
   status: string
   filename?: string | null
   sha256?: string | null
+  /** When the scan finished: a release downloads for 24 h from then. */
+  finished_at?: string | null
   decision?: Decision | null
   release?: Release | null
   error?: { code?: string; message?: string } | null
