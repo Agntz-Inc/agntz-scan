@@ -208,16 +208,45 @@ describe('Cursor beforeSubmitPrompt', () => {
     assert.equal((await handle(undefined, prompt([{ type: 'rule', file_path: '/x/.cursor/rules/a.mdc' }]))).output.continue, true)
   })
 
-  test('run by grok, an @ file in the prompt is checked: a blocked or missing one stops it', async () => {
-    const grok = (text: unknown): CursorEvent => ({ ...base(), cursor_version: 'headless', hook_event_name: 'beforeSubmitPrompt', prompt: text, attachments: [] })
-    api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
-    file('docs/brief.pdf')
-    const blocked = (await handle('beforeSubmitPrompt', grok('@docs/brief.pdf:1-2 summarize'))).output
-    assert.equal(blocked.continue, false)
-    assert.match(String(blocked.user_message), /finding:x/)
-    assert.equal((await handle('beforeSubmitPrompt', grok('@docs/gone.pdf summarize'))).output.continue, false)
-    assert.equal((await handle('beforeSubmitPrompt', grok(undefined))).output.continue, false)
-    assert.equal((await handle('beforeSubmitPrompt', grok('no files here'))).output.continue, true)
+  describe('run by grok', () => {
+    // grok sends cursor_version 1.0.0, or headless on its daemon route, and attachments always empty.
+    const grok = (text: unknown, version = 'headless'): CursorEvent => ({ ...base(), cursor_version: version, hook_event_name: 'beforeSubmitPrompt', prompt: text, attachments: [] })
+    const goes = async (text: unknown, version?: string) => (await handle('beforeSubmitPrompt', grok(text, version))).output
+
+    test('an @ file in the prompt is checked on both routes: a blocked or missing one stops it, a clean one goes', async () => {
+      api.scripts.default = { outcome: 'block', reasons: ['finding:x'] }
+      const brief = file('docs/brief.pdf')
+      for (const version of ['headless', '1.0.0']) {
+        const blocked = await goes(`@${brief}:1-2 summarize`, version)
+        assert.equal(blocked.continue, false)
+        assert.match(String(blocked.user_message), /finding:x/)
+      }
+      assert.equal((await goes(`@${join(project, 'docs/gone.pdf')} summarize`)).continue, false)
+      assert.equal((await goes(undefined)).continue, false)
+      api.scripts.default = { outcome: 'allow', recommended: 'original' }
+      assert.equal((await goes(`@${file('docs/clean.pdf', 'clean')} summarize`)).continue, true)
+    })
+
+    test('a relative name of a file we scan is refused: grok resolves it from a folder the hook is not told', async () => {
+      file('docs/brief.pdf')
+      const out = await goes('@docs/brief.pdf summarize')
+      assert.equal(out.continue, false)
+      assert.match(String(out.user_message), /cannot tell which folder docs\/brief\.pdf is in/)
+      assert.equal((await goes('@src/app.ts explain')).continue, true)
+      assert.equal(api.count('POST /scans'), 0)
+    })
+
+    test('a name grok does not attach is left alone', async () => {
+      assert.equal((await goes('@//server/share/notes.pdf and @\\\\server\\share\\notes.pdf')).continue, true)
+      assert.equal(api.count('POST /scans'), 0)
+    })
+
+    test('a file that may be read only as its sanitized copy stops the prompt, without promising the copy', async () => {
+      api.scripts.default = { outcome: 'allow', recommended: 'sanitized', sanitized: 'CLEAN COPY' }
+      const out = await goes(`@${file('docs/order.pdf')} summarize`)
+      assert.equal(out.continue, false)
+      assert.match(String(out.user_message), /cannot give Grok the copy/)
+    })
   })
 
   test('in the desktop app an @ file is left to the read that follows, so the prompt goes through', async () => {
@@ -230,6 +259,7 @@ describe('Cursor beforeSubmitPrompt', () => {
 
   test('attachments it cannot read, classify or find stop the prompt', async () => {
     assert.equal((await handle(undefined, prompt('x'))).output.continue, false)
+    assert.equal((await handle(undefined, prompt(null))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ type: 'file' }]))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ file_path: file('a.pdf') }]))).output.continue, false)
     assert.equal((await handle(undefined, prompt([{ type: 'image', file_path: file('b.png') }]))).output.continue, false)

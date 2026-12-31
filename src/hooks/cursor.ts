@@ -14,17 +14,24 @@ import { describe } from '../api.ts'
 import { scanDeadlineMs } from '../config.ts'
 import { gateFile } from '../gate.ts'
 import { releasedCopy } from '../scan.ts'
-import { gateInTime, type Host, mentionProblem, mentionProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
+import { IN_SCOPE_EXTENSION } from '../scope.ts'
+import { home } from '../shell.ts'
+import { gateInTime, type Host, mentionNames, mentionProblem, pathProblems, readVerdict, rootOf, searchVerdict, sessionNotice, shellVerdict, uncheckable, type Verdict } from './verdicts.ts'
 
 const HOST: Host = { client: 'Cursor', agent: 'Cursor', readTool: 'Read', noAsk: true }
 
 /**
  * `grok` runs these entries too when its `[features] cursor_hook_entries` is on (Grok Build's hooks
- * guide, "Cursor Hook Compatibility"; observed with `grok` 2.0.31). It sends `cursor_version:
- * "headless"` and an empty `attachments`, and puts an `@` file into the prompt with no read call,
- * so there the prompt's own `@` mentions are checked, in grok's syntax.
+ * guide, "Cursor Hook Compatibility"; observed with `grok` 2.0.31). It sends `cursor_version`
+ * `1.0.0`, or `headless` on its daemon route, as Cursor's own headless runner also does, where the
+ * desktop app sends its release. It sends an empty `attachments` and puts an `@` file into the
+ * prompt with no read call, so the prompt's own `@` mentions are checked, in grok's syntax. It
+ * resolves a relative name from the folder it was started in, which these entries are not told
+ * (observed), so such a name of a file we scan is refused. Its read hook runs after the read, so a
+ * sanitized copy cannot be served through these entries.
  */
-const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok' }
+const GROK: Host = { client: 'Grok Build', agent: 'Grok', readTool: 'read_file', noAsk: true, mentions: 'grok', noCopy: true }
+const INLINES_MENTIONS: Record<string, true> = { '1.0.0': true, headless: true }
 
 /**
  * `timeout` of our hooks file. The scan deadline stays at least 60 s inside it, as for Copilot: a
@@ -160,11 +167,17 @@ async function onPrompt(event: CursorEvent, roots: string[], deadline: number): 
   const stop = (why: string): Answer => ({ output: { continue: false, user_message: why }, exit: 0 })
   try {
     const problems: string[] = []
-    if (event.cursor_version === 'headless') {
+    if (typeof event.cursor_version === 'string' && INLINES_MENTIONS[event.cursor_version]) {
       if (typeof event.prompt !== 'string') return stop('agntz could not read this prompt to check the files it mentions.')
-      problems.push(...(await mentionProblems(GROK, event.prompt, roots[0] as string, roots, deadline, true)))
+      const paths: string[] = []
+      for (const name of mentionNames(event.prompt, 'grok')) {
+        const path = home(name)
+        if (isAbsolute(path)) paths.push(path)
+        else if (IN_SCOPE_EXTENSION.test(path)) problems.push(`agntz cannot tell which folder ${name} is in, so it cannot check it. Pick the file from the @ list, which gives its full path, or type the full path.`)
+      }
+      problems.push(...(await pathProblems(GROK, paths, roots, deadline, true)))
     }
-    const attachments = event.attachments ?? []
+    const attachments = event.attachments === undefined ? [] : event.attachments
     if (!Array.isArray(attachments)) return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
     for (const attachment of attachments) {
       if (!attachment || typeof attachment !== 'object') return stop('agntz could not read the files attached to this prompt, so it cannot check them.')
